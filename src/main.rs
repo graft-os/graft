@@ -1,7 +1,8 @@
 use clap::{Parser as ClapParser, Subcommand};
 use graft::builder;
 use graft::lang;
-use graft::lang::eval::{EnvSpec, ShellSpec, Value};
+use graft::lang::eval::{EnvSpec, PkgRef, ShellSpec, Value};
+use graft::lang::types::{default_arch, AbiDomain};
 use graft::profile::ProfileManager;
 use graft::registry;
 use graft::registry::solver;
@@ -49,10 +50,11 @@ enum Commands {
         #[arg(long)]
         refresh: bool,
     },
-    /// Run a command inside the zero-patch isolated FHS environment defined by a .graft file
-    Run {
-        file: PathBuf,
-        /// Target binding name (defaults to `default` or first Env/Shell)
+    /// Enter an interactive development shell (like `nix develop`) for a Shell, Build, Env, or registry package
+    Develop {
+        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target`, `.#dev`, or `alpine#jq,curl`)
+        installable: Option<String>,
+        /// Target binding name (defaults to `default` or first Shell/Build/Env)
         #[arg(short, long)]
         target: Option<String>,
         /// Force isolation backend (bwrap, unshare, loader)
@@ -61,14 +63,43 @@ enum Commands {
         /// Replay strictly from graft.lock without contacting upstream indices
         #[arg(long)]
         locked: bool,
-        /// Command and arguments to execute inside the environment
-        #[arg(last = true, required = true)]
-        cmd: Vec<String>,
+        /// Override interactive shell binary inside the environment (e.g. bash, zsh, sh)
+        #[arg(long)]
+        shell: Option<String>,
+        /// Execute a command inside the development shell instead of starting an interactive shell (like `nix develop -c`)
+        #[arg(
+            short = 'c',
+            long = "command",
+            num_args = 1..,
+            allow_hyphen_values = true
+        )]
+        command: Vec<String>,
     },
-    /// Enter an interactive shell inside the zero-patch FHS environment
+    /// Run a Build/App/Pkg directly (like `nix run`), or run a command inside a Shell/Env (`-- <cmd>`)
+    Run {
+        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target`, `.#app`, or `alpine#jq`)
+        installable: Option<String>,
+        /// Target binding name (defaults to `default` or first runnable binding)
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Explicit binary/program name to execute from a Build, App, or Pkg
+        #[arg(short = 'p', long)]
+        program: Option<String>,
+        /// Force isolation backend (bwrap, unshare, loader)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Replay strictly from graft.lock without contacting upstream indices
+        #[arg(long)]
+        locked: bool,
+        /// Arguments forwarded to the target program (or command + args when running inside a Shell/Env)
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Enter an interactive shell inside the zero-patch FHS environment (alias for `graft develop`)
     Shell {
-        file: PathBuf,
-        /// Target binding name (defaults to `default` or first Env/Shell)
+        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target` or `alpine#jq`)
+        installable: Option<String>,
+        /// Target binding name (defaults to `default` or first Shell/Build/Env)
         #[arg(short, long)]
         target: Option<String>,
         /// Force isolation backend (bwrap, unshare, loader)
@@ -205,22 +236,49 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Develop {
+            installable,
+            target,
+            backend,
+            locked,
+            shell,
+            command,
+        } => run_develop(
+            installable.as_deref(),
+            target.as_deref(),
+            backend.as_deref(),
+            locked,
+            shell.as_deref(),
+            &command,
+        ),
         Commands::Run {
-            file,
+            installable,
             target,
+            program,
             backend,
             locked,
-            cmd,
-        } => run_in_env(&file, target.as_deref(), backend.as_deref(), locked, &cmd),
+            args,
+        } => run_installable(
+            installable.as_deref(),
+            target.as_deref(),
+            program.as_deref(),
+            backend.as_deref(),
+            locked,
+            &args,
+        ),
         Commands::Shell {
-            file,
+            installable,
             target,
             backend,
             locked,
-        } => {
-            let cmd = vec!["sh".to_string()];
-            run_in_env(&file, target.as_deref(), backend.as_deref(), locked, &cmd)
-        }
+        } => run_develop(
+            installable.as_deref(),
+            target.as_deref(),
+            backend.as_deref(),
+            locked,
+            None,
+            &[],
+        ),
         Commands::Build {
             file,
             target,
@@ -439,51 +497,531 @@ fn parse_backend(backend: Option<&str>) -> Result<Option<IsolationBackend>, Stri
     }
 }
 
-fn run_in_env(
-    file: &Path,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InstallableRef {
+    File {
+        path: PathBuf,
+        target: Option<String>,
+    },
+    Registry {
+        domain: AbiDomain,
+        packages: Vec<String>,
+    },
+}
+
+fn default_release_for(provider: &str) -> &'static str {
+    match provider {
+        "alpine" => "3.21",
+        "debian" => "bookworm",
+        "arch" => "latest",
+        _ => "latest",
+    }
+}
+
+fn default_shell_pkg_for(provider: &str) -> &'static str {
+    match provider {
+        "alpine" => "busybox",
+        "debian" => "dash",
+        "arch" => "bash",
+        _ => "busybox",
+    }
+}
+
+/// Parse Nix-style installable references:
+/// - omitted / `.`            -> `./graft.graft`
+/// - `.#dev`                  -> `./graft.graft` binding `dev`
+/// - `path/to/file.graft#foo` -> `path/to/file.graft` binding `foo`
+/// - `alpine#jq`              -> live Alpine 3.21 package `jq`
+/// - `alpine:edge#jq,curl`    -> live Alpine edge packages `jq`, `curl`
+/// - `debian:trixie#mawk`     -> live Debian trixie package `mawk`
+/// - `arch#jq`                -> live Arch package `jq`
+fn parse_installable(raw: Option<&str>, target_flag: Option<&str>) -> Result<InstallableRef, String> {
+    let raw_str = raw.unwrap_or(".");
+    let (lhs, attr_opt) = match raw_str.split_once('#') {
+        Some((l, r)) => (l, Some(r)),
+        None => (raw_str, None),
+    };
+
+    if let Some(attr) = attr_opt {
+        let looks_like_registry = !lhs.is_empty()
+            && !lhs.contains('/')
+            && !lhs.starts_with('.')
+            && !lhs.ends_with(".graft")
+            && !Path::new(lhs).exists();
+
+        if looks_like_registry {
+            let parts: Vec<&str> = lhs.split(':').collect();
+            let provider = parts[0];
+            if matches!(provider, "alpine" | "debian" | "arch") {
+                if target_flag.is_some() {
+                    return Err(
+                        "`--target` cannot be combined with a registry installable like `alpine#jq`"
+                            .to_string(),
+                    );
+                }
+                if parts.len() > 3 {
+                    return Err(format!(
+                        "invalid registry specifier '{}' (expected `provider[:release[:arch]]#pkg`)",
+                        lhs
+                    ));
+                }
+                let release = parts
+                    .get(1)
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| default_release_for(provider))
+                    .to_string();
+                let arch = parts
+                    .get(2)
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_arch())
+                    .to_string();
+                let packages: Vec<String> = attr
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if packages.is_empty() {
+                    return Err(format!(
+                        "missing package name after '#' in '{}' (e.g. `{}#jq`)",
+                        raw_str, provider
+                    ));
+                }
+                return Ok(InstallableRef::Registry {
+                    domain: AbiDomain {
+                        provider: provider.to_string(),
+                        release,
+                        arch,
+                    },
+                    packages,
+                });
+            }
+        }
+    }
+
+    let attr_target = attr_opt.filter(|s| !s.is_empty()).map(str::to_string);
+    if attr_target.is_some() && target_flag.is_some() {
+        return Err("cannot specify both `#<target>` and `--target <target>`".to_string());
+    }
+    let target = target_flag.map(str::to_string).or(attr_target);
+
+    let base_path = PathBuf::from(if lhs.is_empty() { "." } else { lhs });
+    let path = if base_path.is_dir() {
+        base_path.join("graft.graft")
+    } else {
+        base_path
+    };
+
+    Ok(InstallableRef::File { path, target })
+}
+
+/// `graft develop` (and `graft shell`): Nix-style development shell supporting:
+/// - `shell { env, tools, vars, hook }` (executes `hook` / `shellHook` before entering shell or `-c cmd`)
+/// - `build { name, toolchain, ... }` (enters interactive shell with the build's toolchain loaded!)
+/// - `compose [...]`, `isolate(...)`, `Pkg`, or ad-hoc registry refs like `alpine#jq,curl`
+fn run_develop(
+    installable: Option<&str>,
     target: Option<&str>,
     backend: Option<&str>,
     locked: bool,
-    cmd: &[String],
+    preferred_shell: Option<&str>,
+    command: &[String],
 ) -> Result<ExitCode, String> {
-    let (name, val) = eval_target(file, target, false)?;
+    let parsed = parse_installable(installable, target)?;
     let store = Store::open(Store::default_root())?;
-
-    let lock_path = file
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("graft.lock");
-
-    let lockfile = if locked {
-        Lockfile::load(&lock_path)?
-    } else {
-        let lf = resolve_and_lock_value(&name, &val, &store, false)?;
-        let _ = lf.save(&lock_path);
-        lf
-    };
-
     let force_backend = parse_backend(backend)?;
     let active_backend = force_backend.unwrap_or_else(runtime::detect_backend);
+
+    match parsed {
+        InstallableRef::Registry { domain, packages } => {
+            if locked {
+                return Err("`--locked` requires a local .graft file with a graft.lock".to_string());
+            }
+            let mut pkg_names = packages.clone();
+            let has_shell = pkg_names.iter().any(|p| {
+                matches!(
+                    p.as_str(),
+                    "busybox" | "bash" | "zsh" | "dash" | "ash" | "sh"
+                )
+            });
+            if !has_shell {
+                pkg_names.push(default_shell_pkg_for(&domain.provider).to_string());
+            }
+            let env_spec = EnvSpec {
+                domain: domain.clone(),
+                packages: pkg_names
+                    .into_iter()
+                    .map(|name| PkgRef {
+                        domain: domain.clone(),
+                        name,
+                        version_req: None,
+                    })
+                    .collect(),
+            };
+            let locked_env = resolve_and_fetch_env(&env_spec, &store, false)?;
+            let (_, rootfs) = store.materialize_fhs_env(&locked_env.domain, &locked_env.packages)?;
+
+            let label = format!("{}#{}", domain.provider, packages.join(","));
+            let mut vars = BTreeMap::new();
+            vars.insert("GRAFT_DEV_SHELL".to_string(), label.clone());
+            vars.insert("PS1".to_string(), format!("(graft:{}) $ ", label));
+
+            eprintln!(
+                "==> Entering dev shell '{}' (backend: {})",
+                label,
+                active_backend.label()
+            );
+
+            let status = if !command.is_empty() {
+                runtime::exec_in_rootfs(
+                    &rootfs,
+                    &command[0],
+                    &command[1..],
+                    &vars,
+                    None,
+                    force_backend,
+                )?
+            } else {
+                let shell_bin = runtime::detect_shell_in_rootfs(&rootfs, preferred_shell)?;
+                runtime::exec_in_rootfs(&rootfs, &shell_bin, &[], &vars, None, force_backend)?
+            };
+            Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+        }
+        InstallableRef::File { path, target } => {
+            let (name, val) = eval_target_with_priority(&path, target.as_deref(), TargetMode::Develop)?;
+            let lock_path = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("graft.lock");
+
+            let lockfile = if locked {
+                Lockfile::load(&lock_path)?
+            } else {
+                let lf = resolve_and_lock_value(&name, &val, &store, false)?;
+                let _ = lf.save(&lock_path);
+                lf
+            };
+
+            let mut vars = BTreeMap::new();
+            let mut hook: Option<String> = None;
+            let mut dev_label = name.clone();
+
+            match &val {
+                Value::Shell(ShellSpec {
+                    vars: sv,
+                    hook: sh_hook,
+                    ..
+                }) => {
+                    vars = sv.clone();
+                    hook = sh_hook.clone();
+                }
+                Value::Build(spec) => {
+                    dev_label = spec.name.clone();
+                    vars.insert("GRAFT_BUILD_NAME".to_string(), spec.name.clone());
+                    vars.insert("GRAFT_BUILD_RUN".to_string(), spec.run.rendered.clone());
+                    if let Some(ref src) = spec.src {
+                        vars.insert("GRAFT_BUILD_SRC".to_string(), src.clone());
+                    }
+                    eprintln!(
+                        "==> Entering build dev shell for '{}' (toolchain loaded)",
+                        spec.name
+                    );
+                }
+                Value::Env(_) | Value::App(_) | Value::Pkg(_) => {}
+                other => {
+                    return Err(format!(
+                        "cannot enter dev shell for binding '{}' of type {} (expected Shell, Build, Env, App, or Pkg)",
+                        name, other
+                    ));
+                }
+            }
+
+            vars.entry("GRAFT_DEV_SHELL".to_string())
+                .or_insert_with(|| dev_label.clone());
+            vars.entry("PS1".to_string())
+                .or_insert_with(|| format!("(graft:{}) $ ", dev_label));
+
+            let (primary_rootfs, shim_dir) =
+                materialize_env_and_shims(&lockfile, &store, active_backend)?;
+
+            let status = if !command.is_empty() {
+                runtime::exec_in_rootfs_with_hook(
+                    &primary_rootfs,
+                    &command[0],
+                    &command[1..],
+                    &vars,
+                    shim_dir.as_deref(),
+                    hook.as_deref(),
+                    force_backend,
+                )?
+            } else {
+                let shell_bin = runtime::detect_shell_in_rootfs(&primary_rootfs, preferred_shell)?;
+                runtime::exec_in_rootfs_with_hook(
+                    &primary_rootfs,
+                    &shell_bin,
+                    &[],
+                    &vars,
+                    shim_dir.as_deref(),
+                    hook.as_deref(),
+                    force_backend,
+                )?
+            };
+
+            Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+        }
+    }
+}
+
+/// `graft run`: Nix-style direct execution of a `Build`, `App` (`isolate(...)`), `Pkg`,
+/// or ad-hoc registry package (`alpine#jq`, `debian#mawk`, `arch#jq`), while remaining
+/// backwards-compatible with `graft run <shell.graft> -- <cmd...>`.
+fn run_installable(
+    installable: Option<&str>,
+    target: Option<&str>,
+    program: Option<&str>,
+    backend: Option<&str>,
+    locked: bool,
+    args: &[String],
+) -> Result<ExitCode, String> {
+    let parsed = parse_installable(installable, target)?;
+    let store = Store::open(Store::default_root())?;
+    let force_backend = parse_backend(backend)?;
+    let active_backend = force_backend.unwrap_or_else(runtime::detect_backend);
+
+    match parsed {
+        InstallableRef::Registry { domain, packages } => {
+            if locked {
+                return Err("`--locked` requires a local .graft file with a graft.lock".to_string());
+            }
+            let env_spec = EnvSpec {
+                domain: domain.clone(),
+                packages: packages
+                    .iter()
+                    .map(|name| PkgRef {
+                        domain: domain.clone(),
+                        name: name.clone(),
+                        version_req: None,
+                    })
+                    .collect(),
+            };
+            let locked_env = resolve_and_fetch_env(&env_spec, &store, false)?;
+            let (_, rootfs) = store.materialize_fhs_env(&locked_env.domain, &locked_env.packages)?;
+            let bin_name = resolve_run_binary(
+                &store,
+                &locked_env,
+                &rootfs,
+                program,
+                packages.first().map(String::as_str),
+            )?;
+            eprintln!(
+                "==> Running '{}#{}' -> `{}` (backend: {})",
+                domain.provider,
+                packages[0],
+                bin_name,
+                active_backend.label()
+            );
+            let status = runtime::exec_in_rootfs(
+                &rootfs,
+                &bin_name,
+                args,
+                &BTreeMap::new(),
+                None,
+                force_backend,
+            )?;
+            Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+        }
+        InstallableRef::File { path, target } => {
+            let (name, val) = eval_target_with_priority(&path, target.as_deref(), TargetMode::Run)?;
+            let lock_path = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("graft.lock");
+
+            match val {
+                Value::Build(spec) => {
+                    let tc_locked = if locked {
+                        let lf = Lockfile::load(&lock_path)?;
+                        lf.environments
+                            .get("toolchain")
+                            .or_else(|| lf.environments.values().next())
+                            .cloned()
+                            .ok_or("no toolchain environment found in graft.lock")?
+                    } else {
+                        let toolchain = spec
+                            .toolchain
+                            .as_ref()
+                            .ok_or("build.toolchain is required to build and run")?;
+                        resolve_and_fetch_env(toolchain, &store, false)?
+                    };
+
+                    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+                    let res = builder::run_build(&spec, &tc_locked, base_dir, &store, force_backend)?;
+                    let bin_name = resolve_build_binary(
+                        &res.output_dir,
+                        program,
+                        spec.main.as_deref(),
+                        &spec.name,
+                    )?;
+                    let (_, tc_rootfs) =
+                        store.materialize_fhs_env(&tc_locked.domain, &tc_locked.packages)?;
+
+                    eprintln!(
+                        "==> Running build '{}' -> `{}` (backend: {})",
+                        spec.name,
+                        bin_name,
+                        active_backend.label()
+                    );
+                    let status = runtime::exec_build_output(
+                        &tc_rootfs,
+                        &res.output_dir,
+                        &bin_name,
+                        args,
+                        &BTreeMap::new(),
+                        force_backend,
+                    )?;
+                    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+                }
+                Value::App(app) => {
+                    let locked_env = if locked {
+                        let lf = Lockfile::load(&lock_path)?;
+                        lf.environments
+                            .get("primary")
+                            .or_else(|| lf.environments.values().next())
+                            .cloned()
+                            .ok_or("no environment found in graft.lock")?
+                    } else {
+                        resolve_and_fetch_env(&app.env, &store, false)?
+                    };
+                    let (_, rootfs) =
+                        store.materialize_fhs_env(&locked_env.domain, &locked_env.packages)?;
+                    let preferred = app.primary_pkg.as_deref().or(Some(name.as_str()));
+                    let bin_name =
+                        resolve_run_binary(&store, &locked_env, &rootfs, program, preferred)?;
+                    eprintln!(
+                        "==> Running isolated app '{}' -> `{}` (backend: {})",
+                        preferred.unwrap_or(&name),
+                        bin_name,
+                        active_backend.label()
+                    );
+                    let status = runtime::exec_in_rootfs(
+                        &rootfs,
+                        &bin_name,
+                        args,
+                        &BTreeMap::new(),
+                        None,
+                        force_backend,
+                    )?;
+                    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+                }
+                Value::Pkg(pkg) => {
+                    let locked_env = if locked {
+                        let lf = Lockfile::load(&lock_path)?;
+                        lf.environments
+                            .get("primary")
+                            .or_else(|| lf.environments.values().next())
+                            .cloned()
+                            .ok_or("no environment found in graft.lock")?
+                    } else {
+                        let env = EnvSpec {
+                            domain: pkg.domain.clone(),
+                            packages: vec![pkg.clone()],
+                        };
+                        resolve_and_fetch_env(&env, &store, false)?
+                    };
+                    let (_, rootfs) =
+                        store.materialize_fhs_env(&locked_env.domain, &locked_env.packages)?;
+                    let bin_name = resolve_run_binary(
+                        &store,
+                        &locked_env,
+                        &rootfs,
+                        program,
+                        Some(&pkg.name),
+                    )?;
+                    eprintln!(
+                        "==> Running '{}' ({}) -> `{}` (backend: {})",
+                        pkg.name,
+                        pkg.domain,
+                        bin_name,
+                        active_backend.label()
+                    );
+                    let status = runtime::exec_in_rootfs(
+                        &rootfs,
+                        &bin_name,
+                        args,
+                        &BTreeMap::new(),
+                        None,
+                        force_backend,
+                    )?;
+                    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+                }
+                Value::Shell(_) | Value::Env(_) => {
+                    if args.is_empty() {
+                        return Err(format!(
+                            "binding '{}' in {} is a Shell/Env, not a single executable.\n  \
+                             Use `graft develop {}` to enter an interactive dev shell, or pass a command after `--` (e.g. `graft run {} -- sh -c '...'`).",
+                            name,
+                            path.display(),
+                            path.display(),
+                            path.display()
+                        ));
+                    }
+                    let lockfile = if locked {
+                        Lockfile::load(&lock_path)?
+                    } else {
+                        let lf = resolve_and_lock_value(&name, &val, &store, false)?;
+                        let _ = lf.save(&lock_path);
+                        lf
+                    };
+                    let mut vars = BTreeMap::new();
+                    if let Value::Shell(ShellSpec { vars: sv, .. }) = &val {
+                        vars = sv.clone();
+                    }
+                    vars.entry("PS1".to_string())
+                        .or_insert_with(|| "(graft) $ ".to_string());
+
+                    let (primary_rootfs, shim_dir) =
+                        materialize_env_and_shims(&lockfile, &store, active_backend)?;
+                    let status = runtime::exec_in_rootfs(
+                        &primary_rootfs,
+                        &args[0],
+                        &args[1..],
+                        &vars,
+                        shim_dir.as_deref(),
+                        force_backend,
+                    )?;
+                    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+                }
+                other => Err(format!(
+                    "cannot run binding '{}' of type {} (expected Build, App, Pkg, Shell, or Env)",
+                    name, other
+                )),
+            }
+        }
+    }
+}
+
+fn materialize_env_and_shims(
+    lockfile: &Lockfile,
+    store: &Store,
+    active_backend: IsolationBackend,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
     eprintln!(
         "==> Materializing zero-patch FHS environment (backend: {})",
         active_backend.label()
     );
 
-    let mut vars = BTreeMap::new();
-    if let Value::Shell(ShellSpec { vars: sv, .. }) = &val {
-        vars = sv.clone();
-    }
-    vars.entry("PS1".to_string())
-        .or_insert_with(|| "(graft) $ ".to_string());
-
     let primary_key = if lockfile.environments.contains_key("primary") {
         "primary"
+    } else if lockfile.environments.contains_key("toolchain") {
+        "toolchain"
     } else {
         lockfile
             .environments
             .keys()
             .next()
-            .ok_or("no environments found to run")?
+            .ok_or("no environments found to materialize")?
             .as_str()
     };
 
@@ -511,26 +1049,162 @@ fn run_in_env(
         None
     };
 
-    let status = runtime::exec_in_rootfs(
-        &primary_rootfs,
-        &cmd[0],
-        &cmd[1..],
-        &vars,
-        shim_dir.as_deref(),
-        force_backend,
-    )?;
+    Ok((primary_rootfs, shim_dir))
+}
 
-    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+fn resolve_run_binary(
+    store: &Store,
+    locked_env: &LockedEnv,
+    rootfs: &Path,
+    explicit_program: Option<&str>,
+    preferred_pkg: Option<&str>,
+) -> Result<String, String> {
+    if let Some(prog) = explicit_program {
+        if runtime::resolve_bin_in_rootfs(rootfs, prog).is_some() {
+            return Ok(prog.to_string());
+        }
+        return Err(format!(
+            "program '{}' not found in FHS environment {}",
+            prog,
+            rootfs.display()
+        ));
+    }
+
+    if let Some(pref) = preferred_pkg {
+        if runtime::resolve_bin_in_rootfs(rootfs, pref).is_some() {
+            return Ok(pref.to_string());
+        }
+    }
+
+    // Inspect binaries belonging specifically to the root package(s) in CAS!
+    let root_name = preferred_pkg
+        .or_else(|| locked_env.roots.first().map(String::as_str))
+        .unwrap_or("");
+    let mut candidate_bins = Vec::new();
+    for lp in &locked_env.packages {
+        if lp.name == root_name || locked_env.roots.contains(&lp.name) {
+            for b in store.list_package_bins(&lp.sha256) {
+                if !candidate_bins.contains(&b) {
+                    candidate_bins.push(b);
+                }
+            }
+        }
+    }
+    candidate_bins.sort();
+
+    if candidate_bins.len() == 1 {
+        return Ok(candidate_bins.remove(0));
+    }
+    if let Some(pref) = preferred_pkg {
+        if candidate_bins.iter().any(|b| b == pref) {
+            return Ok(pref.to_string());
+        }
+    }
+    if !candidate_bins.is_empty() {
+        return Err(format!(
+            "package '{}' exposes multiple binaries: {:?}. Specify which one to run with `--program <name>`.",
+            root_name, candidate_bins
+        ));
+    }
+
+    Err(format!(
+        "no executable binary found for '{}' (pass `--program <name>` to override)",
+        root_name
+    ))
+}
+
+fn resolve_build_binary(
+    output_dir: &Path,
+    explicit_program: Option<&str>,
+    spec_main: Option<&str>,
+    build_name: &str,
+) -> Result<String, String> {
+    let bin_dir = output_dir.join("bin");
+    if let Some(prog) = explicit_program {
+        if bin_dir.join(prog).exists() {
+            return Ok(prog.to_string());
+        }
+        return Err(format!(
+            "program '{}' not found in build output {}",
+            prog,
+            bin_dir.display()
+        ));
+    }
+    if let Some(main) = spec_main {
+        if bin_dir.join(main).exists() {
+            return Ok(main.to_string());
+        }
+        return Err(format!(
+            "build.main '{}' not found in {}",
+            main,
+            bin_dir.display()
+        ));
+    }
+    if bin_dir.join(build_name).exists() {
+        return Ok(build_name.to_string());
+    }
+
+    let mut bins = Vec::new();
+    if let Ok(rd) = fs::read_dir(&bin_dir) {
+        for entry in rd.flatten() {
+            let meta = match entry.path().symlink_metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if !meta.file_type().is_dir() {
+                bins.push(entry.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    bins.sort();
+
+    if bins.len() == 1 {
+        return Ok(bins.remove(0));
+    }
+    if bins.is_empty() {
+        return Err(format!(
+            "build '{}' produced no executables in {}",
+            build_name,
+            bin_dir.display()
+        ));
+    }
+    Err(format!(
+        "build '{}' produced multiple binaries in $OUT/bin: {:?}. Set `main = \"...\"` in `build {{ ... }}` or pass `--program <name>`.",
+        build_name, bins
+    ))
 }
 
 fn read_source(file: &Path) -> Result<String, String> {
     fs::read_to_string(file).map_err(|e| format!("failed reading {}: {}", file.display(), e))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetMode {
+    Develop,
+    Run,
+    Build,
+}
+
 fn eval_target(
     file: &Path,
     target: Option<&str>,
     prefer_build: bool,
+) -> Result<(String, Value), String> {
+    eval_target_with_priority(
+        file,
+        target,
+        if prefer_build {
+            TargetMode::Build
+        } else {
+            TargetMode::Develop
+        },
+    )
+}
+
+fn eval_target_with_priority(
+    file: &Path,
+    target: Option<&str>,
+    mode: TargetMode,
 ) -> Result<(String, Value), String> {
     let src = read_source(file)?;
     let filename = file.display().to_string();
@@ -546,23 +1220,60 @@ fn eval_target(
     }
 
     if let Some(v) = output.bindings.get("default") {
-        if !prefer_build || matches!(v, Value::Build(_)) {
+        let matches_default = match mode {
+            TargetMode::Build => matches!(v, Value::Build(_)),
+            TargetMode::Develop => matches!(
+                v,
+                Value::Shell(_) | Value::Build(_) | Value::Env(_) | Value::App(_) | Value::Pkg(_)
+            ),
+            TargetMode::Run => matches!(
+                v,
+                Value::Build(_) | Value::App(_) | Value::Pkg(_) | Value::Shell(_) | Value::Env(_)
+            ),
+        };
+        if matches_default {
             return Ok(("default".to_string(), v.clone()));
         }
     }
 
-    for (k, v) in &output.bindings {
-        if prefer_build {
-            if matches!(v, Value::Build(_)) {
-                return Ok((k.clone(), v.clone()));
+    match mode {
+        TargetMode::Build => {
+            for (k, v) in &output.bindings {
+                if matches!(v, Value::Build(_)) {
+                    return Ok((k.clone(), v.clone()));
+                }
             }
-        } else if matches!(v, Value::Shell(_) | Value::Env(_) | Value::App(_)) {
-            return Ok((k.clone(), v.clone()));
+        }
+        TargetMode::Develop => {
+            // Priority: Shell -> Build -> Env -> App -> Pkg
+            for (k, v) in &output.bindings {
+                if matches!(v, Value::Shell(_)) {
+                    return Ok((k.clone(), v.clone()));
+                }
+            }
+            for (k, v) in &output.bindings {
+                if matches!(v, Value::Build(_) | Value::Env(_) | Value::App(_) | Value::Pkg(_)) {
+                    return Ok((k.clone(), v.clone()));
+                }
+            }
+        }
+        TargetMode::Run => {
+            // Priority: Build/App/Pkg -> Shell/Env
+            for (k, v) in &output.bindings {
+                if matches!(v, Value::Build(_) | Value::App(_) | Value::Pkg(_)) {
+                    return Ok((k.clone(), v.clone()));
+                }
+            }
+            for (k, v) in &output.bindings {
+                if matches!(v, Value::Shell(_) | Value::Env(_)) {
+                    return Ok((k.clone(), v.clone()));
+                }
+            }
         }
     }
 
     Err(format!(
-        "no matching runnable binding found in {} (define `let default = ...` or pass `--target <name>`)",
+        "no matching runnable binding found in {} (define `let default = ...` or pass `--target <name>` / `#<name>`)",
         filename
     ))
 }
@@ -928,5 +1639,224 @@ oniguruma
         assert_eq!(pkg.name, "jq");
         assert_eq!(pkg.version, "1.7.1-2");
         assert_eq!(pkg.depends, vec!["glibc", "oniguruma"]);
+    }
+
+    #[test]
+    fn test_shell_hook_and_merge() {
+        let src = r#"
+            import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+
+            let baseShell = shell {
+                env = compose alpine.{ busybox, jq },
+                vars = { GREETING = "hello" },
+                hook = "export BASE_HOOK=1",
+            }
+
+            let devShell = baseShell & {
+                vars = { EXTRA = "yes" },
+                shellHook = "export EXTRA_HOOK=2",
+            }
+        "#;
+        let (types, eval) = lang::check_and_eval(src).expect("shell with hook should eval");
+        assert_eq!(types.get("devShell"), Some(&Type::Shell));
+        match eval.bindings.get("devShell") {
+            Some(Value::Shell(sh)) => {
+                assert_eq!(sh.vars.get("GREETING").map(String::as_str), Some("hello"));
+                assert_eq!(sh.vars.get("EXTRA").map(String::as_str), Some("yes"));
+                assert_eq!(
+                    sh.hook.as_deref(),
+                    Some("export BASE_HOOK=1\nexport EXTRA_HOOK=2")
+                );
+            }
+            other => panic!("expected Shell, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_build_main_and_merge() {
+        let src = r#"
+            import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+
+            let baseApp = build {
+                name = "hello-tool",
+                toolchain = compose alpine.{ busybox },
+                run = cmd "mkdir -p $OUT/bin",
+                main = "hello",
+            }
+
+            let customApp = baseApp & {
+                main = "hello-v2",
+            }
+        "#;
+        let (types, eval) = lang::check_and_eval(src).expect("build with main should eval");
+        assert_eq!(types.get("customApp"), Some(&Type::Build));
+        match eval.bindings.get("customApp") {
+            Some(Value::Build(b)) => {
+                assert_eq!(b.name, "hello-tool");
+                assert_eq!(b.main.as_deref(), Some("hello-v2"));
+            }
+            other => panic!("expected Build, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_parse_installable_refs() {
+        // Default `.` resolves to `./graft.graft`
+        assert_eq!(
+            parse_installable(None, None).unwrap(),
+            InstallableRef::File {
+                path: PathBuf::from("./graft.graft"),
+                target: None,
+            }
+        );
+
+        // Flake-style `.#dev`
+        assert_eq!(
+            parse_installable(Some(".#dev"), None).unwrap(),
+            InstallableRef::File {
+                path: PathBuf::from("./graft.graft"),
+                target: Some("dev".into()),
+            }
+        );
+
+        // File path with `#target`
+        assert_eq!(
+            parse_installable(Some("examples/devshell.graft#custom"), None).unwrap(),
+            InstallableRef::File {
+                path: PathBuf::from("examples/devshell.graft"),
+                target: Some("custom".into()),
+            }
+        );
+
+        // Ad-hoc registry package (`alpine#jq`)
+        assert_eq!(
+            parse_installable(Some("alpine#jq"), None).unwrap(),
+            InstallableRef::Registry {
+                domain: AbiDomain {
+                    provider: "alpine".into(),
+                    release: "3.21".into(),
+                    arch: default_arch().into(),
+                },
+                packages: vec!["jq".into()],
+            }
+        );
+
+        // Registry with explicit release, arch, and multiple packages
+        assert_eq!(
+            parse_installable(Some("debian:trixie:aarch64#mawk,jq"), None).unwrap(),
+            InstallableRef::Registry {
+                domain: AbiDomain {
+                    provider: "debian".into(),
+                    release: "trixie".into(),
+                    arch: "aarch64".into(),
+                },
+                packages: vec!["mawk".into(), "jq".into()],
+            }
+        );
+
+        // Arch registry
+        assert_eq!(
+            parse_installable(Some("arch#ripgrep"), None).unwrap(),
+            InstallableRef::Registry {
+                domain: AbiDomain {
+                    provider: "arch".into(),
+                    release: "latest".into(),
+                    arch: default_arch().into(),
+                },
+                packages: vec!["ripgrep".into()],
+            }
+        );
+
+        // Conflict between `#target` and `--target`
+        assert!(parse_installable(Some("examples/devshell.graft#a"), Some("b")).is_err());
+        assert!(parse_installable(Some("alpine#jq"), Some("b")).is_err());
+        assert!(parse_installable(Some("alpine#"), None).is_err());
+    }
+
+    #[test]
+    fn test_resolve_build_binary_and_elf_interp() {
+        let tmp = std::env::temp_dir().join(format!("graft-test-bin-{}", std::process::id()));
+        let bin_dir = tmp.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("rg"), "#!/bin/sh\necho hi\n").unwrap();
+
+        // Single binary auto-discovered even when build name differs (`ripgrep` -> `rg`)
+        assert_eq!(
+            resolve_build_binary(&tmp, None, None, "ripgrep").unwrap(),
+            "rg"
+        );
+        // Explicit `main` overrides
+        fs::write(bin_dir.join("helper"), "#!/bin/sh\necho helper\n").unwrap();
+        assert_eq!(
+            resolve_build_binary(&tmp, None, Some("helper"), "ripgrep").unwrap(),
+            "helper"
+        );
+        // Multiple binaries without `main` or `--program` returns helpful error
+        let err = resolve_build_binary(&tmp, None, None, "ripgrep").unwrap_err();
+        assert!(err.contains("multiple binaries"), "unexpected err: {}", err);
+        // `--program` selects explicitly
+        assert_eq!(
+            resolve_build_binary(&tmp, Some("rg"), None, "ripgrep").unwrap(),
+            "rg"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Minimal synthetic ELF64 header with PT_INTERP (p_type = 3)
+        let mut elf = vec![0u8; 64 + 56];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize = 56
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+        elf[64..68].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
+        assert!(runtime::elf_has_interp(&elf));
+
+        // Change p_type to PT_LOAD (1) -> no PT_INTERP (static)
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        assert!(!runtime::elf_has_interp(&elf));
+    }
+
+    #[test]
+    fn test_cli_definition_and_develop_run_parsing() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+
+        // Verify `graft develop` parses with `-c` and hyphenated args
+        let cli = Cli::try_parse_from([
+            "graft",
+            "develop",
+            "examples/devshell.graft",
+            "-c",
+            "sh",
+            "-c",
+            "echo hi",
+        ])
+        .expect("develop -c should parse");
+        match cli.command {
+            Commands::Develop {
+                installable,
+                command,
+                ..
+            } => {
+                assert_eq!(installable.as_deref(), Some("examples/devshell.graft"));
+                assert_eq!(command, vec!["sh", "-c", "echo hi"]);
+            }
+            _ => panic!("expected Develop"),
+        }
+
+        // Verify `graft run` parses ad-hoc registry installable + forwarded args
+        let cli = Cli::try_parse_from(["graft", "run", "alpine#jq", "--", "--version"])
+            .expect("run alpine#jq should parse");
+        match cli.command {
+            Commands::Run {
+                installable, args, ..
+            } => {
+                assert_eq!(installable.as_deref(), Some("alpine#jq"));
+                assert_eq!(args, vec!["--version"]);
+            }
+            _ => panic!("expected Run"),
+        }
     }
 }

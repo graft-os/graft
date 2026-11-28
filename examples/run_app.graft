@@ -1,0 +1,29 @@
+-- Demonstrates `graft run` (like `nix run`) and `graft develop` (like `nix develop`)!
+--
+-- Try:
+--   graft run examples/run_app.graft -- world
+--   graft run examples/run_app.graft#jq -- --version
+--   graft develop examples/run_app.graft#dev
+--   graft develop examples/run_app.graft#dev -c sh -c 'echo "$DEV_BANNER"'
+
+import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+
+-- Runnable custom build (`graft run examples/run_app.graft -- Alice`)
+let default = build {
+  name = "greeter",
+  main = "greet",
+  toolchain = compose alpine.{ busybox },
+  run = cmd "mkdir -p \"$OUT/bin\" && printf '#!/bin/sh\\nname=\"$1\"\\n[ -n \"$name\" ] || name=Graft\\necho \"Hello, $name!\"\\n' > \"$OUT/bin/greet\" && chmod +x \"$OUT/bin/greet\"",
+}
+
+-- Direct runnable package (`graft run examples/run_app.graft#jq -- --version`)
+let jq = alpine.jq
+
+-- Dev shell with `hook` (`graft develop examples/run_app.graft#dev`)
+let dev = shell {
+  env = compose alpine.{ busybox, jq },
+  vars = {
+    DEV_BANNER = "Welcome to Graft dev shell!",
+  },
+  hook = "echo \"$DEV_BANNER\"",
+}

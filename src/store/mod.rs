@@ -56,6 +56,34 @@ impl Store {
         self.root.join("packages").join(sha256)
     }
 
+    /// List executable binaries provided directly by a single unpacked CAS package.
+    /// Useful for `graft run` to discover the main binary of a package whose binary name
+    /// differs from the distro package name (e.g. `ripgrep` -> `rg`).
+    pub fn list_package_bins(&self, sha256: &str) -> Vec<String> {
+        let pkg_dir = self.package_dir(sha256);
+        let mut bins = Vec::new();
+        for sub in ["usr/bin", "bin", "usr/sbin", "sbin"] {
+            let dir = pkg_dir.join(sub);
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let meta = match entry.path().symlink_metadata() {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    if meta.file_type().is_dir() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !bins.contains(&name) {
+                        bins.push(name);
+                    }
+                }
+            }
+        }
+        bins.sort();
+        bins
+    }
+
     /// Download any supported distro package archive (`.apk`, `.deb`, `.pkg.tar.zst`, `.pkg.tar.xz`, `.pkg.tar.gz`),
     /// verify SHA256, and unpack into `<store>/packages/<sha256>/` with file-level CAS deduplication.
     pub fn fetch_and_store_package(

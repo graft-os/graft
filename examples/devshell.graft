@@ -11,4 +11,7 @@ let default = shell {
   vars = {
     GREETING = "Hello from Graft zero-patch FHS!",
   },
+
+  -- Runs automatically when entering via `graft develop` (like Nix `shellHook`)
+  hook = "export GRAFT_HOOK_READY=1",
 }

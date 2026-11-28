@@ -801,7 +801,7 @@ impl TypeChecker {
                     if args.len() != 1 {
                         return Err(Diagnostic::new(
                             DiagnosticKind::TypeError,
-                            "shell expects 1 record argument: { env?, tools?, vars? }",
+                            "shell expects 1 record argument: { env?, tools?, vars?, hook? }",
                             span,
                         ));
                     }
@@ -841,6 +841,20 @@ impl TypeChecker {
                                 }
                             }
                         }
+                        for hook_field in ["hook", "shellHook"] {
+                            if let Some(hook_ty) = fields.get(hook_field) {
+                                if !matches!(hook_ty, Type::Str | Type::Cmd | Type::Any) {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::TypeError,
+                                        format!(
+                                            "shell.{} must be String or Cmd, found {}",
+                                            hook_field, hook_ty
+                                        ),
+                                        args[0].span,
+                                    ));
+                                }
+                            }
+                        }
                         return Ok(Type::Shell);
                     } else {
                         return Err(Diagnostic::new(
@@ -854,7 +868,7 @@ impl TypeChecker {
                     if args.len() != 1 {
                         return Err(Diagnostic::new(
                             DiagnosticKind::TypeError,
-                            "build expects 1 record argument: { name, toolchain, run, src? }",
+                            "build expects 1 record argument: { name, toolchain, run, src?, main? }",
                             span,
                         ));
                     }
@@ -877,6 +891,15 @@ impl TypeChecker {
                                 return Err(Diagnostic::new(
                                     DiagnosticKind::TypeError,
                                     format!("build.run must be a typed Cmd (use `cmd \"...\"`), found {}", run_ty),
+                                    args[0].span,
+                                ));
+                            }
+                        }
+                        if let Some(main_ty) = fields.get("main") {
+                            if !matches!(main_ty, Type::Str | Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!("build.main must be String, found {}", main_ty),
                                     args[0].span,
                                 ));
                             }

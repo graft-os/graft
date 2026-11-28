@@ -108,27 +108,35 @@ cargo run -- eval examples/module_match.graft
 # 4. Trigger compile-time ABI domain mismatch error
 cargo run -- check examples/type_error.graft
 
-# 5. Siphon Alpine 3.21 binaries into CAS and run them zero-patch
-cargo run -- run examples/devshell.graft -- sh -c 'echo "{\"msg\":\"$GREETING\"}" | jq .'
+# 5. `nix run`-style direct execution (ad-hoc registry packages, builds, or apps!)
+cargo run -- run alpine#jq -- --version
+cargo run -- run examples/run_app.graft -- Alice
+cargo run -- run examples/run_app.graft#jq -- --version
 
-# 6. Mix Alpine (musl) jq + Debian Bookworm (glibc) mawk in ONE pipeline!
+# 6. `nix develop`-style dev shells (with `hook` / `shellHook`, `-c`, or build toolchains!)
+cargo run -- develop examples/devshell.graft
+cargo run -- develop examples/devshell.graft -c sh -c 'echo "$GREETING (hook=$GRAFT_HOOK_READY)"'
+cargo run -- develop examples/run_app.graft#dev
+cargo run -- develop                     # auto-discovers ./graft.graft and loads its build toolchain!
+cargo run -- develop alpine#jq,curl      # ad-hoc interactive dev shell
+
+# 7. Mix Alpine (musl) jq + Debian Bookworm (glibc) mawk in ONE pipeline!
 cargo run -- run examples/cross_distro.graft -- sh -c 'echo "{\"v\":\"cross-distro\"}" | jq -r .v | mawk "{ print toupper(\$0) }"'
 
-# 7. Run a declarative sandboxed build with CA output hashing
+# 8. Run a declarative sandboxed build with CA output hashing
 cargo run -- build examples/custom_build.graft
 
-# 8. Self-install `graft` into ~/.graft/profile/bin (or install any package/build!)
+# 9. Self-install `graft` into ~/.graft/profile/bin (or install any package/build!)
 cargo run -- self-install
 cargo run -- profile list
 # Or build & install graft from its self-hosting recipe:
 # graft install graft.graft
 
-# 9. Enter an interactive zero-patch shell or lock/replay offline
+# 10. Lock & replay offline
 cargo run -- lock examples/devshell.graft -o graft.lock
 cargo run -- run examples/devshell.graft --locked -- jq --version
-cargo run -- shell examples/devshell.graft
 
-# 10. Inspect CAS deduplication stats
+# 11. Inspect CAS deduplication stats
 cargo run -- store
 ```
 

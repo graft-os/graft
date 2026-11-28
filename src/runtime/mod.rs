@@ -92,6 +92,234 @@ pub fn materialize_shims(
     Ok(exposed)
 }
 
+/// Detect the best available interactive shell inside a materialized FHS rootfs.
+pub fn detect_shell_in_rootfs(rootfs: &Path, preferred: Option<&str>) -> Result<String, String> {
+    if let Some(sh) = preferred {
+        if resolve_bin_in_rootfs(rootfs, sh).is_some() {
+            return Ok(sh.to_string());
+        }
+        return Err(format!(
+            "requested shell '{}' not found inside FHS environment {}",
+            sh,
+            rootfs.display()
+        ));
+    }
+    for candidate in ["bash", "zsh", "ash", "dash", "sh"] {
+        if resolve_bin_in_rootfs(rootfs, candidate).is_some() {
+            return Ok(candidate.to_string());
+        }
+    }
+    Err(format!(
+        "no POSIX shell (bash/zsh/ash/dash/sh) found inside FHS environment {}; add e.g. `busybox` or `bash` to your env",
+        rootfs.display()
+    ))
+}
+
+/// Execute a program inside an FHS rootfs, optionally running a `shellHook` first in the same
+/// environment so exported variables and setup commands take effect before `exec "$@"`.
+pub fn exec_in_rootfs_with_hook(
+    rootfs: &Path,
+    program: &str,
+    args: &[String],
+    extra_vars: &BTreeMap<String, String>,
+    shim_dir: Option<&Path>,
+    hook: Option<&str>,
+    force_backend: Option<IsolationBackend>,
+) -> Result<ExitStatus, String> {
+    if let Some(h) = hook.map(str::trim).filter(|s| !s.is_empty()) {
+        let script = format!("{}\nexec \"$@\"", h);
+        let mut sh_args = Vec::with_capacity(args.len() + 4);
+        sh_args.push("-c".to_string());
+        sh_args.push(script);
+        sh_args.push("graft-develop".to_string());
+        sh_args.push(program.to_string());
+        sh_args.extend(args.iter().cloned());
+        return exec_in_rootfs(rootfs, "sh", &sh_args, extra_vars, shim_dir, force_backend);
+    }
+    exec_in_rootfs(rootfs, program, args, extra_vars, shim_dir, force_backend)
+}
+
+/// Execute a built artifact binary (`<output_dir>/bin/<bin_name>`) inside its build toolchain's
+/// zero-patch FHS rootfs so dynamic musl/glibc executables, static binaries, and scripts all run cleanly.
+pub fn exec_build_output(
+    tc_rootfs: &Path,
+    output_dir: &Path,
+    bin_name: &str,
+    args: &[String],
+    extra_vars: &BTreeMap<String, String>,
+    force_backend: Option<IsolationBackend>,
+) -> Result<ExitStatus, String> {
+    let host_bin = output_dir.join("bin").join(bin_name);
+    if !host_bin.exists() {
+        return Err(format!(
+            "built binary '{}' not found at {}",
+            bin_name,
+            host_bin.display()
+        ));
+    }
+
+    let backend = force_backend.unwrap_or_else(detect_backend);
+    let cwd = std::env::current_dir().map_err(|e| format!("getcwd error: {}", e))?;
+
+    match backend {
+        IsolationBackend::Bubblewrap => {
+            let mut cmd = Command::new("bwrap");
+            cmd.arg("--ro-bind")
+                .arg(tc_rootfs)
+                .arg("/")
+                .arg("--ro-bind")
+                .arg(output_dir)
+                .arg("/graft-out")
+                .arg("--dev")
+                .arg("/dev")
+                .arg("--proc")
+                .arg("/proc")
+                .arg("--tmpfs")
+                .arg("/tmp")
+                .arg("--bind")
+                .arg(&cwd)
+                .arg("/work")
+                .arg("--chdir")
+                .arg("/work");
+
+            if Path::new("/etc/resolv.conf").exists() {
+                cmd.arg("--ro-bind")
+                    .arg("/etc/resolv.conf")
+                    .arg("/etc/resolv.conf");
+            }
+
+            cmd.arg("--clearenv")
+                .arg("--setenv")
+                .arg("PATH")
+                .arg("/graft-out/bin:/usr/local/bin:/usr/bin:/bin")
+                .arg("--setenv")
+                .arg("HOME")
+                .arg("/tmp")
+                .arg("--setenv")
+                .arg("GRAFT_ENV")
+                .arg("1");
+
+            if let Ok(term) = std::env::var("TERM") {
+                cmd.arg("--setenv").arg("TERM").arg(term);
+            }
+            for (k, v) in extra_vars {
+                cmd.arg("--setenv").arg(k).arg(v);
+            }
+
+            cmd.arg("--")
+                .arg(format!("/graft-out/bin/{}", bin_name))
+                .args(args);
+            cmd.status()
+                .map_err(|e| format!("failed spawning bwrap for build output: {}", e))
+        }
+        IsolationBackend::UnshareChroot | IsolationBackend::DirectLoader => {
+            let bytes = fs::read(&host_bin).unwrap_or_default();
+            let is_elf = bytes.len() >= 4 && &bytes[..4] == b"\x7fELF";
+            let is_dynamic_elf = is_elf && elf_has_interp(&bytes);
+
+            let mut lib_dirs = Vec::new();
+            let out_lib = output_dir.join("lib");
+            if out_lib.exists() {
+                lib_dirs.push(out_lib.display().to_string());
+            }
+            let tc_lib = build_library_path(tc_rootfs);
+            if !tc_lib.is_empty() {
+                lib_dirs.push(tc_lib);
+            }
+            let lib_path = lib_dirs.join(":");
+
+            let loader = find_dynamic_loader(tc_rootfs);
+            let loader_bin_dir = if let Some(ref ld) = loader {
+                ensure_direct_loader_shims(tc_rootfs, ld, &lib_path).ok()
+            } else {
+                None
+            };
+
+            let mut path_dirs = vec![output_dir.join("bin").display().to_string()];
+            if let Some(ref ldir) = loader_bin_dir {
+                path_dirs.push(ldir.display().to_string());
+            }
+            path_dirs.push(tc_rootfs.join("usr/bin").display().to_string());
+            path_dirs.push(tc_rootfs.join("bin").display().to_string());
+            let path_env = path_dirs.join(":");
+
+            let mut cmd = if is_dynamic_elf {
+                if let Some(ref ld) = loader {
+                    let mut c = Command::new(ld);
+                    c.arg("--argv0")
+                        .arg(bin_name)
+                        .arg("--library-path")
+                        .arg(&lib_path)
+                        .arg(&host_bin)
+                        .args(args);
+                    c
+                } else {
+                    let mut c = Command::new(&host_bin);
+                    c.args(args);
+                    c
+                }
+            } else if !is_elf && bytes.starts_with(b"#!/bin/sh") {
+                if let (Some(sh), Some(ref ld)) = (resolve_bin_in_rootfs(tc_rootfs, "sh"), &loader)
+                {
+                    let mut c = Command::new(ld);
+                    c.arg("--argv0")
+                        .arg("sh")
+                        .arg("--library-path")
+                        .arg(&lib_path)
+                        .arg(&sh)
+                        .arg(&host_bin)
+                        .args(args);
+                    c
+                } else {
+                    let mut c = Command::new(&host_bin);
+                    c.args(args);
+                    c
+                }
+            } else {
+                let mut c = Command::new(&host_bin);
+                c.args(args);
+                c
+            };
+
+            cmd.env("PATH", path_env).env("GRAFT_ENV", "1");
+            for (k, v) in extra_vars {
+                cmd.env(k, v);
+            }
+            cmd.status()
+                .map_err(|e| format!("failed executing built binary '{}': {}", bin_name, e))
+        }
+    }
+}
+
+/// Returns true if the given ELF64 little-endian binary has a `PT_INTERP` program header
+/// (i.e. it is dynamically linked and requires a dynamic loader).
+pub fn elf_has_interp(bytes: &[u8]) -> bool {
+    // ELF64 little-endian header is 64 bytes
+    if bytes.len() < 64 || &bytes[..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+        return false;
+    }
+    let e_phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let e_phentsize = u16::from_le_bytes(bytes[54..56].try_into().unwrap()) as usize;
+    let e_phnum = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
+    if e_phentsize < 4 {
+        return false;
+    }
+    for i in 0..e_phnum {
+        let Some(off) = e_phoff.checked_add(i.saturating_mul(e_phentsize)) else {
+            return false;
+        };
+        if off + 4 > bytes.len() {
+            return false;
+        }
+        let p_type = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        if p_type == 3 {
+            // PT_INTERP
+            return true;
+        }
+    }
+    false
+}
+
 /// Execute a command inside a zero-patch virtual FHS rootfs without modifying any ELF binaries.
 pub fn exec_in_rootfs(
     rootfs: &Path,

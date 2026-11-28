@@ -47,6 +47,7 @@ pub struct ShellSpec {
     pub env: Option<EnvSpec>,
     pub tools: Vec<AppSpec>,
     pub vars: BTreeMap<String, String>,
+    pub hook: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +65,7 @@ pub struct BuildSpec {
     pub toolchain: Option<EnvSpec>,
     pub src: Option<String>,
     pub run: CmdSpec,
+    pub main: Option<String>,
 }
 
 /// Declarative OS service definition inside `system { services = { ... } }`
@@ -705,7 +707,38 @@ impl Evaluator {
                         sh.vars.insert(k, value_to_plain_string(&v));
                     }
                 }
+                if let Some(hook_val) = map.get("hook").or_else(|| map.get("shellHook")) {
+                    let next_hook = match hook_val {
+                        Value::Cmd(c) => c.rendered.clone(),
+                        other => value_to_plain_string(other),
+                    };
+                    sh.hook = match sh.hook {
+                        Some(prev) if !prev.is_empty() && !next_hook.is_empty() => {
+                            Some(format!("{}\n{}", prev, next_hook))
+                        }
+                        _ => Some(next_hook),
+                    };
+                }
                 Ok(Value::Shell(sh))
+            }
+            (BinaryOp::Merge, Value::Build(mut b), Value::Record(rec)) => {
+                let map = self.force_record_to_map(&rec)?;
+                if let Some(v) = map.get("name") {
+                    b.name = value_to_plain_string(v);
+                }
+                if let Some(Value::Env(e)) = map.get("toolchain") {
+                    b.toolchain = Some(e.clone());
+                }
+                if let Some(v) = map.get("src") {
+                    b.src = Some(value_to_plain_string(v));
+                }
+                if let Some(Value::Cmd(c)) = map.get("run") {
+                    b.run = c.clone();
+                }
+                if let Some(v) = map.get("main") {
+                    b.main = Some(value_to_plain_string(v));
+                }
+                Ok(Value::Build(b))
             }
             (BinaryOp::Merge, Value::System(mut sys), Value::Record(rec)) => {
                 let map = self.force_record_to_map(&rec)?;
@@ -910,7 +943,19 @@ impl Evaluator {
                         vars.insert(k, value_to_plain_string(&v));
                     }
                 }
-                Ok(Value::Shell(ShellSpec { env, tools, vars }))
+                let hook = rec
+                    .get("hook")
+                    .or_else(|| rec.get("shellHook"))
+                    .map(|v| match v {
+                        Value::Cmd(c) => c.rendered.clone(),
+                        other => value_to_plain_string(other),
+                    });
+                Ok(Value::Shell(ShellSpec {
+                    env,
+                    tools,
+                    vars,
+                    hook,
+                }))
             }
             "build" => {
                 let rec = match args.into_iter().next() {
@@ -932,6 +977,7 @@ impl Evaluator {
                     _ => None,
                 };
                 let src = rec.get("src").map(value_to_plain_string);
+                let main = rec.get("main").map(value_to_plain_string);
                 let run = match rec.get("run") {
                     Some(Value::Cmd(c)) => c.clone(),
                     _ => {
@@ -947,6 +993,7 @@ impl Evaluator {
                     toolchain,
                     src,
                     run,
+                    main,
                 }))
             }
             "system" => {
