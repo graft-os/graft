@@ -1,12 +1,12 @@
 -- Declarative custom build demo (`graft build examples/custom_build.graft`)
--- 99% siphoned toolchain (Alpine 3.21 busybox + jq), 1% custom build script!
+-- 99% siphoned Debian 13 ("trixie") toolchain, 1% custom build script!
 -- Outputs are cached by input hash and tagged with a Content-Addressed output hash.
 
-import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
 
 let default = build {
   name = "feature-report",
-  toolchain = compose alpine.{ busybox, jq },
+  toolchain = compose debian.{ bash, coreutils, jq },
   src = ./data.json,
   run = cmd "jq -r '\"# \" + .project + \"\\n\" + (.features | map(\"- \" + .) | join(\"\\n\"))' \"$SRC\" > \"$OUT/REPORT.md\"",
 }

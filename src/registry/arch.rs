@@ -1,5 +1,5 @@
 use crate::lang::types::AbiDomain;
-use crate::registry::{PackageMeta, RegistryIndex};
+use crate::registry::{http_get_bytes, PackageMeta, RegistryIndex};
 use flate2::read::GzDecoder;
 use ruzstd::StreamingDecoder;
 use std::fs;
@@ -48,16 +48,15 @@ pub fn load_arch_index(
                 .map_err(|e| format!("failed reading cached Arch db: {}", e))?
         } else {
             eprintln!("  [fetch] {}", db_url);
-            match ureq::get(&db_url).call() {
-                Ok(resp) => {
-                    let mut buf = Vec::new();
-                    resp.into_reader()
-                        .read_to_end(&mut buf)
-                        .map_err(|e| format!("error reading Arch .db: {}", e))?;
+            match http_get_bytes(&db_url) {
+                Ok(buf) => {
                     if let Some(parent) = cache_file.parent() {
                         fs::create_dir_all(parent).map_err(|e| format!("mkdir cache dir: {}", e))?;
                     }
-                    let _ = fs::write(&cache_file, &buf);
+                    let tmp = cache_file.with_extension(format!("tmp-{}", std::process::id()));
+                    if fs::write(&tmp, &buf).is_ok() {
+                        let _ = fs::rename(&tmp, &cache_file);
+                    }
                     buf
                 }
                 Err(e) if repo == "multilib" => {
@@ -65,7 +64,7 @@ pub fn load_arch_index(
                     continue;
                 }
                 Err(e) => {
-                    return Err(format!("HTTP error fetching {}: {}", db_url, e));
+                    return Err(e);
                 }
             }
         };
@@ -147,6 +146,7 @@ pub fn parse_arch_desc(desc: &str, repo_base_url: &str) -> Option<PackageMeta> {
     let mut sha256 = String::new();
     let mut depends = Vec::new();
     let mut provides = Vec::new();
+    let mut conflicts = Vec::new();
 
     let mut current_section = "";
     for raw_line in desc.lines() {
@@ -176,6 +176,7 @@ pub fn parse_arch_desc(desc: &str, repo_base_url: &str) -> Option<PackageMeta> {
             "%SHA256SUM%" => sha256 = line.to_string(),
             "%DEPENDS%" => depends.push(line.to_string()),
             "%PROVIDES%" => provides.push(line.to_string()),
+            "%CONFLICTS%" => conflicts.push(line.to_string()),
             _ => {}
         }
     }
@@ -196,9 +197,10 @@ pub fn parse_arch_desc(desc: &str, repo_base_url: &str) -> Option<PackageMeta> {
         upstream_checksum: sha256,
         download_url,
         depends,
+        recommends: Vec::new(),
         provides,
         provider_priority: 0,
-        conflicts: Vec::new(),
+        conflicts,
         essential: false,
     })
 }

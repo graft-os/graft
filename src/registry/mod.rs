@@ -7,7 +7,45 @@ pub mod version;
 use crate::lang::types::AbiDomain;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
+use std::time::Duration;
+
+/// HTTP GET with timeouts and bounded retries for transient network / 5xx mirror errors.
+pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .timeout_write(Duration::from_secs(15))
+        .build();
+
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        match agent.get(url).call() {
+            Ok(resp) => {
+                let mut buf = Vec::new();
+                match resp.into_reader().read_to_end(&mut buf) {
+                    Ok(_) => return Ok(buf),
+                    Err(e) => {
+                        last_err = format!("error reading {}: {}", url, e);
+                    }
+                }
+            }
+            Err(ureq::Error::Status(code, _)) if (400..500).contains(&code) && code != 429 => {
+                // Client errors (404, 403, ...) will not succeed on retry.
+                return Err(format!("HTTP {} fetching {}", code, url));
+            }
+            Err(e) => {
+                last_err = format!("HTTP error fetching {}: {}", url, e);
+            }
+        }
+        if attempt < 2 {
+            let delay_ms = 250u64 << attempt;
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+    }
+    Err(last_err)
+}
 
 /// Unified Package Intermediate Representation (IR) shared across all foreign distro providers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,17 +57,20 @@ pub struct PackageMeta {
     pub license: String,
     pub size: u64,
     pub installed_size: u64,
-    /// Upstream checksum token (Alpine Q1..., Debian/Arch SHA256 hex)
+    /// Upstream checksum token (Debian/Arch SHA256 hex, Alpine Q1...)
     pub upstream_checksum: String,
-    /// Direct download URL for the binary package archive (`.apk`, `.deb`, `.pkg.tar.zst`)
+    /// Direct download URL for the binary package archive (`.deb`, `.pkg.tar.zst`, `.apk`)
     pub download_url: String,
-    /// Raw dependency specs (supports Alpine `so:...`, Debian OR `a|b`, Arch `foo>=1.0`)
+    /// Raw dependency specs (supports Debian OR `a|b`, versioned `libc6>=2.36`, Arch `foo>=1.0`, Alpine `so:...`)
     pub depends: Vec<String>,
-    /// Virtual capabilities provided by this package
+    /// Optional Debian `Recommends` relations (same syntax as `depends`)
+    #[serde(default)]
+    pub recommends: Vec<String>,
+    /// Virtual capabilities provided by this package (optionally versioned, e.g. `foo=1.2`)
     pub provides: Vec<String>,
     pub provider_priority: u32,
-    /// Packages this one cannot be installed alongside (Debian `Conflicts` + `Breaks`), with
-    /// optional version constraints (`foo<2.0`).
+    /// Packages this one cannot be installed alongside (Debian `Conflicts` + `Breaks`, Arch `CONFLICTS`),
+    /// with optional version constraints (`foo<2.0`).
     #[serde(default)]
     pub conflicts: Vec<String>,
     /// Debian `Essential: yes`: always installed, never declared as a dependency.
@@ -89,6 +130,47 @@ impl RegistryIndex {
                 .max_by(|a, b| version::compare(&a.version, &b.version))
         })
     }
+
+    /// Returns all versions of `name` matching every constraint in `constraints`, sorted newest-first.
+    pub fn get_all_matching<'a>(
+        &'a self,
+        name: &str,
+        constraints: &[&version::Constraint],
+    ) -> Vec<&'a PackageMeta> {
+        let Some(versions) = self.packages.get(name) else {
+            return Vec::new();
+        };
+        let mut out: Vec<&PackageMeta> = versions
+            .iter()
+            .filter(|m| constraints.iter().all(|c| c.matches(&m.version)))
+            .collect();
+        out.sort_by(|a, b| version::compare(&b.version, &a.version));
+        out
+    }
+
+    /// Returns true if `pkg` satisfies virtual capability `constraint` via its `provides` list.
+    /// If `constraint` is versioned, a matching `provides` entry must either carry a version
+    /// that satisfies `constraint` (e.g. `foo=1.2`), or (for unversioned virtual provides when
+    /// the constraint is unversioned) simply match the capability name.
+    pub fn provides_satisfies(pkg: &PackageMeta, constraint: &version::Constraint) -> bool {
+        for raw in &pkg.provides {
+            let p = version::Constraint::parse(raw);
+            if p.name != constraint.name {
+                continue;
+            }
+            if constraint.op.is_none() {
+                return true;
+            }
+            if let Some(ref pver) = p.version {
+                if constraint.matches(pver) {
+                    return true;
+                }
+            } else if constraint.matches(&pkg.version) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 pub fn strip_version_constraint(spec: &str) -> &str {
@@ -108,11 +190,11 @@ pub fn load_registry_index(
     refresh: bool,
 ) -> Result<RegistryIndex, String> {
     match domain.provider.as_str() {
-        "alpine" => alpine::load_alpine_index(domain, cache_dir, refresh),
         "debian" => debian::load_debian_index(domain, cache_dir, refresh),
         "arch" => arch::load_arch_index(domain, cache_dir, refresh),
+        "alpine" => alpine::load_alpine_index(domain, cache_dir, refresh),
         other => Err(format!(
-            "unsupported registry provider '{}' (supported live providers: alpine, debian, arch)",
+            "unsupported registry provider '{}' (supported live providers: debian, arch, alpine)",
             other
         )),
     }

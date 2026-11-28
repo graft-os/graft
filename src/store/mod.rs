@@ -160,13 +160,7 @@ impl Store {
             "  [fetch] {}-{} ({})",
             meta.name, meta.version, meta.download_url
         );
-        let resp = ureq::get(&meta.download_url)
-            .call()
-            .map_err(|e| format!("HTTP error fetching {}: {}", meta.download_url, e))?;
-        let mut pkg_bytes = Vec::new();
-        resp.into_reader()
-            .read_to_end(&mut pkg_bytes)
-            .map_err(|e| format!("error downloading {}: {}", meta.download_url, e))?;
+        let pkg_bytes = crate::registry::http_get_bytes(&meta.download_url)?;
 
         let sha256 = sha256_hex(&pkg_bytes);
         if let Some(expected) = expected_sha256 {
@@ -247,7 +241,12 @@ impl Store {
         let key = format!("{}|{}", url, upstream_checksum);
         map.insert(key, sha256.to_string());
         if let Ok(json) = serde_json::to_string_pretty(&map) {
-            let _ = fs::write(path, json);
+            let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+            if fs::write(&tmp, json + "\n").is_ok() {
+                if fs::rename(&tmp, &path).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
         }
     }
 
@@ -268,6 +267,7 @@ impl Store {
             upstream_checksum: locked.upstream_checksum.clone(),
             download_url: locked.url.clone(),
             depends: locked.depends.clone(),
+            recommends: Vec::new(),
             provides: Vec::new(),
             provider_priority: 0,
             conflicts: Vec::new(),
@@ -283,10 +283,10 @@ impl Store {
         bytes: &[u8],
         dest_dir: &Path,
     ) -> Result<(), String> {
-        if url.ends_with(".apk") {
-            self.extract_apk_to_dir(bytes, dest_dir)
-        } else if url.ends_with(".deb") || bytes.starts_with(b"!<arch>\n") {
+        if url.ends_with(".deb") || bytes.starts_with(b"!<arch>\n") {
             self.extract_deb_to_dir(bytes, dest_dir)
+        } else if url.ends_with(".apk") {
+            self.extract_apk_to_dir(bytes, dest_dir)
         } else if url.ends_with(".zst") || bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
             let mut tar_bytes = Vec::new();
             let mut dec = StreamingDecoder::new(Cursor::new(bytes))
@@ -300,8 +300,13 @@ impl Store {
             lzma_rs::xz_decompress(&mut cur, &mut tar_bytes)
                 .map_err(|e| format!("xz decode error: {}", e))?;
             self.extract_tar_bytes(&tar_bytes, dest_dir)
-        } else {
+        } else if url.ends_with(".tar.gz") || url.ends_with(".tgz") {
             self.extract_apk_to_dir(bytes, dest_dir)
+        } else {
+            Err(format!(
+                "unsupported package archive format for '{}' (expected .deb, .pkg.tar.zst/.xz/.gz, or .apk)",
+                url
+            ))
         }
     }
 
@@ -409,17 +414,22 @@ impl Store {
                 }
             }
 
-            // Refuse entries whose parent path goes through a symlink created earlier in this
-            // archive (e.g. `a -> /etc` followed by `a/passwd`): that would write outside dest_dir.
-            if has_symlink_ancestor(dest_dir, &rel_path) {
-                eprintln!(
-                    "  [warn] skipping archive entry '{}' (parent is a symlink)",
-                    rel_path.display()
-                );
-                continue;
-            }
-
-            let target_path = dest_dir.join(&rel_path);
+            // If any parent component is a symlink (e.g. Debian usrmerge `bin -> usr/bin`),
+            // resolve it strictly inside `dest_dir`; refuse anything that escapes `dest_dir`.
+            let target_path = if has_symlink_ancestor(dest_dir, &rel_path) {
+                match resolve_entry_in_root(dest_dir, &rel_path) {
+                    Some(resolved) => resolved,
+                    None => {
+                        eprintln!(
+                            "  [warn] skipping archive entry '{}' (symlink escapes package root)",
+                            rel_path.display()
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                dest_dir.join(&rel_path)
+            };
             let entry_type = entry.header().entry_type();
             let uid = entry.header().uid().unwrap_or(0);
             let gid = entry.header().gid().unwrap_or(0);
@@ -436,6 +446,11 @@ impl Store {
 
             match entry_type {
                 EntryType::Directory => {
+                    if let Ok(m) = target_path.symlink_metadata() {
+                        if !m.file_type().is_dir() && !m.file_type().is_symlink() {
+                            remove_any(&target_path);
+                        }
+                    }
                     fs::create_dir_all(&target_path)
                         .map_err(|e| format!("mkdir {}: {}", target_path.display(), e))?;
                 }
@@ -464,24 +479,38 @@ impl Store {
                             fs::create_dir_all(parent)
                                 .map_err(|e| format!("mkdir symlink parent: {}", e))?;
                         }
-                        if target_path.exists() || target_path.symlink_metadata().is_ok() {
-                            let _ = fs::remove_file(&target_path);
+                        if target_path.symlink_metadata().is_ok() {
+                            remove_any(&target_path);
                         }
-                        let _ = symlink(link_target.as_ref(), &target_path);
+                        symlink(link_target.as_ref(), &target_path).map_err(|e| {
+                            format!(
+                                "symlink {} -> {}: {}",
+                                target_path.display(),
+                                link_target.display(),
+                                e
+                            )
+                        })?;
                     }
                 }
                 EntryType::Link => {
                     if let Ok(Some(link_target)) = entry.link_name() {
                         if let Some(link_rel) = sanitize_rel_path(link_target.as_ref()) {
-                            let src = dest_dir.join(link_rel);
+                            let src = if has_symlink_ancestor(dest_dir, &link_rel) {
+                                match resolve_entry_in_root(dest_dir, &link_rel) {
+                                    Some(p) => p,
+                                    None => continue,
+                                }
+                            } else {
+                                dest_dir.join(&link_rel)
+                            };
                             if let Some(parent) = target_path.parent() {
                                 fs::create_dir_all(parent)
                                     .map_err(|e| format!("mkdir hardlink parent: {}", e))?;
                             }
-                            if target_path.exists() || target_path.symlink_metadata().is_ok() {
-                                let _ = fs::remove_file(&target_path);
+                            if target_path.symlink_metadata().is_ok() {
+                                remove_any(&target_path);
                             }
-                            let src_is_file = !has_symlink_ancestor(dest_dir, &link_rel_check(&src, dest_dir))
+                            let src_is_file = src.starts_with(dest_dir)
                                 && fs::symlink_metadata(&src).map(|m| m.is_file()).unwrap_or(false);
                             if src_is_file {
                                 let _ = fs::hard_link(&src, &target_path);
@@ -596,11 +625,19 @@ impl Store {
         let shard = &hash[..2];
         let dir = self.root.join("objects").join(shard);
         fs::create_dir_all(&dir).map_err(|e| format!("mkdir objects shard: {}", e))?;
-        let obj_path = dir.join(format!("{}-{:03o}", hash, mode));
+        // Strip all write bits (e.g. 0755 -> 0555, 0644 -> 0444) so hardlinked CAS blobs
+        // are immutable at the kernel level and can never be corrupted in place.
+        let ro_mode = (mode & 0o777) & !0o222;
+        let ro_mode = if (ro_mode & 0o400) == 0 {
+            ro_mode | 0o444
+        } else {
+            ro_mode
+        };
+        let obj_path = dir.join(format!("{}-{:03o}", hash, ro_mode));
         if !obj_path.exists() {
             let tmp = dir.join(format!(".tmp-{}-{}", hash, std::process::id()));
             fs::write(&tmp, bytes).map_err(|e| format!("write CAS object: {}", e))?;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(ro_mode));
             if fs::rename(&tmp, &obj_path).is_err() {
                 let _ = fs::remove_file(&tmp);
             }
@@ -635,14 +672,21 @@ impl Store {
             return Ok((env_hash, rootfs));
         }
 
-        if rootfs.exists() {
-            let _ = fs::remove_dir_all(&rootfs);
+        // Stage into a temporary directory and commit atomically so interrupted runs never leave
+        // a half-built FHS environment behind.
+        let tmp_env = self
+            .root
+            .join("envs")
+            .join(format!(".tmp-{}-{}", env_hash, std::process::id()));
+        if tmp_env.exists() {
+            let _ = fs::remove_dir_all(&tmp_env);
         }
-        fs::create_dir_all(&rootfs).map_err(|e| format!("mkdir rootfs: {}", e))?;
+        let tmp_rootfs = tmp_env.join("rootfs");
+        fs::create_dir_all(&tmp_rootfs).map_err(|e| format!("mkdir rootfs: {}", e))?;
 
         for pkg in packages {
             let pkg_dir = self.ensure_locked_package(pkg)?;
-            link_tree(&pkg_dir, &rootfs, &rootfs)?;
+            link_tree(&pkg_dir, &tmp_rootfs, &tmp_rootfs)?;
         }
 
         // Only create FHS dirs the packages didn't provide (as dirs *or* usrmerge symlinks)
@@ -658,24 +702,38 @@ impl Store {
             "work",
             "graft-shims",
         ] {
-            let p = rootfs.join(dir);
+            let p = tmp_rootfs.join(dir);
             if p.symlink_metadata().is_err() {
                 fs::create_dir_all(&p).map_err(|e| format!("mkdir fhs {}: {}", dir, e))?;
             }
         }
 
-        ensure_fhs_compat_symlinks(&rootfs);
+        ensure_fhs_compat_symlinks(&tmp_rootfs);
 
-        let etc_passwd = rootfs.join("etc/passwd");
-        if !etc_passwd.exists() {
+        let etc_passwd = tmp_rootfs.join("etc/passwd");
+        if etc_passwd.symlink_metadata().is_err() {
             let _ = fs::write(&etc_passwd, "root:x:0:0:root:/root:/bin/sh\n");
         }
-        let etc_group = rootfs.join("etc/group");
-        if !etc_group.exists() {
+        let etc_group = tmp_rootfs.join("etc/group");
+        if etc_group.symlink_metadata().is_err() {
             let _ = fs::write(&etc_group, "root:x:0:\n");
         }
 
-        fs::write(&marker, &env_hash).map_err(|e| format!("write env marker: {}", e))?;
+        fs::write(tmp_env.join(".graft-complete"), &env_hash)
+            .map_err(|e| format!("write env marker: {}", e))?;
+
+        if env_dir.exists() {
+            let _ = fs::remove_dir_all(&env_dir);
+        }
+        if let Err(e) = fs::rename(&tmp_env, &env_dir) {
+            // Another process may have materialized the identical immutable env concurrently.
+            if marker.exists() {
+                let _ = fs::remove_dir_all(&tmp_env);
+            } else {
+                let _ = fs::remove_dir_all(&tmp_env);
+                return Err(format!("commit env {}: {}", env_dir.display(), e));
+            }
+        }
         Ok((env_hash, rootfs))
     }
 
@@ -788,11 +846,32 @@ impl Store {
 }
 
 fn ensure_fhs_compat_symlinks(rootfs: &Path) {
-    // Mount points used by the bwrap runtime/builder (`--ro-bind rootfs /` cannot create them)
-    for d in ["work", "out", "tmp", "proc", "dev", "graft-shims", "graft-envs"] {
+    // Mount points used by the bwrap / unshare runtime and builder (`--ro-bind rootfs /` cannot create them)
+    for d in ["work", "out", "tmp", "proc", "dev", "graft-shims", "graft-envs", "graft-out"] {
         let p = rootfs.join(d);
         if p.symlink_metadata().is_err() {
             let _ = fs::create_dir_all(&p);
+        }
+    }
+    // Pre-create empty bind-mount targets under `/dev` so unshare sandboxes can bind host
+    // character devices directly onto a read-only rootfs without mounting a `nodev` tmpfs.
+    if rootfs.join("dev").is_dir() {
+        for node in ["null", "zero", "urandom", "random", "full", "tty"] {
+            let p = rootfs.join("dev").join(node);
+            if p.symlink_metadata().is_err() {
+                let _ = fs::write(&p, b"");
+            }
+        }
+        for (name, target) in [
+            ("fd", "/proc/self/fd"),
+            ("stdin", "/proc/self/fd/0"),
+            ("stdout", "/proc/self/fd/1"),
+            ("stderr", "/proc/self/fd/2"),
+        ] {
+            let p = rootfs.join("dev").join(name);
+            if p.symlink_metadata().is_err() {
+                let _ = symlink(target, &p);
+            }
         }
     }
     let resolv = rootfs.join("etc/resolv.conf");
@@ -800,7 +879,13 @@ fn ensure_fhs_compat_symlinks(rootfs: &Path) {
         let _ = fs::write(&resolv, b"");
     }
 
-    if rootfs.join("bin/busybox").exists() {
+    // Only populate busybox applets if busybox is actually installed as a real file (not a host symlink).
+    if rootfs
+        .join("bin/busybox")
+        .symlink_metadata()
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+    {
         for applet in [
             "sh", "ash", "env", "ls", "cat", "echo", "mkdir", "rm", "cp", "mv", "grep",
             "sed", "awk", "tr", "uname", "pwd", "head", "tail", "wc", "sort", "uniq",
@@ -813,13 +898,14 @@ fn ensure_fhs_compat_symlinks(rootfs: &Path) {
         }
     }
 
+    // Ensure `/bin/sh` exists (prefer Debian bash/dash before busybox)
     let bin_sh = rootfs.join("bin/sh");
     if bin_sh.symlink_metadata().is_err() {
         for (check_rel, target) in [
-            ("usr/bin/dash", "/usr/bin/dash"),
-            ("bin/dash", "/bin/dash"),
             ("usr/bin/bash", "/usr/bin/bash"),
             ("bin/bash", "/bin/bash"),
+            ("usr/bin/dash", "/usr/bin/dash"),
+            ("bin/dash", "/bin/dash"),
             ("usr/bin/busybox", "/usr/bin/busybox"),
             ("bin/busybox", "/bin/busybox"),
         ] {
@@ -830,15 +916,39 @@ fn ensure_fhs_compat_symlinks(rootfs: &Path) {
         }
     }
 
-    let ld_dst = rootfs.join("lib64/ld-linux-x86-64.so.2");
-    if ld_dst.symlink_metadata().is_err() {
+    // Ensure glibc dynamic linker compatibility symlinks for x86_64 and aarch64
+    let ld_x86 = rootfs.join("lib64/ld-linux-x86-64.so.2");
+    if ld_x86.symlink_metadata().is_err() {
         for cand in [
             "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
             "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
             "usr/lib64/ld-linux-x86-64.so.2",
         ] {
             if rootfs.join(cand).symlink_metadata().is_ok() {
-                let _ = symlink(format!("/{}", cand), &ld_dst);
+                if let Some(parent) = ld_x86.parent() {
+                    if parent.symlink_metadata().is_err() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                }
+                let _ = symlink(format!("/{}", cand), &ld_x86);
+                break;
+            }
+        }
+    }
+    let ld_arm64 = rootfs.join("lib/ld-linux-aarch64.so.1");
+    if ld_arm64.symlink_metadata().is_err() {
+        for cand in [
+            "usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+            "lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+            "usr/lib/ld-linux-aarch64.so.1",
+        ] {
+            if rootfs.join(cand).symlink_metadata().is_ok() {
+                if let Some(parent) = ld_arm64.parent() {
+                    if parent.symlink_metadata().is_err() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                }
+                let _ = symlink(format!("/{}", cand), &ld_arm64);
                 break;
             }
         }
@@ -848,7 +958,7 @@ fn ensure_fhs_compat_symlinks(rootfs: &Path) {
     for multiarch in ["x86_64-linux-gnu", "aarch64-linux-gnu"] {
         let usr_ma = rootfs.join("usr/lib").join(multiarch);
         let lib_ma = rootfs.join("lib").join(multiarch);
-        if usr_ma.exists() && lib_ma.symlink_metadata().is_err() {
+        if usr_ma.symlink_metadata().is_ok() && lib_ma.symlink_metadata().is_err() {
             let _ = symlink(format!("/usr/lib/{}", multiarch), &lib_ma);
         }
     }
@@ -1025,8 +1135,33 @@ pub fn write_file_unlinked(path: &Path, contents: impl AsRef<[u8]>) -> std::io::
     std::io::Write::write_all(&mut f, contents.as_ref())
 }
 
-fn link_rel_check(abs: &Path, root: &Path) -> PathBuf {
-    abs.strip_prefix(root).map(|p| p.to_path_buf()).unwrap_or_default()
+/// Resolves all parent components of `rel` inside `root` (following safe in-root symlinks such as
+/// Debian usrmerge `bin -> usr/bin`). Returns `None` if any symlink escapes `root`.
+fn resolve_entry_in_root(root: &Path, rel: &Path) -> Option<PathBuf> {
+    let comps: Vec<_> = rel.components().collect();
+    if comps.is_empty() {
+        return None;
+    }
+    let mut cur = root.to_path_buf();
+    for comp in &comps[..comps.len() - 1] {
+        cur.push(comp.as_os_str());
+        if cur
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            cur = resolve_dir_in_root(root, &cur);
+            if !cur.starts_with(root) || cur.ends_with("__graft_escaped_symlink__") {
+                return None;
+            }
+        }
+    }
+    cur.push(comps.last()?.as_os_str());
+    if cur.starts_with(root) {
+        Some(cur)
+    } else {
+        None
+    }
 }
 
 fn remove_any(path: &Path) {
@@ -1144,4 +1279,76 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cas_objects_are_read_only_and_removable() {
+        let base = std::env::temp_dir().join(format!("graft-cas-ro-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let store = Store::open(base.clone()).unwrap();
+        let obj = store.store_object(b"hello-cas", 0o755).unwrap();
+        let mode = fs::metadata(&obj).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o555);
+        // Attempting to open the read-only CAS object for writing must fail at the kernel level
+        assert!(fs::OpenOptions::new().write(true).open(&obj).is_err());
+        // Removing the store directory must still succeed cleanly
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn extract_tar_handles_usrmerge_and_blocks_escape() {
+        let base = std::env::temp_dir().join(format!("graft-tar-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let store = Store::open(base.join("store")).unwrap();
+        let dest = base.join("pkg");
+        fs::create_dir_all(&dest).unwrap();
+
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            // Safe usrmerge symlink `bin -> usr/bin`, followed by `bin/tool`
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            builder.append_link(&mut h, "bin", "usr/bin").unwrap();
+
+            let data = b"#!/bin/sh\necho ok\n";
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(EntryType::Regular);
+            h2.set_size(data.len() as u64);
+            h2.set_mode(0o755);
+            builder.append_data(&mut h2, "bin/tool", &data[..]).unwrap();
+
+            // Malicious escape symlink `evil -> ../../../etc`, followed by `evil/pwn`
+            let mut h3 = tar::Header::new_gnu();
+            h3.set_entry_type(EntryType::Symlink);
+            h3.set_size(0);
+            h3.set_mode(0o777);
+            builder.append_link(&mut h3, "evil", "../../../etc").unwrap();
+
+            let mut h4 = tar::Header::new_gnu();
+            h4.set_entry_type(EntryType::Regular);
+            h4.set_size(3);
+            h4.set_mode(0o644);
+            builder.append_data(&mut h4, "evil/pwn", &b"bad"[..]).unwrap();
+
+            builder.finish().unwrap();
+        }
+
+        store.extract_tar_bytes(&tar_buf, &dest).unwrap();
+        assert!(dest.join("usr/bin/tool").is_file());
+        assert!(!dest.join("evil/pwn").exists());
+
+        // Unsupported archive format returns an error instead of falling back to .apk
+        assert!(store
+            .extract_package_auto("https://example.invalid/foo.rpm", b"not-an-archive", &dest)
+            .is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

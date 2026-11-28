@@ -1,19 +1,20 @@
--- Self-hosting recipe for `graft` itself!
+-- Self-hosting recipe for `graft` itself (Debian 13 "trixie" glibc toolchain)
 -- Build or install `graft` with:
 --   graft self-install
 --   graft build graft.graft
 --   graft install graft.graft
 
-import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
 
 let default = build {
   name = "graft",
-  toolchain = compose alpine.{
-    busybox,
-    rust,
+  toolchain = compose debian.{
+    bash,
+    coreutils,
+    rustc,
     cargo,
     gcc,
-    musl-dev,
+    libc6-dev,
   },
   src = ./.,
   run = cmd "mkdir -p \"$OUT/bin\" && cargo build --release --manifest-path \"$SRC/Cargo.toml\" && cp \"$SRC/target/release/graft\" \"$OUT/bin/graft\"",

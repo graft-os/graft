@@ -1,6 +1,6 @@
 use crate::store::{sha256_hex, Store};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -16,6 +16,22 @@ pub struct InstalledEntry {
     pub name: String,
     pub source_hash: String,
     pub bins: Vec<String>,
+    /// CAS env hash backing this installed package/app (kept alive by GC)
+    #[serde(default)]
+    pub env_hash: Option<String>,
+    /// CAS build input hash backing this installed build (kept alive by GC)
+    #[serde(default)]
+    pub build_hash: Option<String>,
+    /// CAS package sha256s backing this entry (kept alive by GC)
+    #[serde(default)]
+    pub locked_pkg_shas: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InstallRoots {
+    pub env_hash: Option<String>,
+    pub build_hash: Option<String>,
+    pub locked_pkg_shas: Vec<String>,
 }
 
 /// Manages atomic user profile generations under `<store>/profiles/<gen>/bin`
@@ -69,6 +85,23 @@ impl ProfileManager {
         pkg_name: &str,
         source_hash: &str,
         src_bin_dir: &Path,
+    ) -> Result<(u64, Vec<String>), String> {
+        self.install_from_bin_dir_with_roots(
+            pkg_name,
+            source_hash,
+            src_bin_dir,
+            InstallRoots::default(),
+        )
+    }
+
+    /// Like `install_from_bin_dir`, while recording exact GC roots (`env_hash`, `build_hash`,
+    /// `locked_pkg_shas`) so `graft gc` never deletes artifacts backing live profile binaries.
+    pub fn install_from_bin_dir_with_roots(
+        &self,
+        pkg_name: &str,
+        source_hash: &str,
+        src_bin_dir: &Path,
+        roots: InstallRoots,
     ) -> Result<(u64, Vec<String>), String> {
         let mut manifest = self.load_current_manifest();
         let next_gen = self.next_gen_id();
@@ -129,6 +162,9 @@ impl ProfileManager {
                 name: pkg_name.to_string(),
                 source_hash: source_hash.to_string(),
                 bins: installed_bins.clone(),
+                env_hash: roots.env_hash,
+                build_hash: roots.build_hash,
+                locked_pkg_shas: roots.locked_pkg_shas,
             },
         );
 
@@ -139,6 +175,34 @@ impl ProfileManager {
 
         self.switch_atomic(next_gen)?;
         Ok((next_gen, installed_bins))
+    }
+
+    pub fn collect_live_roots(
+        &self,
+        live_pkgs: &mut BTreeSet<String>,
+        live_envs: &mut BTreeSet<String>,
+        live_builds: &mut BTreeSet<String>,
+    ) {
+        for pm in self.list_generations() {
+            for entry in pm.installed.values() {
+                if let Some(ref eh) = entry.env_hash {
+                    live_envs.insert(eh.clone());
+                } else {
+                    // Legacy manifests stored env_hash directly in source_hash
+                    live_envs.insert(entry.source_hash.clone());
+                }
+                if let Some(ref bh) = entry.build_hash {
+                    live_builds.insert(bh.clone());
+                }
+                for sha in &entry.locked_pkg_shas {
+                    live_pkgs.insert(sha.clone());
+                }
+                live_pkgs.insert(format!(
+                    "self-{}",
+                    &entry.source_hash[..entry.source_hash.len().min(24)]
+                ));
+            }
+        }
     }
 
     /// Install a single executable binary directly into the CAS store and link it into the active profile.
@@ -227,5 +291,50 @@ impl ProfileManager {
         symlink(&rel, &tmp).map_err(|e| format!("symlink profile: {}", e))?;
         fs::rename(&tmp, &link).map_err(|e| format!("atomic profile swap: {}", e))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_roots_protect_installed_builds_envs_and_packages_from_gc() {
+        let base = std::env::temp_dir().join(format!("graft-profile-gc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let store = Store::open(base.clone()).unwrap();
+        let pm = ProfileManager::open(&store).unwrap();
+
+        // Create a live build dir + an unreferenced stale build dir
+        let live_build = store.root.join("builds/livebuild123/out/bin");
+        fs::create_dir_all(&live_build).unwrap();
+        fs::write(live_build.join("mytool"), "#!/bin/sh\necho ok\n").unwrap();
+        let stale_build = store.root.join("builds/stalebuild999/out/bin");
+        fs::create_dir_all(&stale_build).unwrap();
+        fs::write(stale_build.join("old"), "old").unwrap();
+
+        pm.install_from_bin_dir_with_roots(
+            "mytool",
+            "ca_hash_xyz",
+            &live_build,
+            InstallRoots {
+                env_hash: Some("tc_env_123".into()),
+                build_hash: Some("livebuild123".into()),
+                locked_pkg_shas: vec!["pkg_sha_abc".into()],
+            },
+        )
+        .unwrap();
+
+        let mut live_pkgs = BTreeSet::new();
+        let mut live_envs = BTreeSet::new();
+        let mut live_builds = BTreeSet::new();
+        pm.collect_live_roots(&mut live_pkgs, &mut live_envs, &mut live_builds);
+
+        let rep = store.gc(&live_pkgs, &live_envs, &live_builds, false).unwrap();
+        assert_eq!(rep.removed_builds, 1);
+        assert!(store.root.join("builds/livebuild123/out/bin/mytool").exists());
+        assert!(!store.root.join("builds/stalebuild999").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

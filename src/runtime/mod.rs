@@ -1,16 +1,16 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsolationBackend {
     /// Bubblewrap (unprivileged user + mount namespace with clean virtual FHS)
     Bubblewrap,
-    /// Native util-linux `unshare --user --map-root-user --mount --root=<rootfs>`
+    /// Native util-linux `unshare --user --map-root-user --mount` + read-only bind rootfs
     UnshareChroot,
-    /// Zero-privilege direct dynamic loader fallback (`ld-musl` / `ld-linux` --library-path)
+    /// Zero-privilege direct dynamic loader fallback (`ld-linux` / `ld-musl` --library-path)
     /// Used automatically when kernel/AppArmor disables unprivileged user namespaces.
     DirectLoader,
 }
@@ -19,7 +19,7 @@ impl IsolationBackend {
     pub fn label(&self) -> &'static str {
         match self {
             IsolationBackend::Bubblewrap => "bwrap (Linux user+mount namespace)",
-            IsolationBackend::UnshareChroot => "unshare --user --mount --root (Linux namespace)",
+            IsolationBackend::UnshareChroot => "unshare (Linux user+mount namespace)",
             IsolationBackend::DirectLoader => "direct ld-loader (zero-patch fallback)",
         }
     }
@@ -30,10 +30,23 @@ pub fn detect_backend() -> IsolationBackend {
     if command_succeeds("bwrap", &["--ro-bind", "/", "/", "--", "/bin/sh", "-c", "true"]) {
         return IsolationBackend::Bubblewrap;
     }
-    if command_succeeds(
-        "unshare",
-        &["--user", "--map-root-user", "--mount", "--", "/bin/sh", "-c", "true"],
-    ) {
+    let unshare = find_host_binary("unshare");
+    let mount = find_host_binary("mount");
+    if unshare.is_absolute()
+        && mount.is_absolute()
+        && command_succeeds(
+            unshare.to_str().unwrap_or("unshare"),
+            &[
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--",
+                "/bin/sh",
+                "-c",
+                "true",
+            ],
+        )
+    {
         return IsolationBackend::UnshareChroot;
     }
     IsolationBackend::DirectLoader
@@ -78,9 +91,14 @@ pub fn find_loader_rel(rootfs: &Path) -> Option<String> {
         if let Ok(rd) = fs::read_dir(rootfs.join(dir)) {
             let mut names: Vec<String> = rd
                 .flatten()
-                .filter(|e| e.path().symlink_metadata().map(|m| m.is_file()).unwrap_or(false))
+                .filter(|e| {
+                    e.path()
+                        .symlink_metadata()
+                        .map(|m| m.is_file())
+                        .unwrap_or(false)
+                })
                 .map(|e| e.file_name().to_string_lossy().to_string())
-                .filter(|n| n.starts_with("ld-musl-") || n.starts_with("ld-linux"))
+                .filter(|n| n.starts_with("ld-linux") || n.starts_with("ld-musl-"))
                 .collect();
             names.sort();
             if let Some(n) = names.into_iter().next() {
@@ -91,85 +109,239 @@ pub fn find_loader_rel(rootfs: &Path) -> Option<String> {
     None
 }
 
-/// Generate executable shim wrappers for `isolate(...)` tools so cross-distro binaries
-/// can sit side-by-side in a single `$PATH` while each executes inside its own FHS rootfs.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Generate executable shim wrappers for `isolate(...)` tools so cross-distro CLI binaries
+/// can sit side-by-side in a single `$PATH` while each executes via its own FHS libraries.
 pub fn materialize_shims(
     shim_dir: &Path,
-    isolated_apps: &[(String, PathBuf)], // (env_hash, rootfs)
+    isolated_apps: &[(String, PathBuf)],
 ) -> Result<Vec<String>, String> {
-    if shim_dir.exists() {
-        let _ = fs::remove_dir_all(shim_dir);
+    let items: Vec<(String, PathBuf, Option<Vec<String>>)> = isolated_apps
+        .iter()
+        .map(|(h, p)| (h.clone(), p.clone(), None))
+        .collect();
+    materialize_shims_filtered(shim_dir, &items)
+}
+
+/// Like `materialize_shims`, but restricts exposed executables per app to `allow_bins` when
+/// provided (preventing dependency binaries such as `ldd`, `iconv`, `getent` from polluting PATH).
+/// Handles dynamic ELFs, static ELFs, symlinks inside rootfs, and `#!` scripts cleanly.
+pub fn materialize_shims_filtered(
+    shim_dir: &Path,
+    isolated_apps: &[(String, PathBuf, Option<Vec<String>>)],
+) -> Result<Vec<String>, String> {
+    let parent = shim_dir.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir shim parent: {}", e))?;
+    let tmp_dir = parent.join(format!(
+        ".tmp-{}-{}",
+        shim_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "shims".to_string()),
+        std::process::id()
+    ));
+    if tmp_dir.exists() {
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
-    fs::create_dir_all(shim_dir).map_err(|e| format!("mkdir shim_dir: {}", e))?;
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir tmp shim_dir: {}", e))?;
 
     let mut exposed = Vec::new();
+    let mut seen_names = std::collections::BTreeSet::new();
 
-    for (env_hash, rootfs) in isolated_apps {
-        // Each isolated rootfs is run through its *own* dynamic loader (zero patchelf). Inside a
-        // bwrap sandbox the store's envs/ dir is visible at `/graft-envs`; on the host (direct
-        // loader backend) the shim falls back to the real store path.
-        let Some(loader_rel) = find_loader_rel(rootfs) else {
-            eprintln!(
-                "  [warn] isolated env {} has no dynamic loader; skipping its shims",
-                &env_hash[..8.min(env_hash.len())]
-            );
-            continue;
-        };
+    for (env_hash, rootfs, allow_bins) in isolated_apps {
+        let loader_rel = find_loader_rel(rootfs);
         let lib_rels: Vec<&str> = [
-            "lib",
-            "usr/lib",
-            "lib64",
-            "usr/lib64",
-            "lib/x86_64-linux-gnu",
             "usr/lib/x86_64-linux-gnu",
+            "lib/x86_64-linux-gnu",
+            "usr/lib/aarch64-linux-gnu",
+            "lib/aarch64-linux-gnu",
+            "usr/lib64",
+            "lib64",
+            "usr/lib",
+            "lib",
         ]
         .into_iter()
-        .filter(|r| rootfs.join(r).is_dir())
+        .filter(|r| {
+            rootfs
+                .join(r)
+                .symlink_metadata()
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+        })
         .collect();
+
         let env_dir_name = rootfs
             .parent()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| env_hash.clone());
+        let host_quoted = sh_quote(&rootfs.display().to_string());
+        let lib_path_expr = lib_rels
+            .iter()
+            .map(|r| format!("$R/{}", r))
+            .collect::<Vec<_>>()
+            .join(":");
+
         for bin_sub in ["usr/bin", "bin"] {
             let dir = rootfs.join(bin_sub);
-            if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if exposed.iter().any(|e: &String| e.starts_with(&format!("{} ", name))) {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut sorted: Vec<_> = entries.flatten().collect();
+            sorted.sort_by_key(|e| e.file_name());
+
+            for entry in sorted {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if seen_names.contains(&name) {
+                    continue;
+                }
+                if let Some(allow) = allow_bins {
+                    if !allow.iter().any(|a| a == &name) {
                         continue;
                     }
-                    let is_elf = fs::read(entry.path())
-                        .map(|b| b.len() >= 4 && &b[..4] == b"\x7fELF")
-                        .unwrap_or(false);
-                    if !is_elf {
+                }
+                let real = resolve_symlink_inside_rootfs(rootfs, &entry.path());
+                let Ok(real_meta) = real.symlink_metadata() else {
+                    continue;
+                };
+                if !real_meta.is_file() {
+                    continue;
+                }
+                let Ok(real_rel_path) = real.strip_prefix(rootfs) else {
+                    continue;
+                };
+                let real_rel = real_rel_path.to_string_lossy().to_string();
+                let Ok(bytes) = fs::read(&real) else {
+                    continue;
+                };
+
+                let is_elf = bytes.len() >= 4 && &bytes[..4] == b"\x7fELF";
+                let script_opt = if is_elf && elf_has_interp(&bytes) {
+                    let Some(ref ld) = loader_rel else {
                         continue;
-                    }
-                    let lib_path = lib_rels
-                        .iter()
-                        .map(|r| format!("$R/{}", r))
-                        .collect::<Vec<_>>()
-                        .join(":");
-                    let shim_path = shim_dir.join(&name);
-                    let script = format!(
-                        "#!/bin/sh\nR='/graft-envs/{env}/rootfs'\n[ -d \"$R\" ] || R='{host}'\nexec \"$R/{ld}\" --argv0 '{name}' --library-path \"{libs}\" \"$R/{sub}/{name}\" \"$@\"\n",
-                        env = env_dir_name,
-                        host = rootfs.display().to_string().replace('\'', "'\\''"),
-                        ld = loader_rel,
-                        name = name,
-                        libs = lib_path,
-                        sub = bin_sub
-                    );
+                    };
+                    Some(format!(
+                        "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\nexec \"$R/{ld}\" --argv0 {argv0} --library-path \"{libs}\" \"$R/{rel}\" \"$@\"\n",
+                        env_path = sh_quote(&format!("/graft-envs/{}/rootfs", env_dir_name)),
+                        host = host_quoted,
+                        ld = ld,
+                        argv0 = sh_quote(&name),
+                        libs = lib_path_expr,
+                        rel = real_rel,
+                    ))
+                } else if is_elf {
+                    // Static ELF binary: execute directly without passing to ld-linux!
+                    Some(format!(
+                        "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\nexec \"$R/{rel}\" \"$@\"\n",
+                        env_path = sh_quote(&format!("/graft-envs/{}/rootfs", env_dir_name)),
+                        host = host_quoted,
+                        rel = real_rel,
+                    ))
+                } else if bytes.starts_with(b"#!") {
+                    build_script_shim(
+                        rootfs,
+                        &bytes,
+                        &env_dir_name,
+                        &host_quoted,
+                        loader_rel.as_deref(),
+                        &lib_path_expr,
+                        &real_rel,
+                    )
+                } else {
+                    None
+                };
+
+                if let Some(script) = script_opt {
+                    let shim_path = tmp_dir.join(&name);
                     fs::write(&shim_path, script)
                         .map_err(|e| format!("write shim {}: {}", name, e))?;
                     let _ = fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755));
-                    exposed.push(format!("{} (isolated:{})", name, &env_hash[..8.min(env_hash.len())]));
+                    seen_names.insert(name.clone());
+                    exposed.push(format!(
+                        "{} (isolated:{})",
+                        name,
+                        &env_hash[..8.min(env_hash.len())]
+                    ));
                 }
             }
         }
     }
 
+    if shim_dir.exists() {
+        let _ = fs::remove_dir_all(shim_dir);
+    }
+    fs::rename(&tmp_dir, shim_dir).map_err(|e| {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        format!("commit shim dir {}: {}", shim_dir.display(), e)
+    })?;
+
     Ok(exposed)
+}
+
+fn parse_shebang(bytes: &[u8]) -> Option<(String, Option<String>)> {
+    let first_line = bytes.split(|&b| b == b'\n').next()?;
+    let line = std::str::from_utf8(first_line).ok()?.strip_prefix("#!")?.trim();
+    let mut parts = line.split_whitespace();
+    let interp = parts.next()?.to_string();
+    let arg = parts.next().map(str::to_string);
+    if interp.ends_with("/env") {
+        let real_interp = arg?;
+        Some((real_interp, parts.next().map(str::to_string)))
+    } else {
+        Some((interp, arg))
+    }
+}
+
+fn build_script_shim(
+    rootfs: &Path,
+    bytes: &[u8],
+    env_dir_name: &str,
+    host_quoted: &str,
+    loader_rel: Option<&str>,
+    lib_path_expr: &str,
+    script_rel: &str,
+) -> Option<String> {
+    let (interp_raw, interp_arg) = parse_shebang(bytes)?;
+    let interp_path = resolve_bin_in_rootfs(rootfs, &interp_raw)?;
+    let interp_rel = interp_path.strip_prefix(rootfs).ok()?.to_string_lossy().to_string();
+    let interp_name = Path::new(&interp_raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sh");
+    let interp_bytes = fs::read(&interp_path).ok()?;
+    let interp_is_dyn =
+        interp_bytes.len() >= 4 && &interp_bytes[..4] == b"\x7fELF" && elf_has_interp(&interp_bytes);
+    let extra_arg = interp_arg
+        .map(|a| format!(" {}", sh_quote(&a)))
+        .unwrap_or_default();
+    let env_path = sh_quote(&format!("/graft-envs/{}/rootfs", env_dir_name));
+
+    if interp_is_dyn {
+        let ld = loader_rel?;
+        Some(format!(
+            "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\nexec \"$R/{ld}\" --argv0 {argv0} --library-path \"{libs}\" \"$R/{irel}\"{earg} \"$R/{srel}\" \"$@\"\n",
+            env_path = env_path,
+            host = host_quoted,
+            ld = ld,
+            argv0 = sh_quote(interp_name),
+            libs = lib_path_expr,
+            irel = interp_rel,
+            earg = extra_arg,
+            srel = script_rel,
+        ))
+    } else {
+        Some(format!(
+            "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\nexec \"$R/{irel}\"{earg} \"$R/{srel}\" \"$@\"\n",
+            env_path = env_path,
+            host = host_quoted,
+            irel = interp_rel,
+            earg = extra_arg,
+            srel = script_rel,
+        ))
+    }
 }
 
 /// Detect the best available interactive shell inside a materialized FHS rootfs.
@@ -184,13 +356,13 @@ pub fn detect_shell_in_rootfs(rootfs: &Path, preferred: Option<&str>) -> Result<
             rootfs.display()
         ));
     }
-    for candidate in ["bash", "zsh", "ash", "dash", "sh"] {
+    for candidate in ["bash", "zsh", "dash", "ash", "sh"] {
         if resolve_bin_in_rootfs(rootfs, candidate).is_some() {
             return Ok(candidate.to_string());
         }
     }
     Err(format!(
-        "no POSIX shell (bash/zsh/ash/dash/sh) found inside FHS environment {}; add e.g. `busybox` or `bash` to your env",
+        "no POSIX shell (bash/zsh/dash/sh) found inside FHS environment {}; add e.g. `bash` to your env",
         rootfs.display()
     ))
 }
@@ -220,7 +392,7 @@ pub fn exec_in_rootfs_with_hook(
 }
 
 /// Execute a built artifact binary (`<output_dir>/bin/<bin_name>`) inside its build toolchain's
-/// zero-patch FHS rootfs so dynamic musl/glibc executables, static binaries, and scripts all run cleanly.
+/// zero-patch FHS rootfs so dynamic glibc/musl executables, static binaries, and scripts all run cleanly.
 pub fn exec_build_output(
     tc_rootfs: &Path,
     output_dir: &Path,
@@ -292,7 +464,16 @@ pub fn exec_build_output(
             cmd.status()
                 .map_err(|e| format!("failed spawning bwrap for build output: {}", e))
         }
-        IsolationBackend::UnshareChroot | IsolationBackend::DirectLoader => {
+        IsolationBackend::UnshareChroot => exec_via_unshare(
+            tc_rootfs,
+            &format!("/graft-out/bin/{}", bin_name),
+            args,
+            extra_vars,
+            None,
+            Some(output_dir),
+            &cwd,
+        ),
+        IsolationBackend::DirectLoader => {
             let bytes = fs::read(&host_bin).unwrap_or_default();
             let is_elf = bytes.len() >= 4 && &bytes[..4] == b"\x7fELF";
             let is_dynamic_elf = is_elf && elf_has_interp(&bytes);
@@ -338,23 +519,8 @@ pub fn exec_build_output(
                     c.args(args);
                     c
                 }
-            } else if !is_elf && bytes.starts_with(b"#!/bin/sh") {
-                if let (Some(sh), Some(ref ld)) = (resolve_bin_in_rootfs(tc_rootfs, "sh"), &loader)
-                {
-                    let mut c = Command::new(ld);
-                    c.arg("--argv0")
-                        .arg("sh")
-                        .arg("--library-path")
-                        .arg(&lib_path)
-                        .arg(&sh)
-                        .arg(&host_bin)
-                        .args(args);
-                    c
-                } else {
-                    let mut c = Command::new(&host_bin);
-                    c.args(args);
-                    c
-                }
+            } else if !is_elf && bytes.starts_with(b"#!") {
+                spawn_script_via_direct_loader(tc_rootfs, &host_bin, &bytes, loader.as_deref(), &lib_path, args)
             } else {
                 let mut c = Command::new(&host_bin);
                 c.args(args);
@@ -374,7 +540,6 @@ pub fn exec_build_output(
 /// Returns true if the given ELF64 little-endian binary has a `PT_INTERP` program header
 /// (i.e. it is dynamically linked and requires a dynamic loader).
 pub fn elf_has_interp(bytes: &[u8]) -> bool {
-    // ELF64 little-endian header is 64 bytes
     if bytes.len() < 64 || &bytes[..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
         return false;
     }
@@ -471,43 +636,16 @@ pub fn exec_in_rootfs(
                 .map_err(|e| format!("failed spawning bwrap: {}", e))
         }
         IsolationBackend::UnshareChroot => {
-            let bin_in_rootfs = resolve_bin_in_rootfs(rootfs, program)
-                .ok_or_else(|| format!("binary '{}' not found inside rootfs {}", program, rootfs.display()))?;
-            let chroot_bin = format!(
-                "/{}",
-                bin_in_rootfs
-                    .strip_prefix(rootfs)
-                    .unwrap_or(&bin_in_rootfs)
-                    .display()
-            );
-
-            let mut cmd = Command::new(find_host_binary("unshare"));
-            cmd.arg("--user")
-                .arg("--map-root-user")
-                .arg("--mount")
-                .arg(format!("--root={}", rootfs.display()))
-                .arg("--wd=/")
-                .arg("--")
-                .arg(chroot_bin)
-                .args(args);
-
-            cmd.env_clear()
-                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-                .env(
-                    "LD_LIBRARY_PATH",
-                    "/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/usr/lib64:/lib64:/usr/lib:/lib",
-                )
-                .env("HOME", "/tmp")
-                .env("GRAFT_ENV", "1");
-            if let Ok(term) = std::env::var("TERM") {
-                cmd.env("TERM", term);
-            }
-            for (k, v) in extra_vars {
-                cmd.env(k, v);
-            }
-
-            cmd.status()
-                .map_err(|e| format!("failed spawning unshare: {}", e))
+            let chroot_bin = if let Some(sdir) = shim_dir {
+                if !program.contains('/') && sdir.join(program).is_file() {
+                    format!("/graft-shims/{}", program)
+                } else {
+                    resolve_chroot_program(rootfs, program)?
+                }
+            } else {
+                resolve_chroot_program(rootfs, program)?
+            };
+            exec_via_unshare(rootfs, &chroot_bin, args, extra_vars, shim_dir, None, &cwd)
         }
         IsolationBackend::DirectLoader => {
             exec_via_direct_loader(rootfs, program, args, extra_vars, shim_dir)
@@ -515,10 +653,172 @@ pub fn exec_in_rootfs(
     }
 }
 
+fn resolve_chroot_program(rootfs: &Path, program: &str) -> Result<String, String> {
+    let bin_in_rootfs = resolve_bin_in_rootfs(rootfs, program)
+        .ok_or_else(|| format!("binary '{}' not found inside rootfs {}", program, rootfs.display()))?;
+    Ok(format!(
+        "/{}",
+        bin_in_rootfs
+            .strip_prefix(rootfs)
+            .unwrap_or(&bin_in_rootfs)
+            .display()
+    ))
+}
+
+/// Runs `chroot_bin` inside a Linux user+mount namespace with:
+/// - `rootfs` bind-mounted read-only (CAS objects cannot be mutated)
+/// - fresh writable `/tmp` and `/dev` (`tmpfs` with `/dev/{null,zero,urandom,random,full,tty}`)
+/// - `/proc` recursively bound
+/// - `cwd` bound at `/work` and active working directory set to `/work`
+/// - optional `/etc/resolv.conf`, `/graft-shims`, `/graft-envs`, `/graft-out`
+fn exec_via_unshare(
+    rootfs: &Path,
+    chroot_bin: &str,
+    args: &[String],
+    extra_vars: &BTreeMap<String, String>,
+    shim_dir: Option<&Path>,
+    output_dir: Option<&Path>,
+    cwd: &Path,
+) -> Result<ExitStatus, String> {
+    let unshare_bin = find_host_binary("unshare");
+    let mount_bin = find_host_binary("mount");
+
+    let mut path_parts: Vec<&str> = Vec::new();
+    if output_dir.is_some() {
+        path_parts.push("/graft-out/bin");
+    }
+    if shim_dir.is_some() {
+        path_parts.push("/graft-shims");
+    }
+    path_parts.extend(["/usr/local/bin", "/usr/bin", "/bin"]);
+    let guest_path = path_parts.join(":");
+
+    let mut script = format!(
+        "set -e\n\
+         ROOT={root}\n\
+         MOUNT={mount}\n\
+         UNSHARE={unshare}\n\
+         \"$MOUNT\" --rbind \"$ROOT\" \"$ROOT\"\n\
+         \"$MOUNT\" -o remount,bind,ro \"$ROOT\" 2>/dev/null || true\n\
+         \"$MOUNT\" -t tmpfs tmpfs \"$ROOT/tmp\"\n\
+         for n in null zero urandom random full tty; do\n\
+           if [ -e \"/dev/$n\" ] && [ -e \"$ROOT/dev/$n\" ]; then \"$MOUNT\" --bind \"/dev/$n\" \"$ROOT/dev/$n\" 2>/dev/null || true; fi\n\
+         done\n\
+         \"$MOUNT\" --rbind /proc \"$ROOT/proc\" 2>/dev/null || true\n\
+         \"$MOUNT\" --bind {cwd} \"$ROOT/work\"\n\
+         if [ -e /etc/resolv.conf ] && [ -e \"$ROOT/etc/resolv.conf\" ]; then\n\
+           \"$MOUNT\" --bind /etc/resolv.conf \"$ROOT/etc/resolv.conf\" 2>/dev/null || true\n\
+         fi\n",
+        root = sh_quote(&rootfs.display().to_string()),
+        mount = sh_quote(&mount_bin.display().to_string()),
+        unshare = sh_quote(&unshare_bin.display().to_string()),
+        cwd = sh_quote(&cwd.display().to_string()),
+    );
+
+    if let Some(sdir) = shim_dir {
+        script.push_str(&format!(
+            "\"$MOUNT\" --bind {} \"$ROOT/graft-shims\"\n\
+             \"$MOUNT\" -o remount,bind,ro \"$ROOT/graft-shims\" 2>/dev/null || true\n",
+            sh_quote(&sdir.display().to_string())
+        ));
+        let envs = crate::store::Store::default_root().join("envs");
+        if envs.is_dir() {
+            script.push_str(&format!(
+                "\"$MOUNT\" --bind {} \"$ROOT/graft-envs\"\n\
+                 \"$MOUNT\" -o remount,bind,ro \"$ROOT/graft-envs\" 2>/dev/null || true\n",
+                sh_quote(&envs.display().to_string())
+            ));
+        }
+    }
+    if let Some(odir) = output_dir {
+        script.push_str(&format!(
+            "\"$MOUNT\" --bind {} \"$ROOT/graft-out\"\n\
+             \"$MOUNT\" -o remount,bind,ro \"$ROOT/graft-out\" 2>/dev/null || true\n",
+            sh_quote(&odir.display().to_string())
+        ));
+    }
+
+    // Set guest PATH right before exec'ing unshare --root (after all host tools ran)
+    script.push_str(&format!(
+        "export PATH={path}\n\
+         exec \"$UNSHARE\" --root=\"$ROOT\" --wd=/work -- \"$@\"\n",
+        path = sh_quote(&guest_path)
+    ));
+
+    let mut cmd = Command::new(&unshare_bin);
+    cmd.arg("--user")
+        .arg("--map-root-user")
+        .arg("--mount")
+        .arg("--")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(&script)
+        .arg("graft-unshare")
+        .arg(chroot_bin)
+        .args(args);
+
+    cmd.env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()))
+        .env("HOME", "/tmp")
+        .env("GRAFT_ENV", "1");
+    if let Ok(term) = std::env::var("TERM") {
+        cmd.env("TERM", term);
+    }
+    for (k, v) in extra_vars {
+        cmd.env(k, v);
+    }
+
+    cmd.status()
+        .map_err(|e| format!("failed spawning unshare sandbox: {}", e))
+}
+
+fn spawn_script_via_direct_loader(
+    rootfs: &Path,
+    script_path: &Path,
+    bytes: &[u8],
+    loader: Option<&Path>,
+    lib_path: &str,
+    args: &[String],
+) -> Command {
+    if let Some((interp, interp_arg)) = parse_shebang(bytes) {
+        if let Some(interp_bin) = resolve_bin_in_rootfs(rootfs, &interp) {
+            let ibytes = fs::read(&interp_bin).unwrap_or_default();
+            let is_dyn = ibytes.len() >= 4 && &ibytes[..4] == b"\x7fELF" && elf_has_interp(&ibytes);
+            let interp_name = Path::new(&interp)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sh");
+            if is_dyn {
+                if let Some(ld) = loader {
+                    let mut c = Command::new(ld);
+                    c.arg("--argv0")
+                        .arg(interp_name)
+                        .arg("--library-path")
+                        .arg(lib_path)
+                        .arg(&interp_bin);
+                    if let Some(a) = interp_arg {
+                        c.arg(a);
+                    }
+                    c.arg(script_path).args(args);
+                    return c;
+                }
+            } else {
+                let mut c = Command::new(&interp_bin);
+                if let Some(a) = interp_arg {
+                    c.arg(a);
+                }
+                c.arg(script_path).args(args);
+                return c;
+            }
+        }
+    }
+    let mut c = Command::new(script_path);
+    c.args(args);
+    c
+}
+
 /// Zero-privilege fallback: runs the unmodified ELF binary using the FHS rootfs's own
-/// dynamic linker (`ld-musl-*.so.1` or `ld-linux-*.so.*`) with `--library-path`.
-/// Also generates cached zero-patch wrapper scripts for all binaries in the rootfs so
-/// sub-commands spawned from `sh -c '... | jq .'` transparently execute with the right loader!
+/// dynamic linker (`ld-linux-*.so.*` or `ld-musl-*.so.1`) with `--library-path`.
 fn exec_via_direct_loader(
     rootfs: &Path,
     program: &str,
@@ -526,6 +826,20 @@ fn exec_via_direct_loader(
     extra_vars: &BTreeMap<String, String>,
     shim_dir: Option<&Path>,
 ) -> Result<ExitStatus, String> {
+    // Allow invoking an isolated shim directly by name if present in shim_dir
+    if let Some(sdir) = shim_dir {
+        if !program.contains('/') && sdir.join(program).is_file() {
+            let mut c = Command::new(sdir.join(program));
+            c.args(args).env("GRAFT_ENV", "1");
+            for (k, v) in extra_vars {
+                c.env(k, v);
+            }
+            return c
+                .status()
+                .map_err(|e| format!("failed executing shim {}: {}", program, e));
+        }
+    }
+
     let bin_path = resolve_bin_in_rootfs(rootfs, program).ok_or_else(|| {
         format!(
             "binary '{}' not found inside FHS environment {}",
@@ -534,9 +848,9 @@ fn exec_via_direct_loader(
         )
     })?;
 
-    let is_elf = fs::read(&bin_path)
-        .map(|b| b.len() >= 4 && &b[..4] == b"\x7fELF")
-        .unwrap_or(false);
+    let bytes = fs::read(&bin_path).unwrap_or_default();
+    let is_elf = bytes.len() >= 4 && &bytes[..4] == b"\x7fELF";
+    let is_dynamic_elf = is_elf && elf_has_interp(&bytes);
 
     let lib_path = build_library_path(rootfs);
 
@@ -558,10 +872,10 @@ fn exec_via_direct_loader(
     path_dirs.push(rootfs.join("bin").display().to_string());
     let path_env = path_dirs.join(":");
 
-    let mut cmd = if is_elf {
+    let mut cmd = if is_dynamic_elf {
         let ld = loader.ok_or_else(|| {
             format!(
-                "no dynamic loader (ld-musl / ld-linux) found in {}/lib",
+                "no dynamic loader (ld-linux / ld-musl) found in {}/lib",
                 rootfs.display()
             )
         })?;
@@ -577,28 +891,13 @@ fn exec_via_direct_loader(
             .arg(&bin_path)
             .args(args);
         c
+    } else if is_elf {
+        // Static ELF: run directly!
+        let mut c = Command::new(&bin_path);
+        c.args(args);
+        c
     } else {
-        if let Some(sh) = resolve_bin_in_rootfs(rootfs, "sh") {
-            if let Some(ref ld) = loader {
-                let mut c = Command::new(ld);
-                c.arg("--argv0")
-                    .arg("sh")
-                    .arg("--library-path")
-                    .arg(&lib_path)
-                    .arg(&sh)
-                    .arg(&bin_path)
-                    .args(args);
-                c
-            } else {
-                let mut c = Command::new(&bin_path);
-                c.args(args);
-                c
-            }
-        } else {
-            let mut c = Command::new(&bin_path);
-            c.args(args);
-            c
-        }
+        spawn_script_via_direct_loader(rootfs, &bin_path, &bytes, loader.as_deref(), &lib_path, args)
     };
 
     cmd.env("PATH", path_env).env("GRAFT_ENV", "1");
@@ -617,41 +916,59 @@ fn ensure_direct_loader_shims(
 ) -> Result<PathBuf, String> {
     let env_dir = rootfs.parent().unwrap_or(rootfs);
     let shim_dir = env_dir.join("loader-bin");
-    if shim_dir.join(".ready").exists() {
+    if shim_dir.join(".ready-v2").exists() {
         return Ok(shim_dir);
     }
-    fs::create_dir_all(&shim_dir).map_err(|e| format!("mkdir loader-bin: {}", e))?;
+    let tmp_dir = env_dir.join(format!(".loader-bin-tmp-{}", std::process::id()));
+    if tmp_dir.exists() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir loader-bin: {}", e))?;
 
     for sub in ["usr/bin", "bin"] {
         let dir = rootfs.join(sub);
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                let real = resolve_symlink_inside_rootfs(rootfs, &entry.path());
-                let is_elf = fs::read(&real)
-                    .map(|b| b.len() >= 4 && &b[..4] == b"\x7fELF")
-                    .unwrap_or(false);
-                if !is_elf {
-                    continue;
-                }
-                let out_shim = shim_dir.join(&name);
+                let out_shim = tmp_dir.join(&name);
                 if out_shim.exists() {
                     continue;
                 }
-                let script = format!(
-                    "#!/bin/sh\nexec '{}' --argv0 '{}' --library-path '{}' '{}' \"$@\"\n",
-                    loader.display(),
-                    name,
-                    lib_path,
-                    real.display()
-                );
+                let real = resolve_symlink_inside_rootfs(rootfs, &entry.path());
+                let Ok(bytes) = fs::read(&real) else {
+                    continue;
+                };
+                let is_elf = bytes.len() >= 4 && &bytes[..4] == b"\x7fELF";
+                if !is_elf {
+                    continue;
+                }
+                let script = if elf_has_interp(&bytes) {
+                    format!(
+                        "#!/bin/sh\nexec {} --argv0 {} --library-path {} {} \"$@\"\n",
+                        sh_quote(&loader.display().to_string()),
+                        sh_quote(&name),
+                        sh_quote(lib_path),
+                        sh_quote(&real.display().to_string()),
+                    )
+                } else {
+                    format!(
+                        "#!/bin/sh\nexec {} \"$@\"\n",
+                        sh_quote(&real.display().to_string()),
+                    )
+                };
                 let _ = fs::write(&out_shim, script);
                 let _ = fs::set_permissions(&out_shim, fs::Permissions::from_mode(0o755));
             }
         }
     }
 
-    let _ = fs::write(shim_dir.join(".ready"), "1");
+    let _ = fs::write(tmp_dir.join(".ready-v2"), "2");
+    if shim_dir.exists() {
+        let _ = fs::remove_dir_all(&shim_dir);
+    }
+    if fs::rename(&tmp_dir, &shim_dir).is_err() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
     Ok(shim_dir)
 }
 
@@ -659,29 +976,53 @@ pub fn resolve_bin_in_rootfs(rootfs: &Path, program: &str) -> Option<PathBuf> {
     if program.starts_with('/') {
         let candidate = rootfs.join(program.trim_start_matches('/'));
         if candidate.symlink_metadata().is_ok() {
-            return Some(resolve_symlink_inside_rootfs(rootfs, &candidate));
+            let resolved = resolve_symlink_inside_rootfs(rootfs, &candidate);
+            if resolved.starts_with(rootfs) && resolved.symlink_metadata().is_ok() {
+                return Some(resolved);
+            }
         }
     }
+    let lookup_name = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program);
     for dir in ["usr/bin", "bin", "usr/sbin", "sbin"] {
-        let candidate = rootfs.join(dir).join(program);
+        let candidate = rootfs.join(dir).join(lookup_name);
         if candidate.symlink_metadata().is_ok() {
-            return Some(resolve_symlink_inside_rootfs(rootfs, &candidate));
+            let resolved = resolve_symlink_inside_rootfs(rootfs, &candidate);
+            if resolved.starts_with(rootfs) && resolved.symlink_metadata().is_ok() {
+                return Some(resolved);
+            }
         }
     }
     None
 }
 
-/// Safely resolve absolute symlinks (like `/bin/sh -> /bin/busybox`) relative to `rootfs`!
-fn resolve_symlink_inside_rootfs(rootfs: &Path, path: &Path) -> PathBuf {
+/// Safely resolve absolute/relative symlinks (like `/bin/sh -> /usr/bin/bash`) strictly inside `rootfs`.
+pub fn resolve_symlink_inside_rootfs(rootfs: &Path, path: &Path) -> PathBuf {
     let mut cur = path.to_path_buf();
-    for _ in 0..8 {
+    for _ in 0..16 {
         match fs::read_link(&cur) {
             Ok(target) => {
-                if target.is_absolute() {
-                    cur = rootfs.join(target.strip_prefix("/").unwrap_or(&target));
+                let raw = if target.is_absolute() {
+                    rootfs.join(target.strip_prefix("/").unwrap_or(&target))
                 } else {
-                    cur = cur.parent().unwrap_or(rootfs).join(target);
+                    cur.parent().unwrap_or(rootfs).join(target)
+                };
+                let mut norm = PathBuf::new();
+                for c in raw.components() {
+                    match c {
+                        Component::ParentDir => {
+                            norm.pop();
+                        }
+                        Component::CurDir => {}
+                        other => norm.push(other.as_os_str()),
+                    }
                 }
+                if !norm.starts_with(rootfs) {
+                    return cur;
+                }
+                cur = norm;
             }
             Err(_) => break,
         }
@@ -691,19 +1032,19 @@ fn resolve_symlink_inside_rootfs(rootfs: &Path, path: &Path) -> PathBuf {
 
 fn build_library_path(rootfs: &Path) -> String {
     let candidates = [
-        "lib",
-        "usr/lib",
-        "lib64",
-        "usr/lib64",
-        "lib/x86_64-linux-gnu",
         "usr/lib/x86_64-linux-gnu",
-        "lib/aarch64-linux-gnu",
+        "lib/x86_64-linux-gnu",
         "usr/lib/aarch64-linux-gnu",
+        "lib/aarch64-linux-gnu",
+        "usr/lib64",
+        "lib64",
+        "usr/lib",
+        "lib",
     ];
     let mut dirs = Vec::new();
     for rel in candidates {
         let p = rootfs.join(rel);
-        if p.exists() {
+        if p.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false) {
             dirs.push(p.display().to_string());
         }
     }
@@ -711,27 +1052,77 @@ fn build_library_path(rootfs: &Path) -> String {
 }
 
 fn find_dynamic_loader(rootfs: &Path) -> Option<PathBuf> {
-    for dir in [
-        "lib",
-        "usr/lib",
-        "lib64",
-        "lib/x86_64-linux-gnu",
-        "usr/lib/x86_64-linux-gnu",
-        "lib/aarch64-linux-gnu",
-        "usr/lib/aarch64-linux-gnu",
-    ] {
-        let full = rootfs.join(dir);
-        if let Ok(entries) = fs::read_dir(&full) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("ld-musl-") || name.starts_with("ld-linux") {
-                    let resolved = resolve_symlink_inside_rootfs(rootfs, &entry.path());
-                    if resolved.exists() {
-                        return Some(resolved);
-                    }
-                }
-            }
-        }
+    find_loader_rel(rootfs).map(|rel| rootfs.join(rel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn make_fake_elf(has_interp: bool) -> Vec<u8> {
+        let mut buf = vec![0u8; 128];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // 64-bit
+        buf[5] = 1; // little-endian
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        let p_type: u32 = if has_interp { 3 } else { 1 }; // PT_INTERP vs PT_LOAD
+        buf[64..68].copy_from_slice(&p_type.to_le_bytes());
+        buf
     }
-    None
+
+    #[test]
+    fn materialize_shims_filters_and_handles_static_dynamic_and_scripts() {
+        let base = std::env::temp_dir().join(format!("graft-shims-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let rootfs = base.join("envs/abcdef123456/rootfs");
+        fs::create_dir_all(rootfs.join("usr/bin")).unwrap();
+        fs::create_dir_all(rootfs.join("usr/lib/x86_64-linux-gnu")).unwrap();
+
+        fs::write(
+            rootfs.join("usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+            make_fake_elf(false),
+        )
+        .unwrap();
+        fs::write(rootfs.join("usr/bin/dyn-tool"), make_fake_elf(true)).unwrap();
+        fs::write(rootfs.join("usr/bin/static-tool"), make_fake_elf(false)).unwrap();
+        fs::write(rootfs.join("usr/bin/sh"), make_fake_elf(true)).unwrap();
+        fs::write(rootfs.join("usr/bin/script-tool"), b"#!/bin/sh\necho hi\n").unwrap();
+        fs::write(rootfs.join("usr/bin/ldd"), make_fake_elf(true)).unwrap();
+        symlink("/usr/bin/dyn-tool", rootfs.join("usr/bin/dyn-alias")).unwrap();
+
+        let shim_dir = base.join("shims");
+        let allow = Some(vec![
+            "dyn-tool".into(),
+            "static-tool".into(),
+            "script-tool".into(),
+            "dyn-alias".into(),
+        ]);
+        let exposed =
+            materialize_shims_filtered(&shim_dir, &[("abcdef123456".into(), rootfs, allow)])
+                .unwrap();
+
+        assert_eq!(exposed.len(), 4);
+        assert!(!shim_dir.join("ldd").exists(), "dependency binary ldd must not leak");
+
+        let dyn_s = fs::read_to_string(shim_dir.join("dyn-tool")).unwrap();
+        assert!(dyn_s.contains("ld-linux-x86-64.so.2") && dyn_s.contains("--library-path"));
+
+        let stat_s = fs::read_to_string(shim_dir.join("static-tool")).unwrap();
+        assert!(
+            !stat_s.contains("ld-linux"),
+            "static ELF must not be invoked through ld-linux: {}",
+            stat_s
+        );
+
+        let scr_s = fs::read_to_string(shim_dir.join("script-tool")).unwrap();
+        assert!(scr_s.contains("usr/bin/sh") && scr_s.contains("usr/bin/script-tool"));
+
+        let alias_s = fs::read_to_string(shim_dir.join("dyn-alias")).unwrap();
+        assert!(alias_s.contains("--argv0 'dyn-alias'") && alias_s.contains("usr/bin/dyn-tool"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

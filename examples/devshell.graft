@@ -1,15 +1,15 @@
--- Live Alpine Linux siphoning demo!
--- Downloads zero source code: pulls prebuilt Alpine 3.21 binaries into CAS
--- and runs them inside a zero-patch virtual FHS environment.
+-- Live Debian 13 ("trixie") siphoning demo!
+-- Pulls prebuilt Debian Trixie binaries into CAS and runs them inside a
+-- zero-patch virtual FHS environment (`graft develop examples/devshell.graft`).
 
-import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
 
 let default = shell {
-  -- `alpine.{ ... }` replaces Nix's `with pkgs; [...]` with static, IDE-friendly projection!
-  env = compose alpine.{ busybox, jq },
+  -- `debian.{ ... }` replaces Nix's `with pkgs; [...]` with static, IDE-friendly projection!
+  env = compose debian.{ bash, coreutils, jq },
 
   vars = {
-    GREETING = "Hello from Graft zero-patch FHS!",
+    GREETING = "Hello from Graft zero-patch Debian FHS!",
   },
 
   -- Runs automatically when entering via `graft develop` (like Nix `shellHook`)

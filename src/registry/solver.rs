@@ -1,6 +1,6 @@
 use crate::registry::version::Constraint;
 use crate::registry::{PackageMeta, RegistryIndex};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Clone)]
 pub struct ResolvedGraph {
@@ -10,202 +10,437 @@ pub struct ResolvedGraph {
     pub roots: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResolveOptions {
+    /// Also pull in Debian `Recommends` when they can be satisfied without conflicts.
+    pub include_recommends: bool,
+}
+
 /// Resolves transitive dependencies for a set of requested package names in a `RegistryIndex`.
+pub fn resolve(index: &RegistryIndex, requested: &[String]) -> Result<ResolvedGraph, String> {
+    resolve_with_options(index, requested, &ResolveOptions::default())
+}
+
+/// Constraint-aware backtracking dependency solver.
+///
 /// Handles:
 /// - Direct package names (with `_` -> `-` fallback for ergonomic DSL identifiers)
-/// - Versioned dependencies (`libc6>=2.36`, `foo<<2`, `bar=1.0`) using dpkg version ordering:
-///   the highest version satisfying the constraint is chosen
-/// - Alpine virtual `provides` (`so:...`, `cmd:...`, `/bin/sh`) & conflict markers (`!...`)
-/// - Debian OR-alternative dependencies (`pkgA|pkgB`)
-/// - Arch Linux `provides` (`sh`, `libfoo.so=1-64`)
-/// - Debian `Conflicts`/`Breaks` between selected packages (reported as an error)
-/// - Provider priority + deterministic tie-breaking
-pub fn resolve(index: &RegistryIndex, requested: &[String]) -> Result<ResolvedGraph, String> {
-    let mut selected: BTreeMap<String, PackageMeta> = BTreeMap::new();
-    let mut visited: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<(String, Constraint)> = VecDeque::new();
-    // Every versioned requirement placed on a selected package, for diagnostics.
-    let mut requirements: Vec<(String, Constraint)> = Vec::new();
-    let mut roots = Vec::new();
-
+/// - Versioned dependencies (`libc6>=2.36`, `foo<<2`, `bar=1.0`) using dpkg version ordering
+/// - Constraint intersection / version re-selection when a later package narrows an already-selected package
+/// - Debian OR-alternative dependencies (`pkgA|pkgB`) with backtracking when an earlier choice conflicts
+/// - Concrete & virtual `Provides` (including versioned provides like `foo=1.2`)
+/// - Bidirectional `Conflicts` / `Breaks` (both concrete package names and virtual `Provides`)
+/// - Optional soft `Recommends` resolution
+pub fn resolve_with_options(
+    index: &RegistryIndex,
+    requested: &[String],
+    opts: &ResolveOptions,
+) -> Result<ResolvedGraph, String> {
+    let mut initial_queue: VecDeque<(String, Vec<Constraint>)> = VecDeque::new();
     for req in requested {
         let c = Constraint::parse(req);
-        let resolved_name = find_provider(index, &c, &visited)?;
-        roots.push(resolved_name.clone());
-        if visited.insert(resolved_name.clone()) {
-            queue.push_back((resolved_name, retarget(&c)));
+        if c.name.is_empty() {
+            continue;
+        }
+        initial_queue.push_back(("<root>".to_string(), vec![c]));
+    }
+
+    let mut state = SolverState {
+        selected: BTreeMap::new(),
+        constraints: BTreeMap::new(),
+        queue: initial_queue,
+        roots: Vec::new(),
+    };
+    let mut budget = 25_000usize;
+    solve_backtrack(index, &mut state, &mut budget)?;
+
+    // Optional soft pass for Debian `Recommends` (best-effort: never fails resolution).
+    if opts.include_recommends {
+        let mut rec_queue: Vec<(String, String)> = Vec::new();
+        for meta in state.selected.values() {
+            for rec in &meta.recommends {
+                if !rec.starts_with('!') {
+                    rec_queue.push((meta.name.clone(), rec.clone()));
+                }
+            }
+        }
+        for (req_by, rec_spec) in rec_queue {
+            let alts = parse_alternatives(&rec_spec);
+            if alts.is_empty() || dep_satisfied(&state.selected, &alts) {
+                continue;
+            }
+            let mut trial = state.clone();
+            trial.queue.push_back((req_by, alts));
+            let mut rec_budget = 2_000usize;
+            if solve_backtrack(index, &mut trial, &mut rec_budget).is_ok() {
+                state = trial;
+            }
         }
     }
 
-    while let Some((pkg_name, constraint)) = queue.pop_front() {
-        let meta = index
-            .get_matching(&pkg_name, &constraint)
-            .or_else(|| index.get_latest(&pkg_name))
-            .ok_or_else(|| {
-                format!(
-                    "package '{}' not found in registry {}",
-                    pkg_name, index.domain
-                )
-            })?
-            .clone();
+    let packages: Vec<PackageMeta> = state.selected.into_values().collect();
+    Ok(ResolvedGraph {
+        packages,
+        roots: state.roots,
+    })
+}
 
-        for dep in &meta.depends {
-            if dep.starts_with('!') {
+#[derive(Debug, Clone)]
+struct SolverState {
+    selected: BTreeMap<String, PackageMeta>,
+    constraints: BTreeMap<String, Vec<(String, Constraint)>>,
+    queue: VecDeque<(String, Vec<Constraint>)>,
+    roots: Vec<String>,
+}
+
+fn parse_alternatives(dep: &str) -> Vec<Constraint> {
+    dep.split('|')
+        .map(Constraint::parse)
+        .filter(|c| !c.name.is_empty())
+        .collect()
+}
+
+fn solve_backtrack(
+    index: &RegistryIndex,
+    state: &mut SolverState,
+    budget: &mut usize,
+) -> Result<(), String> {
+    while let Some((requirer, alts)) = state.queue.pop_front() {
+        let is_root = requirer == "<root>";
+
+        // Fast path: already satisfied by an existing package in `selected`.
+        if let Some(sat_name) = find_satisfying_selected(&state.selected, &alts) {
+            if is_root && !state.roots.contains(&sat_name) {
+                state.roots.push(sat_name.clone());
+            }
+            // Record concrete version constraints for future compatibility checks.
+            for alt in &alts {
+                if alt.op.is_some()
+                    && (alt.name == sat_name || alt.name.replace('_', "-") == sat_name)
+                {
+                    let entry = state.constraints.entry(sat_name.clone()).or_default();
+                    let mut c = alt.clone();
+                    c.name = sat_name.clone();
+                    entry.push((requirer.clone(), c));
+                }
+            }
+            continue;
+        }
+
+        // Gather ordered candidate (PackageMeta, optional concrete Constraint) choices.
+        let candidates = gather_candidates(index, &alts, &state.selected, &state.constraints);
+        if candidates.is_empty() {
+            return Err(diagnose_failure(index, &requirer, &alts, &state.selected));
+        }
+
+        // Single candidate: apply directly without cloning state.
+        if candidates.len() == 1 {
+            let (meta, concrete_c) = candidates.into_iter().next().unwrap();
+            apply_choice(state, &requirer, is_root, meta, concrete_c)?;
+            continue;
+        }
+
+        // Multiple candidates (OR-deps, multiple versions, or multiple virtual providers):
+        // try in deterministic priority order and backtrack on downstream conflict/failure.
+        let mut first_err: Option<String> = None;
+        for (meta, concrete_c) in candidates {
+            if *budget == 0 {
+                return Err(first_err.unwrap_or_else(|| {
+                    format!(
+                        "dependency solver exceeded backtracking limit in {}",
+                        index.domain
+                    )
+                }));
+            }
+            *budget -= 1;
+
+            let mut branch = state.clone();
+            if let Err(e) = apply_choice(&mut branch, &requirer, is_root, meta, concrete_c) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
                 continue;
             }
-            // Handle OR-alternatives (`a|b|c`): prefer an already-selected candidate that
-            // satisfies its constraint, else the first resolvable alternative.
-            let alternatives: Vec<Constraint> = dep
-                .split('|')
-                .map(|s| Constraint::parse(s))
-                .filter(|c| !c.name.is_empty())
-                .collect();
-            let mut chosen: Option<(String, Constraint)> = None;
-
-            for alt in &alternatives {
-                if let Ok(prov) = find_provider(index, alt, &visited) {
-                    let c = if prov == alt.name { alt.clone() } else { retarget(alt) };
-                    if visited.contains(&prov) {
-                        chosen = Some((prov, c));
-                        break;
-                    }
-                    if chosen.is_none() {
-                        chosen = Some((prov, c));
+            match solve_backtrack(index, &mut branch, budget) {
+                Ok(()) => {
+                    *state = branch;
+                    return Ok(());
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
                     }
                 }
             }
-
-            let (provider_name, c) = chosen.ok_or_else(|| {
-                format!(
-                    "while resolving dependency '{}' of '{}': no package satisfies it in {}",
-                    dep, pkg_name, index.domain
-                )
-            })?;
-
-            if c.op.is_some() {
-                requirements.push((pkg_name.clone(), c.clone()));
-            }
-            if visited.insert(provider_name.clone()) {
-                queue.push_back((provider_name, c));
-            }
         }
+        return Err(first_err
+            .unwrap_or_else(|| diagnose_failure(index, &requirer, &alts, &state.selected)));
+    }
+    Ok(())
+}
 
-        selected.insert(pkg_name, meta);
+fn apply_choice(
+    state: &mut SolverState,
+    requirer: &str,
+    is_root: bool,
+    meta: PackageMeta,
+    concrete_c: Option<Constraint>,
+) -> Result<(), String> {
+    if let Some(conflict_msg) = check_conflicts(&state.selected, &meta) {
+        return Err(conflict_msg);
     }
 
-    // Versioned requirements discovered after a package was already selected must still hold.
-    for (requirer, c) in &requirements {
-        if let Some(sel) = selected.get(&c.name) {
-            if !c.matches(&sel.version) {
+    let pkg_name = meta.name.clone();
+    if let Some(c) = concrete_c {
+        if c.op.is_some() {
+            state
+                .constraints
+                .entry(pkg_name.clone())
+                .or_default()
+                .push((requirer.to_string(), c));
+        }
+    }
+
+    // Verify all existing constraints on `pkg_name` still hold for `meta`.
+    if let Some(reqs) = state.constraints.get(&pkg_name) {
+        for (req_by, c) in reqs {
+            if !c.matches(&meta.version) {
                 return Err(format!(
-                    "unsatisfiable dependency in {}: '{}' requires {}{}{}, but {} {} was selected",
-                    index.domain,
-                    requirer,
+                    "unsatisfiable dependency: '{}' requires {}{}{}, incompatible with {} {}",
+                    req_by,
                     c.name,
                     c.op.as_deref().unwrap_or(""),
                     c.version.as_deref().unwrap_or(""),
-                    sel.name,
-                    sel.version
+                    meta.name,
+                    meta.version
                 ));
             }
         }
     }
 
-    // Conflicts / Breaks between selected packages.
-    for meta in selected.values() {
-        for spec in &meta.conflicts {
-            let c = Constraint::parse(spec);
-            if c.name == meta.name {
+    if is_root && !state.roots.contains(&pkg_name) {
+        state.roots.push(pkg_name.clone());
+    }
+
+    let changed = state
+        .selected
+        .get(&pkg_name)
+        .map(|prev| prev.version != meta.version)
+        .unwrap_or(true);
+    let deps = meta.depends.clone();
+    state.selected.insert(pkg_name.clone(), meta);
+
+    if changed {
+        for dep in &deps {
+            if dep.starts_with('!') {
                 continue;
             }
-            if let Some(other) = selected.get(&c.name) {
-                if c.matches(&other.version) {
-                    return Err(format!(
-                        "package conflict in {}: {} {} conflicts with/breaks {} {}",
-                        index.domain, meta.name, meta.version, other.name, other.version
-                    ));
+            let alts = parse_alternatives(dep);
+            if !alts.is_empty() {
+                state.queue.push_back((pkg_name.clone(), alts));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dep_satisfied(selected: &BTreeMap<String, PackageMeta>, alts: &[Constraint]) -> bool {
+    find_satisfying_selected(selected, alts).is_some()
+}
+
+fn find_satisfying_selected(
+    selected: &BTreeMap<String, PackageMeta>,
+    alts: &[Constraint],
+) -> Option<String> {
+    for alt in alts {
+        for name in [alt.name.clone(), alt.name.replace('_', "-")] {
+            if let Some(sel) = selected.get(&name) {
+                if alt.matches(&sel.version) {
+                    return Some(sel.name.clone());
                 }
             }
         }
+        for sel in selected.values() {
+            if RegistryIndex::provides_satisfies(sel, alt) {
+                return Some(sel.name.clone());
+            }
+        }
     }
-
-    let packages: Vec<PackageMeta> = selected.into_values().collect();
-    Ok(ResolvedGraph { packages, roots })
+    None
 }
 
-/// A constraint satisfied through a virtual `provides` entry is not a constraint on the
-/// concrete provider's own version.
-fn retarget(c: &Constraint) -> Constraint {
-    Constraint {
-        name: c.name.clone(),
-        op: None,
-        version: None,
-    }
-}
-
-fn find_provider(
+fn gather_candidates(
     index: &RegistryIndex,
-    c: &Constraint,
-    selected: &BTreeSet<String>,
-) -> Result<String, String> {
-    let cap = c.name.as_str();
-    for name in [cap.to_string(), cap.replace('_', "-")] {
-        if index.packages.contains_key(&name) {
-            if index.get_matching(&name, c).is_some() {
-                return Ok(name);
-            }
-            // Real package exists but no version matches: fall through to virtual providers,
-            // and report a precise error if none exist.
-            if !index.provides_map.contains_key(cap) {
-                let have: Vec<&str> = index.packages[&name]
-                    .iter()
-                    .map(|m| m.version.as_str())
-                    .collect();
-                return Err(format!(
-                    "no version of '{}' satisfies {}{} in {} (available: {})",
-                    name,
-                    c.op.as_deref().unwrap_or(""),
-                    c.version.as_deref().unwrap_or(""),
-                    index.domain,
-                    have.join(", ")
-                ));
-            }
-        }
-    }
+    alts: &[Constraint],
+    selected: &BTreeMap<String, PackageMeta>,
+    constraints: &BTreeMap<String, Vec<(String, Constraint)>>,
+) -> Vec<(PackageMeta, Option<Constraint>)> {
+    let mut out: Vec<(PackageMeta, Option<Constraint>)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
 
-    if let Some(candidates) = index.provides_map.get(cap) {
-        if candidates.len() == 1 {
-            return Ok(candidates[0].clone());
+    for alt in alts {
+        // 1. Concrete package lookup (exact name, then `_` -> `-`)
+        for name in [alt.name.clone(), alt.name.replace('_', "-")] {
+            if !index.packages.contains_key(&name) {
+                continue;
+            }
+            let mut req_list: Vec<&Constraint> = Vec::new();
+            let mut normalized = alt.clone();
+            normalized.name = name.clone();
+            req_list.push(&normalized);
+            if let Some(existing) = constraints.get(&name) {
+                for (_, c) in existing {
+                    req_list.push(c);
+                }
+            }
+            for meta in index.get_all_matching(&name, &req_list) {
+                if check_conflicts(selected, meta).is_some() {
+                    continue;
+                }
+                if seen.insert((meta.name.clone(), meta.version.clone())) {
+                    out.push((meta.clone(), Some(normalized.clone())));
+                }
+            }
         }
-        // A provider that is already part of the graph (e.g. explicitly requested `mawk` for
-        // virtual `awk`) always wins over pulling in another one.
-        if let Some(already) = candidates.iter().filter(|c| selected.contains(*c)).min() {
-            return Ok(already.clone());
-        }
-        let mut best: Option<(&String, u32)> = None;
-        for cand in candidates {
-            let prio = index
-                .get_latest(cand)
-                .map(|m| m.provider_priority)
-                .unwrap_or(0);
-            match best {
-                None => best = Some((cand, prio)),
-                Some((prev_name, prev_prio)) => {
-                    if prio > prev_prio
-                        || (prio == prev_prio
-                            && (cand.len(), cand.as_str()) < (prev_name.len(), prev_name.as_str()))
-                    {
-                        best = Some((cand, prio));
+
+        // 2. Virtual `provides` lookup (sorted by priority desc, shortest name asc)
+        if let Some(providers) = index.provides_map.get(&alt.name) {
+            let mut ordered: Vec<&String> = providers.iter().collect();
+            ordered.sort_by(|a, b| {
+                let pa = index.get_latest(a).map(|m| m.provider_priority).unwrap_or(0);
+                let pb = index.get_latest(b).map(|m| m.provider_priority).unwrap_or(0);
+                pb.cmp(&pa)
+                    .then_with(|| a.len().cmp(&b.len()))
+                    .then_with(|| a.cmp(b))
+            });
+            for prov in ordered {
+                let Some(versions) = index.packages.get(prov) else {
+                    continue;
+                };
+                let mut matching: Vec<&PackageMeta> = versions
+                    .iter()
+                    .filter(|m| RegistryIndex::provides_satisfies(m, alt))
+                    .filter(|m| {
+                        constraints
+                            .get(&m.name)
+                            .map(|cs| cs.iter().all(|(_, c)| c.matches(&m.version)))
+                            .unwrap_or(true)
+                    })
+                    .collect();
+                matching.sort_by(|a, b| {
+                    crate::registry::version::compare(&b.version, &a.version)
+                });
+                for meta in matching {
+                    if check_conflicts(selected, meta).is_some() {
+                        continue;
+                    }
+                    if seen.insert((meta.name.clone(), meta.version.clone())) {
+                        out.push((meta.clone(), None));
                     }
                 }
             }
         }
-        if let Some((winner, _)) = best {
-            return Ok(winner.clone());
+    }
+    out
+}
+
+/// Checks bidirectional `Conflicts` / `Breaks` between `candidate` and every already-selected
+/// package (both concrete package names and virtual `Provides`).
+fn check_conflicts(
+    selected: &BTreeMap<String, PackageMeta>,
+    candidate: &PackageMeta,
+) -> Option<String> {
+    for other in selected.values() {
+        if other.name == candidate.name {
+            continue;
+        }
+        // candidate conflicts with other?
+        for spec in &candidate.conflicts {
+            let c = Constraint::parse(spec);
+            if c.name == candidate.name {
+                continue;
+            }
+            if (other.name == c.name && c.matches(&other.version))
+                || RegistryIndex::provides_satisfies(other, &c)
+            {
+                return Some(format!(
+                    "package conflict: {} {} conflicts with/breaks {} {}",
+                    candidate.name, candidate.version, other.name, other.version
+                ));
+            }
+        }
+        // other conflicts with candidate?
+        for spec in &other.conflicts {
+            let c = Constraint::parse(spec);
+            if c.name == other.name {
+                continue;
+            }
+            if (candidate.name == c.name && c.matches(&candidate.version))
+                || RegistryIndex::provides_satisfies(candidate, &c)
+            {
+                return Some(format!(
+                    "package conflict: {} {} conflicts with/breaks {} {}",
+                    other.name, other.version, candidate.name, candidate.version
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn diagnose_failure(
+    index: &RegistryIndex,
+    requirer: &str,
+    alts: &[Constraint],
+    selected: &BTreeMap<String, PackageMeta>,
+) -> String {
+    let dep_str: Vec<String> = alts
+        .iter()
+        .map(|c| {
+            format!(
+                "{}{}{}",
+                c.name,
+                c.op.as_deref().unwrap_or(""),
+                c.version.as_deref().unwrap_or("")
+            )
+        })
+        .collect();
+    let joined = dep_str.join("|");
+
+    // Check if there was a conflict or version mismatch on a concrete candidate for a clearer message.
+    for alt in alts {
+        for name in [alt.name.clone(), alt.name.replace('_', "-")] {
+            if let Some(versions) = index.packages.get(&name) {
+                let matching: Vec<&PackageMeta> =
+                    versions.iter().filter(|m| alt.matches(&m.version)).collect();
+                if matching.is_empty() {
+                    let have: Vec<&str> = versions.iter().map(|m| m.version.as_str()).collect();
+                    return format!(
+                        "unsatisfiable dependency in {}: '{}' requires {}, available versions of '{}': {}",
+                        index.domain,
+                        requirer,
+                        joined,
+                        name,
+                        have.join(", ")
+                    );
+                }
+                for m in matching {
+                    if let Some(msg) = check_conflicts(selected, m) {
+                        return format!("{} (in {})", msg, index.domain);
+                    }
+                }
+            }
         }
     }
 
-    Err(format!("no package provides '{}' in {}", cap, index.domain))
+    if requirer == "<root>" {
+        format!("no package provides '{}' in {}", joined, index.domain)
+    } else {
+        format!(
+            "while resolving dependency '{}' of '{}': no package satisfies it in {}",
+            joined, requirer, index.domain
+        )
+    }
 }
 
 #[cfg(test)]
@@ -225,6 +460,7 @@ mod tests {
             upstream_checksum: String::new(),
             download_url: format!("https://example.invalid/{}_{}.deb", name, ver),
             depends: deps.iter().map(|s| s.to_string()).collect(),
+            recommends: Vec::new(),
             provides: Vec::new(),
             provider_priority: 0,
             conflicts: conflicts.iter().map(|s| s.to_string()).collect(),
@@ -235,7 +471,7 @@ mod tests {
     fn index(pkgs: Vec<PackageMeta>) -> RegistryIndex {
         let mut idx = RegistryIndex::new(AbiDomain {
             provider: "debian".into(),
-            release: "test".into(),
+            release: "trixie".into(),
             arch: "x86_64".into(),
         });
         for p in pkgs {
@@ -255,6 +491,85 @@ mod tests {
         let g = resolve(&idx, &["app".into()]).unwrap();
         let foo = g.packages.iter().find(|p| p.name == "libfoo").unwrap();
         assert_eq!(foo.version, "2.3");
+    }
+
+    #[test]
+    fn reselects_compatible_version_when_later_constraint_narrows_range() {
+        // `app1` accepts any `libfoo` (initially picks 3.0); `app2` requires `libfoo<3.0`.
+        // Backtracking/re-selection should downgrade `libfoo` to 2.5 instead of failing!
+        let idx = index(vec![
+            pkg("app1", "1.0", &["libfoo>=1.0"], &[]),
+            pkg("app2", "1.0", &["libfoo<3.0"], &[]),
+            pkg("libfoo", "3.0", &[], &[]),
+            pkg("libfoo", "2.5", &[], &[]),
+        ]);
+        let g = resolve(&idx, &["app1".into(), "app2".into()]).unwrap();
+        let foo = g.packages.iter().find(|p| p.name == "libfoo").unwrap();
+        assert_eq!(foo.version, "2.5");
+    }
+
+    #[test]
+    fn backtracks_or_dependency_on_transitive_conflict() {
+        // `app` depends on `alt-a|alt-b`. `alt-a` pulls `bad-lib` which conflicts with `core`.
+        // Solver must backtrack from `alt-a` and pick `alt-b`.
+        let idx = index(vec![
+            pkg("app", "1.0", &["alt-a|alt-b"], &[]),
+            pkg("core", "1.0", &[], &[]),
+            pkg("alt-a", "1.0", &["bad-lib"], &[]),
+            pkg("bad-lib", "1.0", &[], &["core"]),
+            pkg("alt-b", "1.0", &[], &[]),
+        ]);
+        let g = resolve(&idx, &["app".into(), "core".into()]).unwrap();
+        assert!(g.packages.iter().any(|p| p.name == "alt-b"));
+        assert!(g.packages.iter().all(|p| p.name != "alt-a"));
+        assert!(g.packages.iter().all(|p| p.name != "bad-lib"));
+    }
+
+    #[test]
+    fn respects_versioned_provides() {
+        let mut old_prov = pkg("provider-old", "1.0", &[], &[]);
+        old_prov.provides = vec!["virt-api=1.0".into()];
+        let mut new_prov = pkg("provider-new", "2.0", &[], &[]);
+        new_prov.provides = vec!["virt-api=2.1".into()];
+        let idx = index(vec![
+            pkg("consumer", "1.0", &["virt-api>=2.0"], &[]),
+            old_prov,
+            new_prov,
+        ]);
+        let g = resolve(&idx, &["consumer".into()]).unwrap();
+        assert!(g.packages.iter().any(|p| p.name == "provider-new"));
+        assert!(g.packages.iter().all(|p| p.name != "provider-old"));
+    }
+
+    #[test]
+    fn detects_virtual_conflicts() {
+        let mut postfix = pkg("postfix", "3.9", &[], &["mail-transport-agent"]);
+        postfix.provides = vec!["mail-transport-agent".into()];
+        let mut exim = pkg("exim4", "4.98", &[], &["mail-transport-agent"]);
+        exim.provides = vec!["mail-transport-agent".into()];
+        let idx = index(vec![postfix, exim]);
+        let err = resolve(&idx, &["postfix".into(), "exim4".into()]).unwrap_err();
+        assert!(err.contains("conflict"), "{}", err);
+    }
+
+    #[test]
+    fn includes_recommends_softly_when_enabled() {
+        let mut kmod = pkg("kmod", "34-1", &[], &[]);
+        kmod.recommends = vec!["libzstd1".into(), "missing-optional".into()];
+        let idx = index(vec![kmod, pkg("libzstd1", "1.5", &[], &[])]);
+
+        let without = resolve(&idx, &["kmod".into()]).unwrap();
+        assert!(without.packages.iter().all(|p| p.name != "libzstd1"));
+
+        let with = resolve_with_options(
+            &idx,
+            &["kmod".into()],
+            &ResolveOptions {
+                include_recommends: true,
+            },
+        )
+        .unwrap();
+        assert!(with.packages.iter().any(|p| p.name == "libzstd1"));
     }
 
     #[test]

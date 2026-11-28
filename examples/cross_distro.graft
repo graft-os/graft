@@ -1,21 +1,23 @@
--- Cross-distro mixing demo!
--- Combines Alpine 3.21 (musl) AND Debian Bookworm (glibc) in ONE shell with ZERO patchelf!
--- Direct `compose [ alpine.jq, debian.mawk ]` is a compile-time Type Error,
--- while `isolate debian.mawk` wraps the glibc binary in its own isolated FHS shim.
+-- Cross-distro CLI mixing demo!
+-- Combines a Debian 13 ("trixie") glibc base with an isolated Arch Linux CLI tool
+-- in ONE shell with ZERO patchelf.
+-- Direct `compose [ debian.bash, arch.jq ]` is a compile-time Type Error,
+-- while `isolate arch.jq` wraps the foreign CLI binary in its own FHS shim.
+-- (Note: `isolate` is intended for CLI tools; GPU/GUI apps should match the host ABI domain.)
 
-import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
-import debian from registry.debian { release = "bookworm", arch = "x86_64" }
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
+import arch   from registry.arch   { release = "latest", arch = "x86_64" }
 
 let default = shell {
-  -- Primary FHS: Alpine Linux (musl)
-  env = compose alpine.{ busybox, jq },
+  -- Primary FHS: Debian 13 (trixie) glibc
+  env = compose debian.{ bash, coreutils, mawk },
 
-  -- Cross-distro isolated tools: Debian Bookworm (glibc)
+  -- Cross-distro isolated CLI tool: Arch Linux
   tools = [
-    isolate debian.mawk,
+    isolate arch.jq,
   ],
 
   vars = {
-    DEMO_TITLE = "Alpine (musl) + Debian (glibc) side-by-side!",
+    DEMO_TITLE = "Debian Trixie + isolated Arch CLI tool side-by-side!",
   },
 }

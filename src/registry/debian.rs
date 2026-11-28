@@ -1,13 +1,14 @@
 use crate::lang::types::AbiDomain;
-use crate::registry::{PackageMeta, RegistryIndex};
+use crate::registry::{http_get_bytes, PackageMeta, RegistryIndex};
+use crate::store::sha256_hex;
 use flate2::read::GzDecoder;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
-use crate::store::sha256_hex;
-use std::collections::BTreeMap;
 use std::path::Path;
 
 const DEBIAN_MIRROR: &str = "https://deb.debian.org/debian";
+const DEBIAN_SECURITY_MIRROR: &str = "https://security.debian.org/debian-security";
 const DEBIAN_SNAPSHOT: &str = "https://snapshot.debian.org/archive/debian";
 
 /// Splits a `release` like `trixie` or `trixie@20251101T000000Z` into (suite, mirror base).
@@ -30,8 +31,9 @@ pub fn map_debian_arch(arch: &str) -> &str {
     }
 }
 
-/// Fetches (or loads cached) Debian `Packages.gz` for `main`, `contrib`, `non-free`, and `non-free-firmware`
-/// and parses them into the unified `RegistryIndex`.
+/// Fetches (or loads cached) Debian `Packages.gz` for `main`, `contrib`, `non-free`, and
+/// `non-free-firmware`, plus `<suite>-updates` and `<suite>-security` when applicable,
+/// verifying every index file against `InRelease`.
 pub fn load_debian_index(
     domain: &AbiDomain,
     cache_dir: &Path,
@@ -42,22 +44,73 @@ pub fn load_debian_index(
     let (suite, mirror) = suite_and_mirror(&domain.release);
     let safe_release = domain.release.replace(['/', '@', ':'], "_");
 
-    // 1. Fetch the signed `InRelease` file: it lists the SHA256 of every index file.
+    load_debian_suite(
+        &mirror,
+        &suite,
+        &safe_release,
+        deb_arch,
+        cache_dir,
+        refresh,
+        &mut index,
+    )?;
+
+    // For live non-rolling suites (e.g. `trixie`, `bookworm`), also fold in `<suite>-updates`
+    // and `<suite>-security` so security patches and point-release fixes are automatically visible.
+    let is_snapshot = domain.release.contains('@');
+    let is_rolling = matches!(suite.as_str(), "sid" | "unstable" | "experimental");
+    if !is_snapshot && !is_rolling {
+        let updates_suite = format!("{}-updates", suite);
+        let updates_tag = format!("{}-updates", safe_release);
+        if let Err(e) = load_debian_suite(
+            &mirror,
+            &updates_suite,
+            &updates_tag,
+            deb_arch,
+            cache_dir,
+            refresh,
+            &mut index,
+        ) {
+            eprintln!("  [note] optional suite {} unavailable: {}", updates_suite, e);
+        }
+
+        let sec_suite = format!("{}-security", suite);
+        let sec_tag = format!("{}-security", safe_release);
+        if let Err(e) = load_debian_suite(
+            DEBIAN_SECURITY_MIRROR,
+            &sec_suite,
+            &sec_tag,
+            deb_arch,
+            cache_dir,
+            refresh,
+            &mut index,
+        ) {
+            eprintln!("  [note] optional suite {} unavailable: {}", sec_suite, e);
+        }
+    }
+
+    Ok(index)
+}
+
+fn load_debian_suite(
+    mirror: &str,
+    suite: &str,
+    cache_tag: &str,
+    deb_arch: &str,
+    cache_dir: &Path,
+    refresh: bool,
+    index: &mut RegistryIndex,
+) -> Result<(), String> {
     let inrelease_url = format!("{}/dists/{}/InRelease", mirror, suite);
     let inrelease_cache = cache_dir
         .join("indices")
-        .join(format!("debian-{}-InRelease", safe_release));
+        .join(format!("debian-{}-InRelease", cache_tag));
     let inrelease = if !refresh && inrelease_cache.exists() {
         fs::read(&inrelease_cache).map_err(|e| format!("failed reading cached InRelease: {}", e))?
     } else {
         eprintln!("  [fetch] {}", inrelease_url);
-        let bytes = http_get(&inrelease_url)?;
+        let bytes = http_get_bytes(&inrelease_url)?;
         verify_inrelease_signature(&bytes, &inrelease_cache)?;
-        if let Some(parent) = inrelease_cache.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir cache dir: {}", e))?;
-        }
-        fs::write(&inrelease_cache, &bytes)
-            .map_err(|e| format!("failed caching InRelease: {}", e))?;
+        write_cache_atomic(&inrelease_cache, &bytes)?;
         bytes
     };
     let release_hashes = parse_inrelease_sha256(&String::from_utf8_lossy(&inrelease));
@@ -66,65 +119,89 @@ pub fn load_debian_index(
     }
 
     for component in ["main", "contrib", "non-free", "non-free-firmware"] {
-        let rel_path = format!("{}/binary-{}/Packages.gz", component, deb_arch);
-        let Some(expected) = release_hashes.get(&rel_path) else {
+        // Prefer `.gz` (fast pure-Rust decode), fall back to `.xz` (used by Debian security/updates
+        // suites) or uncompressed `Packages`.
+        let candidates = [
+            ("gz", format!("{}/binary-{}/Packages.gz", component, deb_arch)),
+            ("xz", format!("{}/binary-{}/Packages.xz", component, deb_arch)),
+            ("raw", format!("{}/binary-{}/Packages", component, deb_arch)),
+        ];
+        let found = candidates
+            .iter()
+            .find_map(|(ext, rel)| release_hashes.get(rel).map(|h| (*ext, rel.clone(), h.clone())));
+
+        let Some((ext, rel_path, expected)) = found else {
             if component == "main" {
-                return Err(format!("InRelease for {} does not list {}", suite, rel_path));
+                return Err(format!(
+                    "InRelease for {} does not list {}/binary-{}/Packages(.gz|.xz)",
+                    suite, component, deb_arch
+                ));
             }
-            // Older releases or snapshots may not carry every optional component
             continue;
         };
         let url = format!("{}/dists/{}/{}", mirror, suite, rel_path);
         let cache_file = cache_dir.join("indices").join(format!(
-            "debian-{}-{}-{}-Packages.gz",
-            safe_release, component, deb_arch
+            "debian-{}-{}-{}-Packages.{}",
+            cache_tag, component, deb_arch, ext
         ));
 
         let cached_ok = !refresh
             && fs::read(&cache_file)
-                .map(|b| sha256_hex(&b) == *expected)
+                .map(|b| sha256_hex(&b) == expected)
                 .unwrap_or(false);
-        let gz_bytes = if cached_ok {
+        let raw_bytes = if cached_ok {
             fs::read(&cache_file)
                 .map_err(|e| format!("failed reading cached Debian index: {}", e))?
         } else {
             eprintln!("  [fetch] {}", url);
-            let buf = http_get(&url)?;
+            let buf = http_get_bytes(&url)?;
             let got = sha256_hex(&buf);
-            if got != *expected {
+            if got != expected {
                 return Err(format!(
-                    "Packages.gz hash mismatch for {}: InRelease says {}, got {}",
+                    "Packages index hash mismatch for {}: InRelease says {}, got {}",
                     url, expected, got
                 ));
             }
-            if let Some(parent) = cache_file.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("mkdir cache dir: {}", e))?;
-            }
-            let _ = fs::write(&cache_file, &buf);
+            let _ = write_cache_atomic(&cache_file, &buf);
             buf
         };
 
-        let mut decoder = GzDecoder::new(&gz_bytes[..]);
-        let mut text = String::new();
-        decoder
-            .read_to_string(&mut text)
-            .map_err(|e| format!("gzip decode error in Debian {} Packages.gz: {}", component, e))?;
+        let text = match ext {
+            "gz" => {
+                let mut decoder = GzDecoder::new(&raw_bytes[..]);
+                let mut s = String::new();
+                decoder.read_to_string(&mut s).map_err(|e| {
+                    format!("gzip decode error in Debian {} Packages.gz: {}", component, e)
+                })?;
+                s
+            }
+            "xz" => {
+                let mut out = Vec::new();
+                let mut cur = std::io::Cursor::new(&raw_bytes[..]);
+                lzma_rs::xz_decompress(&mut cur, &mut out).map_err(|e| {
+                    format!("xz decode error in Debian {} Packages.xz: {}", component, e)
+                })?;
+                String::from_utf8_lossy(&out).into_owned()
+            }
+            _ => String::from_utf8_lossy(&raw_bytes).into_owned(),
+        };
 
-        parse_debian_packages(&text, &mirror, &mut index);
+        parse_debian_packages(&text, mirror, index);
     }
 
-    Ok(index)
+    Ok(())
 }
 
-fn http_get(url: &str) -> Result<Vec<u8>, String> {
-    let resp = ureq::get(url)
-        .call()
-        .map_err(|e| format!("HTTP error fetching {}: {}", url, e))?;
-    let mut buf = Vec::new();
-    resp.into_reader()
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("error reading {}: {}", url, e))?;
-    Ok(buf)
+fn write_cache_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir cache dir: {}", e))?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&tmp, bytes).map_err(|e| format!("failed caching {}: {}", path.display(), e))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed committing cache {}: {}", path.display(), e)
+    })
 }
 
 /// Parses the `SHA256:` section of a Debian `Release`/`InRelease` file into path -> hash.
@@ -218,6 +295,7 @@ pub fn parse_debian_packages(text: &str, mirror_base: &str, index: &mut Registry
         let mut installed_size = 0u64;
         let mut sha256 = String::new();
         let mut depends = Vec::new();
+        let mut recommends = Vec::new();
         let mut provides = Vec::new();
         let mut conflicts = Vec::new();
         let mut essential = false;
@@ -238,21 +316,10 @@ pub fn parse_debian_packages(text: &str, mirror_base: &str, index: &mut Registry
                     "Installed-Size" => installed_size = v.parse::<u64>().unwrap_or(0) * 1024,
                     "SHA256" => sha256 = v.to_string(),
                     "Depends" | "Pre-Depends" => {
-                        for group in v.split(',') {
-                            let group = group.trim();
-                            if group.is_empty() {
-                                continue;
-                            }
-                            // Preserve OR-alternatives as `a|b` after stripping version & :any qualifiers
-                            let alts: Vec<String> = group
-                                .split('|')
-                                .map(|alt| clean_debian_dep_name(alt))
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            if !alts.is_empty() {
-                                depends.push(alts.join("|"));
-                            }
-                        }
+                        parse_debian_relation_list(v, &mut depends);
+                    }
+                    "Recommends" => {
+                        parse_debian_relation_list(v, &mut recommends);
                     }
                     "Essential" => essential = v.eq_ignore_ascii_case("yes"),
                     "Conflicts" | "Breaks" => {
@@ -289,11 +356,29 @@ pub fn parse_debian_packages(text: &str, mirror_base: &str, index: &mut Registry
                 upstream_checksum: sha256,
                 download_url,
                 depends,
+                recommends,
                 provides,
                 provider_priority: 0,
                 conflicts,
                 essential,
             });
+        }
+    }
+}
+
+fn parse_debian_relation_list(v: &str, out: &mut Vec<String>) {
+    for group in v.split(',') {
+        let group = group.trim();
+        if group.is_empty() {
+            continue;
+        }
+        let alts: Vec<String> = group
+            .split('|')
+            .map(clean_debian_dep_name)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !alts.is_empty() {
+            out.push(alts.join("|"));
         }
     }
 }

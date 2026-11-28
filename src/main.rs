@@ -4,7 +4,7 @@ use graft::home::HomeManager;
 use graft::lang;
 use graft::lang::eval::{EnvSpec, PkgRef, ShellSpec, Value};
 use graft::lang::types::{default_arch, AbiDomain};
-use graft::profile::ProfileManager;
+use graft::profile::{InstallRoots, ProfileManager};
 use graft::registry;
 use graft::registry::solver;
 use graft::runtime;
@@ -63,7 +63,7 @@ enum Commands {
     },
     /// Enter an interactive development shell (like `nix develop`) for a Shell, Build, Env, or registry package
     Develop {
-        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target`, `.#dev`, or `alpine#jq,curl`)
+        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target`, `.#dev`, or `debian#jq,curl`)
         installable: Option<String>,
         /// Target binding name (defaults to `default` or first Shell/Build/Env)
         #[arg(short, long)]
@@ -88,7 +88,7 @@ enum Commands {
     },
     /// Run a Build/App/Pkg directly (like `nix run`), or run a command inside a Shell/Env (`-- <cmd>`)
     Run {
-        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target`, `.#app`, or `alpine#jq`)
+        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target`, `.#app`, or `debian#jq`)
         installable: Option<String>,
         /// Target binding name (defaults to `default` or first runnable binding)
         #[arg(short, long)]
@@ -108,7 +108,7 @@ enum Commands {
     },
     /// Enter an interactive shell inside the zero-patch FHS environment (alias for `graft develop`)
     Shell {
-        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target` or `alpine#jq`)
+        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target` or `debian#jq`)
         installable: Option<String>,
         /// Target binding name (defaults to `default` or first Shell/Build/Env)
         #[arg(short, long)]
@@ -393,11 +393,25 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                         .as_ref()
                         .ok_or("build.toolchain is required")?;
                     let tc_locked = resolve_and_fetch_env(tc, &store, false)?;
+                    let (tc_hash, _) =
+                        store.materialize_fhs_env(&tc_locked.domain, &tc_locked.packages)?;
                     let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
                     let res = builder::run_build(&spec, &tc_locked, base_dir, &store, None)?;
                     let bin_dir = res.output_dir.join("bin");
-                    let (gen, bins) =
-                        profile.install_from_bin_dir(&spec.name, &res.output_ca_hash, &bin_dir)?;
+                    let (gen, bins) = profile.install_from_bin_dir_with_roots(
+                        &spec.name,
+                        &res.output_ca_hash,
+                        &bin_dir,
+                        InstallRoots {
+                            env_hash: Some(tc_hash),
+                            build_hash: Some(res.input_hash.clone()),
+                            locked_pkg_shas: tc_locked
+                                .packages
+                                .iter()
+                                .map(|p| p.sha256.clone())
+                                .collect(),
+                        },
+                    )?;
                     println!(
                         "INSTALLED '{}' into profile generation #{} (bins: {:?})",
                         spec.name, gen, bins
@@ -406,11 +420,28 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 }
                 Value::App(app) => {
                     let locked = resolve_and_fetch_env(&app.env, &store, false)?;
+                    let allow = collect_root_bins(&store, &locked);
                     let (hash, rootfs) = store.materialize_fhs_env(&locked.domain, &locked.packages)?;
                     let shim_dir = store.root.join("envs").join(&hash).join("profile-shims");
-                    runtime::materialize_shims(&shim_dir, &[(hash.clone(), rootfs)])?;
+                    runtime::materialize_shims_filtered(
+                        &shim_dir,
+                        &[(hash.clone(), rootfs, allow)],
+                    )?;
                     let pkg_label = app.primary_pkg.unwrap_or(binding_name);
-                    let (gen, bins) = profile.install_from_bin_dir(&pkg_label, &hash, &shim_dir)?;
+                    let (gen, bins) = profile.install_from_bin_dir_with_roots(
+                        &pkg_label,
+                        &hash,
+                        &shim_dir,
+                        InstallRoots {
+                            env_hash: Some(hash.clone()),
+                            build_hash: None,
+                            locked_pkg_shas: locked
+                                .packages
+                                .iter()
+                                .map(|p| p.sha256.clone())
+                                .collect(),
+                        },
+                    )?;
                     println!(
                         "INSTALLED isolated app '{}' into profile generation #{} (bins: {:?})",
                         pkg_label, gen, bins
@@ -423,10 +454,27 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                         packages: vec![pkg.clone()],
                     };
                     let locked = resolve_and_fetch_env(&env, &store, false)?;
+                    let allow = collect_root_bins(&store, &locked);
                     let (hash, rootfs) = store.materialize_fhs_env(&locked.domain, &locked.packages)?;
                     let shim_dir = store.root.join("envs").join(&hash).join("profile-shims");
-                    runtime::materialize_shims(&shim_dir, &[(hash.clone(), rootfs)])?;
-                    let (gen, bins) = profile.install_from_bin_dir(&pkg.name, &hash, &shim_dir)?;
+                    runtime::materialize_shims_filtered(
+                        &shim_dir,
+                        &[(hash.clone(), rootfs, allow)],
+                    )?;
+                    let (gen, bins) = profile.install_from_bin_dir_with_roots(
+                        &pkg.name,
+                        &hash,
+                        &shim_dir,
+                        InstallRoots {
+                            env_hash: Some(hash.clone()),
+                            build_hash: None,
+                            locked_pkg_shas: locked
+                                .packages
+                                .iter()
+                                .map(|p| p.sha256.clone())
+                                .collect(),
+                        },
+                    )?;
                     println!(
                         "INSTALLED '{}' ({}) into profile generation #{} (bins: {:?})",
                         pkg.name, pkg.domain, gen, bins
@@ -590,12 +638,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             let mut live_builds = std::collections::BTreeSet::new();
 
             // Roots from user profile generations
-            for pm in profile.list_generations() {
-                for entry in pm.installed.values() {
-                    live_envs.insert(entry.source_hash.clone());
-                    live_pkgs.insert(format!("self-{}", &entry.source_hash[..entry.source_hash.len().min(24)]));
-                }
-            }
+            profile.collect_live_roots(&mut live_pkgs, &mut live_envs, &mut live_builds);
             // Roots from declarative home generations
             hm.collect_live_roots(&mut live_pkgs, &mut live_envs, &mut live_builds);
 
@@ -710,19 +753,19 @@ enum InstallableRef {
 
 fn default_release_for(provider: &str) -> &'static str {
     match provider {
-        "alpine" => "3.21",
-        "debian" => "bookworm",
+        "debian" => "trixie",
         "arch" => "latest",
-        _ => "latest",
+        "alpine" => "3.21",
+        _ => "trixie",
     }
 }
 
 fn default_shell_pkg_for(provider: &str) -> &'static str {
     match provider {
-        "alpine" => "busybox",
-        "debian" => "dash",
+        "debian" => "bash",
         "arch" => "bash",
-        _ => "busybox",
+        "alpine" => "busybox",
+        _ => "bash",
     }
 }
 
@@ -730,10 +773,10 @@ fn default_shell_pkg_for(provider: &str) -> &'static str {
 /// - omitted / `.`            -> `./graft.graft`
 /// - `.#dev`                  -> `./graft.graft` binding `dev`
 /// - `path/to/file.graft#foo` -> `path/to/file.graft` binding `foo`
-/// - `alpine#jq`              -> live Alpine 3.21 package `jq`
-/// - `alpine:edge#jq,curl`    -> live Alpine edge packages `jq`, `curl`
-/// - `debian:trixie#mawk`     -> live Debian trixie package `mawk`
+/// - `debian#jq`              -> live Debian Trixie package `jq`
+/// - `debian:sid#jq,curl`     -> live Debian Sid packages `jq`, `curl`
 /// - `arch#jq`                -> live Arch package `jq`
+/// - `alpine#jq`              -> live Alpine 3.21 package `jq`
 fn parse_installable(raw: Option<&str>, target_flag: Option<&str>) -> Result<InstallableRef, String> {
     let raw_str = raw.unwrap_or(".");
     let (lhs, attr_opt) = match raw_str.split_once('#') {
@@ -1174,20 +1217,28 @@ fn run_installable(
                         lf
                     };
                     let mut vars = BTreeMap::new();
-                    if let Value::Shell(ShellSpec { vars: sv, .. }) = &val {
+                    let mut hook: Option<String> = None;
+                    if let Value::Shell(ShellSpec {
+                        vars: sv,
+                        hook: sh_hook,
+                        ..
+                    }) = &val
+                    {
                         vars = sv.clone();
+                        hook = sh_hook.clone();
                     }
                     vars.entry("PS1".to_string())
                         .or_insert_with(|| "(graft) $ ".to_string());
 
                     let (primary_rootfs, shim_dir) =
                         materialize_env_and_shims(&lockfile, &store, active_backend)?;
-                    let status = runtime::exec_in_rootfs(
+                    let status = runtime::exec_in_rootfs_with_hook(
                         &primary_rootfs,
                         &args[0],
                         &args[1..],
                         &vars,
                         shim_dir.as_deref(),
+                        hook.as_deref(),
                         force_backend,
                     )?;
                     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
@@ -1198,6 +1249,24 @@ fn run_installable(
                 )),
             }
         }
+    }
+}
+
+fn collect_root_bins(store: &Store, locked: &LockedEnv) -> Option<Vec<String>> {
+    let mut bins = Vec::new();
+    for lp in &locked.packages {
+        if locked.roots.contains(&lp.name) {
+            for b in store.list_package_bins(&lp.sha256) {
+                if !bins.contains(&b) {
+                    bins.push(b);
+                }
+            }
+        }
+    }
+    if bins.is_empty() {
+        None
+    } else {
+        Some(bins)
     }
 }
 
@@ -1232,13 +1301,14 @@ fn materialize_env_and_shims(
     for (k, env) in &lockfile.environments {
         if k.starts_with("tool-") {
             let (h, rf) = store.materialize_fhs_env(&env.domain, &env.packages)?;
-            isolated_apps.push((h, rf));
+            let allow = collect_root_bins(store, env);
+            isolated_apps.push((h, rf, allow));
         }
     }
 
     let shim_dir = if !isolated_apps.is_empty() {
         let sdir = store.root.join("envs").join(&primary_hash).join("shims");
-        let exposed = runtime::materialize_shims(&sdir, &isolated_apps)?;
+        let exposed = runtime::materialize_shims_filtered(&sdir, &isolated_apps)?;
         eprintln!(
             "==> Exposed {} isolated cross-domain shim(s)",
             exposed.len()
@@ -1926,6 +1996,20 @@ oniguruma
                 target: Some("custom".into()),
             }
         );
+
+        // Default Debian installable (`debian#jq`) uses Trixie + bash
+        assert_eq!(
+            parse_installable(Some("debian#jq"), None).unwrap(),
+            InstallableRef::Registry {
+                domain: AbiDomain {
+                    provider: "debian".into(),
+                    release: "trixie".into(),
+                    arch: default_arch().into(),
+                },
+                packages: vec!["jq".into()],
+            }
+        );
+        assert_eq!(default_shell_pkg_for("debian"), "bash");
 
         // Ad-hoc registry package (`alpine#jq`)
         assert_eq!(

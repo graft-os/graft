@@ -446,7 +446,12 @@ impl<'a> Lexer<'a> {
                 let mut in_str = false;
                 while self.pos < self.bytes.len() && depth > 0 {
                     let ic = self.peek().unwrap();
-                    if ic == '"' {
+                    if in_str && ic == '\\' {
+                        self.pos += 1;
+                        if let Some(esc) = self.peek() {
+                            self.pos += esc.len_utf8();
+                        }
+                    } else if ic == '"' {
                         in_str = !in_str;
                         self.pos += 1;
                     } else if !in_str && ic == '{' {

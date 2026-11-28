@@ -50,7 +50,18 @@ impl Lockfile {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("failed serializing lockfile: {}", e))?;
-        fs::write(path, json + "\n")
-            .map_err(|e| format!("failed writing lockfile {}: {}", path.display(), e))
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating lockfile dir: {}", e))?;
+            }
+        }
+        let tmp = path.with_extension(format!("lock.tmp-{}", std::process::id()));
+        fs::write(&tmp, json + "\n")
+            .map_err(|e| format!("failed writing lockfile {}: {}", path.display(), e))?;
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("failed committing lockfile {}: {}", path.display(), e)
+        })
     }
 }

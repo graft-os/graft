@@ -1,5 +1,5 @@
 use crate::lang::types::AbiDomain;
-use crate::registry::{PackageMeta, RegistryIndex};
+use crate::registry::{http_get_bytes, PackageMeta, RegistryIndex};
 use flate2::bufread::GzDecoder;
 use std::fs;
 use std::io::{BufRead, Cursor, Read};
@@ -35,18 +35,15 @@ pub fn load_alpine_index(
                 .map_err(|e| format!("failed reading cached index {}: {}", cache_file.display(), e))?
         } else {
             eprintln!("  [fetch] {}", index_url);
-            let resp = ureq::get(&index_url)
-                .call()
-                .map_err(|e| format!("HTTP error fetching {}: {}", index_url, e))?;
-            let mut buf = Vec::new();
-            resp.into_reader()
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("error reading response body from {}: {}", index_url, e))?;
+            let buf = http_get_bytes(&index_url)?;
             if let Some(parent) = cache_file.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("failed creating cache dir: {}", e))?;
             }
-            let _ = fs::write(&cache_file, &buf);
+            let tmp = cache_file.with_extension(format!("tmp-{}", std::process::id()));
+            if fs::write(&tmp, &buf).is_ok() {
+                let _ = fs::rename(&tmp, &cache_file);
+            }
             buf
         };
 
@@ -165,6 +162,7 @@ pub fn parse_apkindex(text: &str, repo_base_url: &str, index: &mut RegistryIndex
                 upstream_checksum: checksum,
                 download_url,
                 depends,
+                recommends: Vec::new(),
                 provides,
                 provider_priority,
                 conflicts: Vec::new(),
