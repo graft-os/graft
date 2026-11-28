@@ -120,6 +120,8 @@ impl TypeChecker {
         env.insert("system".to_string(), Type::Any);
         env.insert("home".to_string(), Type::Any);
         env.insert("map".to_string(), Type::Any);
+        env.insert("filter".to_string(), Type::Any);
+        env.insert("contains".to_string(), Type::Any);
         env.insert("len".to_string(), Type::Any);
         env.insert(
             "toString".to_string(),
@@ -226,7 +228,7 @@ impl TypeChecker {
         config: &Expr,
         span: Span,
     ) -> Result<AbiDomain, Diagnostic> {
-        let mut release = "latest".to_string();
+        let mut release = default_release_for_provider(provider).to_string();
         let mut arch = default_arch().to_string();
         if let ExprKind::Record(fields) = &config.kind {
             for f in fields {
@@ -694,6 +696,19 @@ impl TypeChecker {
                                 open: *lo || *ro,
                             })
                         }
+                        (Type::Env(d1), Type::Env(d2)) if d1 == d2 => Ok(Type::Env(d1.clone())),
+                        (Type::Env(d1), Type::Env(d2)) => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!(
+                                "ABI domain mismatch: cannot merge (&) Env<{}> with Env<{}>",
+                                d1, d2
+                            ),
+                            expr.span,
+                        )
+                        .with_help(format!(
+                            "Environments from '{}' and '{}' have incompatible libc/ABI trees. Keep separate ABI domains in `isolate(...)` tools instead.",
+                            d1, d2
+                        ))),
                         (Type::Shell, Type::Record { .. }) => Ok(Type::Shell),
                         (Type::Build, Type::Record { .. }) => Ok(Type::Build),
                         (Type::System, Type::Record { .. }) => Ok(Type::System),
@@ -706,19 +721,17 @@ impl TypeChecker {
                         )),
                     },
                     BinaryOp::Eq | BinaryOp::Neq => Ok(Type::Bool),
-                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                        if matches!(lt, Type::Int | Type::Str | Type::Any)
-                            && matches!(rt, Type::Int | Type::Str | Type::Any)
-                        {
-                            Ok(Type::Bool)
-                        } else {
-                            Err(Diagnostic::new(
-                                DiagnosticKind::TypeError,
-                                format!("cannot compare {} and {}", lt, rt),
-                                expr.span,
-                            ))
-                        }
-                    }
+                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => match (&lt, &rt) {
+                        (Type::Int, Type::Int)
+                        | (Type::Str, Type::Str)
+                        | (Type::Any, Type::Int | Type::Str | Type::Any)
+                        | (Type::Int | Type::Str, Type::Any) => Ok(Type::Bool),
+                        _ => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("cannot compare {} and {}", lt, rt),
+                            expr.span,
+                        )),
+                    },
                     BinaryOp::And | BinaryOp::Or => {
                         if matches!(lt, Type::Bool | Type::Any)
                             && matches!(rt, Type::Bool | Type::Any)
@@ -1080,6 +1093,62 @@ impl TypeChecker {
                         )),
                     };
                 }
+                "filter" => {
+                    if args.len() != 2 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "filter expects 2 arguments: (predicate, list)",
+                            span,
+                        ));
+                    }
+                    let fty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    let lty = self.check_expr(&args[1], self_ty, super_ty)?;
+                    match &fty {
+                        Type::Fn(_, ret) if !matches!(**ret, Type::Bool | Type::Any) => {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("filter predicate must return Bool, found {}", ret),
+                                args[0].span,
+                            ));
+                        }
+                        Type::Fn(_, _) | Type::Any => {}
+                        other => {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("filter expects a function as first argument, found {}", other),
+                                args[0].span,
+                            ));
+                        }
+                    }
+                    return match lty {
+                        Type::List(elem) => Ok(Type::List(elem)),
+                        Type::Any => Ok(Type::List(Box::new(Type::Any))),
+                        other => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("filter expects a List as second argument, found {}", other),
+                            args[1].span,
+                        )),
+                    };
+                }
+                "contains" => {
+                    if args.len() != 2 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "contains expects 2 arguments: (list_or_string, item)",
+                            span,
+                        ));
+                    }
+                    let hty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    let _ = self.check_expr(&args[1], self_ty, super_ty)?;
+                    return match hty {
+                        Type::List(_) | Type::Str | Type::Any => Ok(Type::Bool),
+                        other => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("contains expects a List or String as first argument, found {}", other),
+                            args[0].span,
+                        )),
+                    };
+                }
                 "len" => {
                     if args.len() != 1 {
                         return Err(Diagnostic::new(
@@ -1274,5 +1343,14 @@ pub fn default_arch() -> &'static str {
         "x86_64" => "x86_64",
         "aarch64" => "aarch64",
         other => other,
+    }
+}
+
+pub fn default_release_for_provider(provider: &str) -> &'static str {
+    match provider {
+        "debian" => "trixie",
+        "arch" => "latest",
+        "alpine" => "3.21",
+        _ => "latest",
     }
 }

@@ -1,12 +1,15 @@
 use crate::lang::ast::*;
 use crate::lang::parser::Parser;
 use crate::lang::span::{Diagnostic, DiagnosticKind, Span};
-use crate::lang::types::{default_arch, resolve_import_path, AbiDomain};
+use crate::lang::types::{default_arch, default_release_for_provider, resolve_import_path, AbiDomain};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+const MAX_FIELD_DEPTH: usize = 128;
 
 /// A lazy open record layer supporting `self` (final fixed point) and `super` (previous layer).
 /// Algebraic merge (`a & b`) stacks layers without prematurely evaluating `self`-dependent fields!
@@ -293,6 +296,8 @@ pub struct EvalOutput {
 pub struct Evaluator {
     pub globals: Env,
     pub base_dir: Option<PathBuf>,
+    loading: Vec<PathBuf>,
+    active_fields: RefCell<Vec<(usize, String)>>,
 }
 
 impl Evaluator {
@@ -303,11 +308,17 @@ impl Evaluator {
     pub fn with_base_dir(base_dir: Option<PathBuf>) -> Self {
         let mut globals = BTreeMap::new();
         for name in [
-            "compose", "isolate", "shell", "build", "system", "home", "map", "len", "toString",
+            "compose", "isolate", "shell", "build", "system", "home", "map", "filter", "contains",
+            "len", "toString",
         ] {
             globals.insert(name.to_string(), Value::Builtin(name.to_string()));
         }
-        Self { globals, base_dir }
+        Self {
+            globals,
+            base_dir,
+            loading: Vec::new(),
+            active_fields: RefCell::new(Vec::new()),
+        }
     }
 
     pub fn eval_program(&mut self, program: &Program) -> Result<EvalOutput, Diagnostic> {
@@ -330,6 +341,14 @@ impl Evaluator {
                 }
                 Item::ImportFile { alias, path, span } => {
                     let mod_path = resolve_import_path(self.base_dir.as_deref(), path);
+                    let canon = fs::canonicalize(&mod_path).unwrap_or_else(|_| mod_path.clone());
+                    if self.loading.contains(&canon) {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            format!("cyclic module import detected: '{}'", path),
+                            *span,
+                        ));
+                    }
                     let src = fs::read_to_string(&mod_path).map_err(|e| {
                         Diagnostic::new(
                             DiagnosticKind::EvalError,
@@ -340,6 +359,8 @@ impl Evaluator {
                     let sub_prog = Parser::parse_source(&src)?;
                     let mut sub_eval =
                         Evaluator::with_base_dir(mod_path.parent().map(Path::to_path_buf));
+                    sub_eval.loading = self.loading.clone();
+                    sub_eval.loading.push(canon);
                     let sub_out = sub_eval.eval_program(&sub_prog)?;
                     let val = Value::Module(sub_out.bindings);
                     self.globals.insert(alias.clone(), val.clone());
@@ -390,7 +411,7 @@ impl Evaluator {
                 Value::Str(s) => Some(s.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| "3.21".to_string());
+            .unwrap_or_else(|| default_release_for_provider(provider).to_string());
         let arch = rec
             .get("arch")
             .and_then(|v| match v {
@@ -425,7 +446,9 @@ impl Evaluator {
     /// Evaluate a single field of an `OpenRecord` with true lazy fixed-point semantics:
     /// - `self` points to the FULL merged `OpenRecord`
     /// - `super` points to the prefix of layers BEFORE the layer that defined this field
-    /// - If multiple layers define the same field as records, they recursively deep-merge!
+    /// - Evaluates top-down so shadowed non-record layers are never forced unnecessarily
+    /// - If multiple layers define the same field as records, they recursively deep-merge
+    /// - Detects cyclic `self` references cleanly instead of overflowing the stack
     pub fn eval_record_field(
         &self,
         rec: &OpenRecord,
@@ -446,30 +469,81 @@ impl Evaluator {
             ));
         }
 
-        let self_val = Rc::new(rec.clone());
-        let mut acc: Option<Value> = None;
-
-        for idx in matching_indices {
-            let layer = &rec.layers[idx];
-            let expr = &layer.fields[field];
-            let super_rec = if idx > 0 {
-                Some(Rc::new(OpenRecord {
-                    layers: rec.layers[..idx].to_vec(),
-                }))
-            } else {
-                None
-            };
-            let val = self.eval_expr(expr, &layer.closure_env, Some(&self_val), super_rec.as_ref())?;
-            acc = Some(match (acc, val) {
-                (Some(Value::Record(mut prev)), Value::Record(next)) => {
-                    prev.layers.extend(next.layers);
-                    Value::Record(prev)
-                }
-                (_, next) => next,
-            });
+        let key = (rec.layers.len(), field.to_string());
+        {
+            let stack = self.active_fields.borrow();
+            if stack.len() >= MAX_FIELD_DEPTH {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::EvalError,
+                    format!(
+                        "maximum record evaluation depth ({}) exceeded while evaluating '{}'",
+                        MAX_FIELD_DEPTH, field
+                    ),
+                    span,
+                ));
+            }
+            if stack.contains(&key) {
+                let chain: Vec<&str> = stack
+                    .iter()
+                    .map(|(_, f)| f.as_str())
+                    .chain(std::iter::once(field))
+                    .collect();
+                return Err(Diagnostic::new(
+                    DiagnosticKind::EvalError,
+                    format!("cyclic self-reference detected: {}", chain.join(" -> ")),
+                    span,
+                ));
+            }
         }
+        self.active_fields.borrow_mut().push(key);
 
-        Ok(acc.unwrap())
+        let result = (|| {
+            let self_val = Rc::new(rec.clone());
+            // Evaluate the highest-precedence layer first. If it produces a non-record value,
+            // shadowed lower layers are skipped completely (unless accessed via `super`).
+            let top_idx = *matching_indices.last().unwrap();
+            let top_val = self.eval_layer_field(rec, &self_val, top_idx, field)?;
+            let Value::Record(top_rec) = top_val else {
+                return Ok(top_val);
+            };
+
+            // Deep-merge any lower layers that also evaluate to records (preserving base -> override order).
+            let mut merged_layers: Vec<RecordLayer> = Vec::new();
+            for &idx in &matching_indices[..matching_indices.len() - 1] {
+                if let Value::Record(lower) = self.eval_layer_field(rec, &self_val, idx, field)? {
+                    merged_layers.extend(lower.layers);
+                } else {
+                    // A non-record base layer is completely replaced by subsequent record layers.
+                    merged_layers.clear();
+                }
+            }
+            merged_layers.extend(top_rec.layers);
+            Ok(Value::Record(OpenRecord {
+                layers: merged_layers,
+            }))
+        })();
+
+        self.active_fields.borrow_mut().pop();
+        result
+    }
+
+    fn eval_layer_field(
+        &self,
+        rec: &OpenRecord,
+        self_val: &Rc<OpenRecord>,
+        idx: usize,
+        field: &str,
+    ) -> Result<Value, Diagnostic> {
+        let layer = &rec.layers[idx];
+        let expr = &layer.fields[field];
+        let super_rec = if idx > 0 {
+            Some(Rc::new(OpenRecord {
+                layers: rec.layers[..idx].to_vec(),
+            }))
+        } else {
+            None
+        };
+        self.eval_expr(expr, &layer.closure_env, Some(self_val), super_rec.as_ref())
     }
 
     pub fn eval_expr(
@@ -693,7 +767,10 @@ impl Evaluator {
             ExprKind::Unary { op, expr: inner } => {
                 let v = self.eval_expr(inner, env, self_rec, super_rec)?;
                 match (op, v) {
-                    (UnaryOp::Neg, Value::Int(n)) => Ok(Value::Int(-n)),
+                    (UnaryOp::Neg, Value::Int(n)) => n
+                        .checked_neg()
+                        .map(Value::Int)
+                        .ok_or_else(|| Diagnostic::new(DiagnosticKind::EvalError, "integer overflow in negation", expr.span)),
                     (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
                     _ => Err(Diagnostic::new(
                         DiagnosticKind::EvalError,
@@ -752,9 +829,18 @@ impl Evaluator {
         span: Span,
     ) -> Result<Value, Diagnostic> {
         match (op, left, right) {
-            (BinaryOp::Add, Value::Int(a), Value::Int(b)) => Ok(Value::Int(a + b)),
-            (BinaryOp::Sub, Value::Int(a), Value::Int(b)) => Ok(Value::Int(a - b)),
-            (BinaryOp::Mul, Value::Int(a), Value::Int(b)) => Ok(Value::Int(a * b)),
+            (BinaryOp::Add, Value::Int(a), Value::Int(b)) => a
+                .checked_add(b)
+                .map(Value::Int)
+                .ok_or_else(|| Diagnostic::new(DiagnosticKind::EvalError, "integer overflow in addition", span)),
+            (BinaryOp::Sub, Value::Int(a), Value::Int(b)) => a
+                .checked_sub(b)
+                .map(Value::Int)
+                .ok_or_else(|| Diagnostic::new(DiagnosticKind::EvalError, "integer overflow in subtraction", span)),
+            (BinaryOp::Mul, Value::Int(a), Value::Int(b)) => a
+                .checked_mul(b)
+                .map(Value::Int)
+                .ok_or_else(|| Diagnostic::new(DiagnosticKind::EvalError, "integer overflow in multiplication", span)),
             (BinaryOp::Div, Value::Int(a), Value::Int(b)) => {
                 if b == 0 {
                     Err(Diagnostic::new(
@@ -763,7 +849,9 @@ impl Evaluator {
                         span,
                     ))
                 } else {
-                    Ok(Value::Int(a / b))
+                    a.checked_div(b).map(Value::Int).ok_or_else(|| {
+                        Diagnostic::new(DiagnosticKind::EvalError, "integer overflow in division", span)
+                    })
                 }
             }
             (BinaryOp::Concat, Value::Str(a), Value::Str(b)) => Ok(Value::Str(a + &b)),
@@ -774,6 +862,24 @@ impl Evaluator {
             (BinaryOp::Merge, Value::Record(mut a), Value::Record(b)) => {
                 a.layers.extend(b.layers);
                 Ok(Value::Record(a))
+            }
+            (BinaryOp::Merge, Value::Env(mut a), Value::Env(b)) => {
+                if a.domain != b.domain {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        format!(
+                            "ABI domain mismatch: cannot merge Env<{}> with Env<{}>",
+                            a.domain, b.domain
+                        ),
+                        span,
+                    ));
+                }
+                for pkg in b.packages {
+                    if !a.packages.iter().any(|p| p.name == pkg.name) {
+                        a.packages.push(pkg);
+                    }
+                }
+                Ok(Value::Env(a))
             }
             (BinaryOp::Merge, Value::Shell(mut sh), Value::Record(rec)) => {
                 let map = self.force_record_to_map(&rec)?;
@@ -1026,16 +1132,16 @@ impl Evaluator {
                 }
                 Ok(Value::Home(home))
             }
-            (BinaryOp::Eq, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a == b)),
-            (BinaryOp::Eq, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a == b)),
-            (BinaryOp::Eq, Value::Str(a), Value::Str(b)) => Ok(Value::Bool(a == b)),
-            (BinaryOp::Neq, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a != b)),
-            (BinaryOp::Neq, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a != b)),
-            (BinaryOp::Neq, Value::Str(a), Value::Str(b)) => Ok(Value::Bool(a != b)),
+            (BinaryOp::Eq, a, b) => Ok(Value::Bool(values_equal(&a, &b))),
+            (BinaryOp::Neq, a, b) => Ok(Value::Bool(!values_equal(&a, &b))),
             (BinaryOp::Lt, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a < b)),
             (BinaryOp::Le, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a <= b)),
             (BinaryOp::Gt, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a > b)),
             (BinaryOp::Ge, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a >= b)),
+            (BinaryOp::Lt, Value::Str(a), Value::Str(b)) => Ok(Value::Bool(a < b)),
+            (BinaryOp::Le, Value::Str(a), Value::Str(b)) => Ok(Value::Bool(a <= b)),
+            (BinaryOp::Gt, Value::Str(a), Value::Str(b)) => Ok(Value::Bool(a > b)),
+            (BinaryOp::Ge, Value::Str(a), Value::Str(b)) => Ok(Value::Bool(a >= b)),
             (op, l, r) => Err(Diagnostic::new(
                 DiagnosticKind::EvalError,
                 format!("cannot apply {:?} to {} and {}", op, l, r),
@@ -1552,7 +1658,13 @@ impl Evaluator {
             }
             "map" => {
                 let mut it = args.into_iter();
-                let func = it.next().unwrap();
+                let func = it.next().ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "map expects 2 arguments: (fn, list)",
+                        span,
+                    )
+                })?;
                 let list = match it.next() {
                     Some(Value::List(items)) => items,
                     _ => {
@@ -1568,6 +1680,69 @@ impl Evaluator {
                     out.push(self.apply(func.clone(), vec![item], span)?);
                 }
                 Ok(Value::List(out))
+            }
+            "filter" => {
+                let mut it = args.into_iter();
+                let pred = it.next().ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "filter expects 2 arguments: (predicate, list)",
+                        span,
+                    )
+                })?;
+                let list = match it.next() {
+                    Some(Value::List(items)) => items,
+                    _ => {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            "filter expects a list as second argument",
+                            span,
+                        ))
+                    }
+                };
+                let mut out = Vec::new();
+                for item in list {
+                    match self.apply(pred.clone(), vec![item.clone()], span)? {
+                        Value::Bool(true) => out.push(item),
+                        Value::Bool(false) => {}
+                        other => {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::EvalError,
+                                format!("filter predicate returned non-bool {}", other),
+                                span,
+                            ))
+                        }
+                    }
+                }
+                Ok(Value::List(out))
+            }
+            "contains" => {
+                let mut it = args.into_iter();
+                let haystack = it.next().ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "contains expects 2 arguments: (list_or_string, item)",
+                        span,
+                    )
+                })?;
+                let needle = it.next().ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "contains expects 2 arguments: (list_or_string, item)",
+                        span,
+                    )
+                })?;
+                match (haystack, needle) {
+                    (Value::Str(s), Value::Str(sub)) => Ok(Value::Bool(s.contains(&sub))),
+                    (Value::List(items), item) => {
+                        Ok(Value::Bool(items.iter().any(|x| values_equal(x, &item))))
+                    }
+                    (other, _) => Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        format!("contains expects a List or String, got {}", other),
+                        span,
+                    )),
+                }
             }
             "len" => match args.into_iter().next() {
                 Some(Value::List(l)) => Ok(Value::Int(l.len() as i64)),
@@ -1838,6 +2013,20 @@ fn parse_firmware_env(val: &Value, span: Span) -> Result<Option<EnvSpec>, Diagno
     }
 }
 
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Path(x), Value::Path(y)) => x == y,
+        (Value::Pkg(x), Value::Pkg(y)) => x.domain == y.domain && x.name == y.name,
+        (Value::List(xs), Value::List(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| values_equal(x, y))
+        }
+        _ => false,
+    }
+}
+
 fn value_to_plain_string(v: &Value) -> String {
     match v {
         Value::Str(s) => s.clone(),
@@ -1876,4 +2065,109 @@ fn insert_nested_expr(
         path[0].clone(),
         Expr::new(ExprKind::Record(vec![sub_field]), span),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::{check_and_eval, check_only};
+
+    #[test]
+    fn cyclic_self_reference_returns_clean_error() {
+        let src = r#"
+            let bad = { a = self.b, b = self.a }
+            let x = bad.a
+        "#;
+        let err = check_and_eval(src).unwrap_err();
+        assert!(
+            err.message.contains("cyclic self-reference"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn shadowed_non_record_field_is_not_evaluated() {
+        let src = r#"
+            let base = { x = 1 / 0, y = 10 }
+            let over = base & { x = 42 }
+            let res = over.x + over.y
+        "#;
+        let (_, out) = check_and_eval(src).expect("override should skip shadowed 1/0");
+        match out.bindings.get("res") {
+            Some(Value::Int(52)) => {}
+            other => panic!("expected 52, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn default_registry_release_matches_provider_in_types_and_eval() {
+        let src = r#"
+            import debian from registry.debian {}
+            let e = compose debian.{ bash, jq }
+        "#;
+        let (types, out) = check_and_eval(src).unwrap();
+        let expected_domain = AbiDomain {
+            provider: "debian".into(),
+            release: "trixie".into(),
+            arch: default_arch().into(),
+        };
+        assert_eq!(
+            types.get("e"),
+            Some(&crate::lang::types::Type::Env(expected_domain.clone()))
+        );
+        match out.bindings.get("e") {
+            Some(Value::Env(e)) => assert_eq!(e.domain, expected_domain),
+            other => panic!("expected Env, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn env_merge_same_domain_and_rejects_cross_domain() {
+        let ok_src = r#"
+            import debian from registry.debian { release = "trixie", arch = "x86_64" }
+            let a = compose debian.{ bash, jq }
+            let b = compose debian.{ jq, curl }
+            let merged = a & b
+        "#;
+        let (_, out) = check_and_eval(ok_src).unwrap();
+        match out.bindings.get("merged") {
+            Some(Value::Env(e)) => {
+                let names: Vec<&str> = e.packages.iter().map(|p| p.name.as_str()).collect();
+                assert_eq!(names, vec!["bash", "jq", "curl"]);
+            }
+            other => panic!("expected merged Env, got {:?}", other),
+        }
+
+        let bad_src = r#"
+            import debian from registry.debian { release = "trixie", arch = "x86_64" }
+            import arch from registry.arch { release = "latest", arch = "x86_64" }
+            let bad = compose debian.{ bash } & compose arch.{ jq }
+        "#;
+        let err = check_only(bad_src).unwrap_err();
+        assert!(err.message.contains("ABI domain mismatch"), "{}", err.message);
+    }
+
+    #[test]
+    fn mixed_type_comparison_is_rejected_statically() {
+        let err = check_only("let bad = 1 < \"a\"").unwrap_err();
+        assert!(err.message.contains("cannot compare"), "{}", err.message);
+    }
+
+    #[test]
+    fn filter_and_contains_builtins_work() {
+        let src = r#"
+            let nums = [1, 2, 3, 4, 5]
+            let big = filter(fn(x: Int) -> x > 2, nums)
+            let hasFour = contains(big, 4)
+            let hasSub = contains("debian-trixie", "trixie")
+        "#;
+        let (_, out) = check_and_eval(src).unwrap();
+        assert!(matches!(out.bindings.get("hasFour"), Some(Value::Bool(true))));
+        assert!(matches!(out.bindings.get("hasSub"), Some(Value::Bool(true))));
+        match out.bindings.get("big") {
+            Some(Value::List(xs)) => assert_eq!(xs.len(), 3),
+            other => panic!("expected 3-item list, got {:?}", other),
+        }
+    }
 }

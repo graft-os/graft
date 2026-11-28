@@ -3,7 +3,7 @@ use graft::builder;
 use graft::home::HomeManager;
 use graft::lang;
 use graft::lang::eval::{EnvSpec, PkgRef, ShellSpec, Value};
-use graft::lang::types::{default_arch, AbiDomain};
+use graft::lang::types::{default_arch, default_release_for_provider, AbiDomain};
 use graft::profile::{InstallRoots, ProfileManager};
 use graft::registry;
 use graft::registry::solver;
@@ -752,12 +752,7 @@ enum InstallableRef {
 }
 
 fn default_release_for(provider: &str) -> &'static str {
-    match provider {
-        "debian" => "trixie",
-        "arch" => "latest",
-        "alpine" => "3.21",
-        _ => "trixie",
-    }
+    default_release_for_provider(provider)
 }
 
 fn default_shell_pkg_for(provider: &str) -> &'static str {
