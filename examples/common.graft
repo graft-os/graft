@@ -1,0 +1,12 @@
+-- Reusable shared Graft module imported by `module_match.graft`
+
+let cflagsFor = fn(profile: String) -> match profile {
+  "release" -> ["-O3", "-DNDEBUG"],
+  "debug"   -> ["-O0", "-g"],
+  other     -> ["-O2", "-DPROFILE=" ++ other],
+}
+
+let defaultMeta = {
+  license = "Apache-2.0",
+  maintainer = "graft-team",
+}

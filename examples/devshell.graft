@@ -1,0 +1,14 @@
+-- Live Alpine Linux siphoning demo!
+-- Downloads zero source code: pulls prebuilt Alpine 3.21 binaries into CAS
+-- and runs them inside a zero-patch virtual FHS environment.
+
+import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+
+let default = shell {
+  -- `alpine.{ ... }` replaces Nix's `with pkgs; [...]` with static, IDE-friendly projection!
+  env = compose alpine.{ busybox, jq },
+
+  vars = {
+    GREETING = "Hello from Graft zero-patch FHS!",
+  },
+}

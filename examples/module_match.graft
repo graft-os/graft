@@ -1,0 +1,15 @@
+-- Local module import + pattern matching + open record merge (`&`)
+
+import common from "./common.graft"
+
+let releaseFlags = common.cflagsFor("release")
+let debugFlags   = common.cflagsFor("debug")
+let customFlags  = common.cflagsFor("staging")
+
+let pkgMeta = common.defaultMeta & {
+  name = "graft",
+  version = "0.2.0",
+  summary = "${self.name}@${self.version} (${self.license})",
+}
+
+let summary = pkgMeta.summary

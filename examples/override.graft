@@ -1,0 +1,32 @@
+-- Demonstrates Graft's functional language upgrades over Nix:
+-- 1. Lazy self-referential open records (`self` / `super`)
+-- 2. Unified algebraic deep merge operator (`&`) — no `overrideAttrs` / `finalAttrs` boilerplate!
+-- 3. Unison-style canonical AST hashing (comments & local variable renames don't change the hash)
+
+let basePkg = {
+  name = "ripgrep",
+  version = "14.1.0",
+  tag = "${self.name}-${self.version}",
+  src = {
+    repo = "BurntSushi/ripgrep",
+    hash = "sha256:old-hash",
+    mirror = "https://github.com/${self.repo} [${self.hash}]",
+  },
+  flags = ["--release"],
+}
+
+-- Overriding `version` automatically recomputes `self.tag`,
+-- and deep-merging `src.hash` automatically recomputes `src.mirror`!
+let updatedPkg = basePkg & {
+  version = "15.0.0",
+  src.hash = "sha256:new-hash",
+  flags = super.flags ++ ["--locked"],
+}
+
+let updatedTag = updatedPkg.tag
+let updatedMirror = updatedPkg.src.mirror
+let updatedFlags = updatedPkg.flags
+
+-- Alpha-equivalent functions share the exact same canonical AST hash (`graft eval --hashes`)
+let doubleA = fn(x: Int) -> x * 2
+let doubleB = fn(n: Int) -> n * 2

@@ -1,0 +1,11 @@
+-- Demonstrates compile-time ABI Domain Safety!
+-- Mixing Alpine (musl) and Debian (glibc) directly inside `compose [...]`
+-- is caught statically BEFORE downloading or running anything.
+
+import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+import debian from registry.debian { release = "bookworm", arch = "x86_64" }
+
+let broken = compose [
+  alpine.jq,
+  debian.gcc,
+]

@@ -1,0 +1,10 @@
+{
+  "project": "graft",
+  "features": [
+    "typed-functional-dsl",
+    "abi-domain-phantom-types",
+    "multi-distro-siphoning",
+    "zero-patch-fhs",
+    "content-addressed-store"
+  ]
+}

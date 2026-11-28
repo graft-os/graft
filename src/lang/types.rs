@@ -1,0 +1,1103 @@
+use crate::lang::ast::*;
+use crate::lang::parser::Parser;
+use crate::lang::span::{Diagnostic, DiagnosticKind, Span};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Static ABI domain tag carried at the type level (`Pkg<Domain>`, `Env<Domain>`).
+/// Prevents silently mixing incompatible libc/ABI ecosystems (e.g., Alpine musl + Debian glibc)
+/// in the same virtual FHS environment!
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AbiDomain {
+    pub provider: String,
+    pub release: String,
+    pub arch: String,
+}
+
+impl fmt::Display for AbiDomain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}:{}", self.provider, self.release, self.arch)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Type {
+    Int,
+    Bool,
+    Str,
+    Path,
+    Cmd,
+    App,
+    Shell,
+    Build,
+    /// Package belonging to a specific ABI domain (`Pkg<alpine:3.21:x86_64>`)
+    Pkg(AbiDomain),
+    /// Composed FHS environment belonging to a specific ABI domain (`Env<alpine:3.21:x86_64>`)
+    Env(AbiDomain),
+    /// Lazy registry package set producing `Pkg<Domain>` on field access
+    Registry(AbiDomain),
+    List(Box<Type>),
+    Record {
+        fields: BTreeMap<String, Type>,
+        open: bool,
+    },
+    Fn(Vec<Type>, Box<Type>),
+    /// Polymorphic / inferred placeholder
+    Any,
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Type::Int => write!(f, "Int"),
+            Type::Bool => write!(f, "Bool"),
+            Type::Str => write!(f, "String"),
+            Type::Path => write!(f, "Path"),
+            Type::Cmd => write!(f, "Cmd"),
+            Type::App => write!(f, "App"),
+            Type::Shell => write!(f, "Shell"),
+            Type::Build => write!(f, "Build"),
+            Type::Pkg(d) => write!(f, "Pkg<{}>", d),
+            Type::Env(d) => write!(f, "Env<{}>", d),
+            Type::Registry(d) => write!(f, "Registry<{}>", d),
+            Type::List(inner) => write!(f, "List<{}>", inner),
+            Type::Record { fields, open } => {
+                write!(f, "{{ ")?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}: {}", k, v)?;
+                }
+                if *open {
+                    if !fields.is_empty() {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "..")?;
+                }
+                write!(f, " }}")
+            }
+            Type::Fn(params, ret) => {
+                write!(f, "fn(")?;
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", p)?;
+                }
+                write!(f, ") -> {}", ret)
+            }
+            Type::Any => write!(f, "Any"),
+        }
+    }
+}
+
+pub struct TypeChecker {
+    env: BTreeMap<String, Type>,
+    base_dir: Option<PathBuf>,
+    loading: Vec<PathBuf>,
+}
+
+impl TypeChecker {
+    #[allow(dead_code)]
+    pub fn new() -> Self {
+        Self::with_base_dir(None)
+    }
+
+    pub fn with_base_dir(base_dir: Option<PathBuf>) -> Self {
+        let mut env = BTreeMap::new();
+        // Built-in functions (special-cased in check_call for polymorphism)
+        env.insert("compose".to_string(), Type::Any);
+        env.insert("isolate".to_string(), Type::Any);
+        env.insert("shell".to_string(), Type::Any);
+        env.insert("build".to_string(), Type::Any);
+        env.insert("map".to_string(), Type::Any);
+        env.insert("len".to_string(), Type::Any);
+        env.insert(
+            "toString".to_string(),
+            Type::Fn(vec![Type::Any], Box::new(Type::Str)),
+        );
+        Self {
+            env,
+            base_dir,
+            loading: Vec::new(),
+        }
+    }
+
+    pub fn check_program(&mut self, program: &Program) -> Result<BTreeMap<String, Type>, Diagnostic> {
+        let mut exported = BTreeMap::new();
+        for item in &program.items {
+            match item {
+                Item::ImportRegistry {
+                    alias,
+                    provider,
+                    config,
+                    span,
+                } => {
+                    let domain = self.extract_domain(provider, config, *span)?;
+                    let ty = Type::Registry(domain);
+                    self.env.insert(alias.clone(), ty.clone());
+                    exported.insert(alias.clone(), ty);
+                }
+                Item::ImportFile { alias, path, span } => {
+                    let mod_path = resolve_import_path(self.base_dir.as_deref(), path);
+                    let canon = fs::canonicalize(&mod_path).unwrap_or_else(|_| mod_path.clone());
+                    if self.loading.contains(&canon) {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("cyclic module import detected: '{}'", path),
+                            *span,
+                        ));
+                    }
+                    let src = fs::read_to_string(&mod_path).map_err(|e| {
+                        Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("failed importing module '{}': {}", mod_path.display(), e),
+                            *span,
+                        )
+                    })?;
+                    let sub_prog = Parser::parse_source(&src).map_err(|d| {
+                        Diagnostic::new(
+                            d.kind,
+                            format!("in imported module '{}': {}", path, d.message),
+                            *span,
+                        )
+                    })?;
+                    let mut sub = TypeChecker::with_base_dir(mod_path.parent().map(Path::to_path_buf));
+                    sub.loading = self.loading.clone();
+                    sub.loading.push(canon);
+                    let sub_types = sub.check_program(&sub_prog).map_err(|d| {
+                        Diagnostic::new(
+                            d.kind,
+                            format!("in imported module '{}': {}", path, d.message),
+                            *span,
+                        )
+                    })?;
+                    let ty = Type::Record {
+                        fields: sub_types,
+                        open: false,
+                    };
+                    self.env.insert(alias.clone(), ty.clone());
+                    exported.insert(alias.clone(), ty);
+                }
+                Item::Let {
+                    name,
+                    ty,
+                    value,
+                    span,
+                } => {
+                    let inferred = self.check_expr(value, None, None)?;
+                    if let Some(annot) = ty {
+                        let expected = self.resolve_type_expr(annot)?;
+                        if !is_assignable(&inferred, &expected) {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!(
+                                    "binding '{}' has type {}, but annotation expects {}",
+                                    name, inferred, expected
+                                ),
+                                *span,
+                            ));
+                        }
+                    }
+                    self.env.insert(name.clone(), inferred.clone());
+                    exported.insert(name.clone(), inferred);
+                }
+                Item::Expr(expr) => {
+                    let t = self.check_expr(expr, None, None)?;
+                    exported.insert("_".to_string(), t);
+                }
+            }
+        }
+        Ok(exported)
+    }
+
+    fn extract_domain(
+        &mut self,
+        provider: &str,
+        config: &Expr,
+        span: Span,
+    ) -> Result<AbiDomain, Diagnostic> {
+        let mut release = "latest".to_string();
+        let mut arch = default_arch().to_string();
+        if let ExprKind::Record(fields) = &config.kind {
+            for f in fields {
+                let _ = self.check_expr(&f.value, None, None)?;
+                if f.path.len() == 1 {
+                    if let ExprKind::Str(parts) = &f.value.kind {
+                        if parts.len() == 1 {
+                            if let StringPart::Literal(s) = &parts[0] {
+                                match f.path[0].as_str() {
+                                    "release" | "snapshot" => release = s.clone(),
+                                    "arch" => arch = s.clone(),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(AbiDomain {
+                provider: provider.to_string(),
+                release,
+                arch,
+            })
+        } else {
+            Err(Diagnostic::new(
+                DiagnosticKind::TypeError,
+                "registry import configuration must be a record",
+                span,
+            ))
+        }
+    }
+
+    fn resolve_type_expr(&self, t: &TypeExpr) -> Result<Type, Diagnostic> {
+        match &t.kind {
+            TypeExprKind::Named(n) => match n.as_str() {
+                "Int" => Ok(Type::Int),
+                "Bool" => Ok(Type::Bool),
+                "String" => Ok(Type::Str),
+                "Path" => Ok(Type::Path),
+                "Cmd" => Ok(Type::Cmd),
+                "App" => Ok(Type::App),
+                "Shell" => Ok(Type::Shell),
+                "Build" => Ok(Type::Build),
+                "Any" => Ok(Type::Any),
+                other => Err(Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!("unknown type '{}'", other),
+                    t.span,
+                )),
+            },
+            TypeExprKind::List(inner) => Ok(Type::List(Box::new(self.resolve_type_expr(inner)?))),
+            TypeExprKind::Record { fields, open } => {
+                let mut map = BTreeMap::new();
+                for (k, v) in fields {
+                    map.insert(k.clone(), self.resolve_type_expr(v)?);
+                }
+                Ok(Type::Record {
+                    fields: map,
+                    open: *open,
+                })
+            }
+            TypeExprKind::Fn(params, ret) => {
+                let mut ps = Vec::new();
+                for p in params {
+                    ps.push(self.resolve_type_expr(p)?);
+                }
+                Ok(Type::Fn(ps, Box::new(self.resolve_type_expr(ret)?)))
+            }
+            TypeExprKind::App(name, _args) => match name.as_str() {
+                "Pkg" | "Env" => Ok(Type::Any),
+                other => Err(Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!("unknown parameterized type '{}'", other),
+                    t.span,
+                )),
+            },
+        }
+    }
+
+    fn check_expr(
+        &mut self,
+        expr: &Expr,
+        self_ty: Option<&Type>,
+        super_ty: Option<&Type>,
+    ) -> Result<Type, Diagnostic> {
+        match &expr.kind {
+            ExprKind::Int(_) => Ok(Type::Int),
+            ExprKind::Bool(_) => Ok(Type::Bool),
+            ExprKind::Path(_) => Ok(Type::Path),
+            ExprKind::Str(parts) => {
+                for p in parts {
+                    if let StringPart::Interp(e) = p {
+                        let t = self.check_expr(e, self_ty, super_ty)?;
+                        if !matches!(t, Type::Str | Type::Int | Type::Bool | Type::Path | Type::Any)
+                        {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("cannot interpolate {} into a plain String", t),
+                                e.span,
+                            )
+                            .with_help(
+                                "Use `cmd \"...\"` for command templates that reference packages or environments",
+                            ));
+                        }
+                    }
+                }
+                Ok(Type::Str)
+            }
+            ExprKind::Cmd(parts) => {
+                for p in parts {
+                    if let StringPart::Interp(e) = p {
+                        let t = self.check_expr(e, self_ty, super_ty)?;
+                        if !matches!(
+                            t,
+                            Type::Str
+                                | Type::Int
+                                | Type::Path
+                                | Type::Pkg(_)
+                                | Type::Env(_)
+                                | Type::App
+                                | Type::Build
+                                | Type::Any
+                        ) {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("cannot interpolate {} into a cmd template", t),
+                                e.span,
+                            ));
+                        }
+                    }
+                }
+                Ok(Type::Cmd)
+            }
+            ExprKind::Var(name) => self.env.get(name).cloned().ok_or_else(|| {
+                Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!("undefined variable '{}'", name),
+                    expr.span,
+                )
+            }),
+            ExprKind::SelfRef => Ok(self_ty.cloned().unwrap_or(Type::Record {
+                fields: BTreeMap::new(),
+                open: true,
+            })),
+            ExprKind::SuperRef => Ok(super_ty.cloned().unwrap_or(Type::Record {
+                fields: BTreeMap::new(),
+                open: true,
+            })),
+            ExprKind::List(items) => {
+                if items.is_empty() {
+                    return Ok(Type::List(Box::new(Type::Any)));
+                }
+                let first_ty = self.check_expr(&items[0], self_ty, super_ty)?;
+                let mut acc = first_ty;
+                for item in &items[1..] {
+                    let t = self.check_expr(item, self_ty, super_ty)?;
+                    acc = unify_list_elem(&acc, &t, item.span)?;
+                }
+                Ok(Type::List(Box::new(acc)))
+            }
+            ExprKind::Record(fields) => {
+                // Two-pass inference so `self.field` can resolve sibling field types!
+                let mut map = BTreeMap::new();
+                for f in fields {
+                    if f.path.len() == 1 {
+                        // First pass: seed non-self-referential fields as Any if needed
+                        map.insert(f.path[0].clone(), Type::Any);
+                    }
+                }
+                let preliminary = Type::Record {
+                    fields: map.clone(),
+                    open: true,
+                };
+                for f in fields {
+                    let fty = self.check_expr(&f.value, Some(&preliminary), super_ty)?;
+                    insert_nested_type(&mut map, &f.path, fty);
+                }
+                Ok(Type::Record {
+                    fields: map,
+                    open: false,
+                })
+            }
+            ExprKind::FieldAccess { target, field } => {
+                let tty = self.check_expr(target, self_ty, super_ty)?;
+                match tty {
+                    Type::Registry(domain) => Ok(Type::Pkg(domain)),
+                    Type::Record { fields, open } => {
+                        if let Some(ft) = fields.get(field) {
+                            Ok(ft.clone())
+                        } else if open {
+                            Ok(Type::Any)
+                        } else {
+                            Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("record has no field '{}'", field),
+                                expr.span,
+                            ))
+                        }
+                    }
+                    Type::Any => Ok(Type::Any),
+                    other => Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!("cannot access field '{}' on value of type {}", field, other),
+                        expr.span,
+                    )),
+                }
+            }
+            ExprKind::ProjectList { target, fields } => {
+                let tty = self.check_expr(target, self_ty, super_ty)?;
+                match tty {
+                    Type::Registry(domain) => Ok(Type::List(Box::new(Type::Pkg(domain)))),
+                    Type::Record {
+                        fields: rfields,
+                        open,
+                    } => {
+                        let mut acc: Option<Type> = None;
+                        for f in fields {
+                            let ft = match rfields.get(f) {
+                                Some(t) => t.clone(),
+                                None if open => Type::Any,
+                                None => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::TypeError,
+                                        format!("record has no field '{}'", f),
+                                        expr.span,
+                                    ));
+                                }
+                            };
+                            acc = Some(match acc {
+                                None => ft,
+                                Some(prev) => unify_list_elem(&prev, &ft, expr.span)?,
+                            });
+                        }
+                        Ok(Type::List(Box::new(acc.unwrap_or(Type::Any))))
+                    }
+                    Type::Any => Ok(Type::List(Box::new(Type::Any))),
+                    other => Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!("cannot project fields from type {}", other),
+                        expr.span,
+                    )),
+                }
+            }
+            ExprKind::Lambda { params, body } => {
+                let saved = self.env.clone();
+                let mut ptypes = Vec::new();
+                for (name, annot) in params {
+                    let pt = match annot {
+                        Some(a) => self.resolve_type_expr(a)?,
+                        None => Type::Any,
+                    };
+                    self.env.insert(name.clone(), pt.clone());
+                    ptypes.push(pt);
+                }
+                let ret = self.check_expr(body, self_ty, super_ty)?;
+                self.env = saved;
+                Ok(Type::Fn(ptypes, Box::new(ret)))
+            }
+            ExprKind::Let {
+                name,
+                ty,
+                value,
+                body,
+            } => {
+                let vty = self.check_expr(value, self_ty, super_ty)?;
+                if let Some(annot) = ty {
+                    let expected = self.resolve_type_expr(annot)?;
+                    if !is_assignable(&vty, &expected) {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!(
+                                "let binding '{}' has type {}, expected {}",
+                                name, vty, expected
+                            ),
+                            value.span,
+                        ));
+                    }
+                }
+                let saved = self.env.insert(name.clone(), vty);
+                let res = self.check_expr(body, self_ty, super_ty);
+                match saved {
+                    Some(prev) => {
+                        self.env.insert(name.clone(), prev);
+                    }
+                    None => {
+                        self.env.remove(name);
+                    }
+                }
+                res
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let ct = self.check_expr(cond, self_ty, super_ty)?;
+                if !matches!(ct, Type::Bool | Type::Any) {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!("if condition must be Bool, found {}", ct),
+                        cond.span,
+                    ));
+                }
+                let tt = self.check_expr(then_branch, self_ty, super_ty)?;
+                let et = self.check_expr(else_branch, self_ty, super_ty)?;
+                if is_assignable(&tt, &et) {
+                    Ok(et)
+                } else if is_assignable(&et, &tt) {
+                    Ok(tt)
+                } else {
+                    Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!("if branches have incompatible types: {} vs {}", tt, et),
+                        expr.span,
+                    ))
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let st = self.check_expr(scrutinee, self_ty, super_ty)?;
+                if arms.is_empty() {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        "match expression must have at least one arm",
+                        expr.span,
+                    ));
+                }
+                let mut res_ty: Option<Type> = None;
+                for arm in arms {
+                    let saved = self.env.clone();
+                    match &arm.pat {
+                        Pattern::Int(_) if !matches!(st, Type::Int | Type::Any) => {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("integer pattern cannot match scrutinee of type {}", st),
+                                arm.span,
+                            ));
+                        }
+                        Pattern::Bool(_) if !matches!(st, Type::Bool | Type::Any) => {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("boolean pattern cannot match scrutinee of type {}", st),
+                                arm.span,
+                            ));
+                        }
+                        Pattern::Str(_) if !matches!(st, Type::Str | Type::Any) => {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("string pattern cannot match scrutinee of type {}", st),
+                                arm.span,
+                            ));
+                        }
+                        Pattern::Var(name) => {
+                            self.env.insert(name.clone(), st.clone());
+                        }
+                        _ => {}
+                    }
+                    let arm_ty = self.check_expr(&arm.body, self_ty, super_ty)?;
+                    self.env = saved;
+                    res_ty = Some(match res_ty {
+                        None => arm_ty,
+                        Some(prev) => {
+                            if is_assignable(&arm_ty, &prev) {
+                                prev
+                            } else if is_assignable(&prev, &arm_ty) {
+                                arm_ty
+                            } else {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!(
+                                        "match arm has incompatible type {} (previous arms have {})",
+                                        arm_ty, prev
+                                    ),
+                                    arm.body.span,
+                                ));
+                            }
+                        }
+                    });
+                }
+                Ok(res_ty.unwrap_or(Type::Any))
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                let t = self.check_expr(inner, self_ty, super_ty)?;
+                match op {
+                    UnaryOp::Neg => {
+                        if matches!(t, Type::Int | Type::Any) {
+                            Ok(Type::Int)
+                        } else {
+                            Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("cannot negate type {}", t),
+                                inner.span,
+                            ))
+                        }
+                    }
+                    UnaryOp::Not => {
+                        if matches!(t, Type::Bool | Type::Any) {
+                            Ok(Type::Bool)
+                        } else {
+                            Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("cannot apply '!' to type {}", t),
+                                inner.span,
+                            ))
+                        }
+                    }
+                }
+            }
+            ExprKind::Binary { op, left, right } => {
+                let lt = self.check_expr(left, self_ty, super_ty)?;
+                let rt = if *op == BinaryOp::Merge {
+                    self.check_expr(right, Some(&lt), Some(&lt))?
+                } else {
+                    self.check_expr(right, self_ty, super_ty)?
+                };
+                match op {
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+                        if matches!(lt, Type::Int | Type::Any)
+                            && matches!(rt, Type::Int | Type::Any)
+                        {
+                            Ok(Type::Int)
+                        } else {
+                            Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("arithmetic operator requires Int, found {} and {}", lt, rt),
+                                expr.span,
+                            ))
+                        }
+                    }
+                    BinaryOp::Concat => match (&lt, &rt) {
+                        (Type::Str, Type::Str) => Ok(Type::Str),
+                        (Type::List(a), Type::List(b)) => {
+                            let elem = unify_list_elem(a, b, expr.span)?;
+                            Ok(Type::List(Box::new(elem)))
+                        }
+                        (Type::Any, other) | (other, Type::Any) => Ok(other.clone()),
+                        _ => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("cannot concatenate {} and {}", lt, rt),
+                            expr.span,
+                        )),
+                    },
+                    BinaryOp::Merge => match (&lt, &rt) {
+                        (
+                            Type::Record {
+                                fields: lf,
+                                open: lo,
+                            },
+                            Type::Record {
+                                fields: rf,
+                                open: ro,
+                            },
+                        ) => {
+                            let mut merged = lf.clone();
+                            for (k, v) in rf {
+                                let entry = match merged.get(k) {
+                                    Some(prev) => merge_types(prev, v),
+                                    None => v.clone(),
+                                };
+                                merged.insert(k.clone(), entry);
+                            }
+                            Ok(Type::Record {
+                                fields: merged,
+                                open: *lo || *ro,
+                            })
+                        }
+                        (Type::Shell, Type::Record { .. }) => Ok(Type::Shell),
+                        (Type::Build, Type::Record { .. }) => Ok(Type::Build),
+                        (Type::Any, _) | (_, Type::Any) => Ok(Type::Any),
+                        _ => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("cannot merge (&) {} with {}", lt, rt),
+                            expr.span,
+                        )),
+                    },
+                    BinaryOp::Eq | BinaryOp::Neq => Ok(Type::Bool),
+                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                        if matches!(lt, Type::Int | Type::Str | Type::Any)
+                            && matches!(rt, Type::Int | Type::Str | Type::Any)
+                        {
+                            Ok(Type::Bool)
+                        } else {
+                            Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("cannot compare {} and {}", lt, rt),
+                                expr.span,
+                            ))
+                        }
+                    }
+                    BinaryOp::And | BinaryOp::Or => {
+                        if matches!(lt, Type::Bool | Type::Any)
+                            && matches!(rt, Type::Bool | Type::Any)
+                        {
+                            Ok(Type::Bool)
+                        } else {
+                            Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("logical operator requires Bool, found {} and {}", lt, rt),
+                                expr.span,
+                            ))
+                        }
+                    }
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                self.check_call(callee, args, expr.span, self_ty, super_ty)
+            }
+        }
+    }
+
+    fn check_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+        self_ty: Option<&Type>,
+        super_ty: Option<&Type>,
+    ) -> Result<Type, Diagnostic> {
+        // Built-in domain-aware primitives!
+        if let ExprKind::Var(name) = &callee.kind {
+            match name.as_str() {
+                "compose" => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "compose expects 1 argument: List<Pkg<Domain>>",
+                            span,
+                        ));
+                    }
+                    let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    return match arg_ty {
+                        Type::List(inner) => match *inner {
+                            Type::Pkg(domain) => Ok(Type::Env(domain)),
+                            Type::Any => Ok(Type::Env(AbiDomain {
+                                provider: "any".into(),
+                                release: "any".into(),
+                                arch: default_arch().into(),
+                            })),
+                            other => Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("compose expects List<Pkg<Domain>>, found List<{}>", other),
+                                args[0].span,
+                            )),
+                        },
+                        other => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("compose expects a list of packages, found {}", other),
+                            args[0].span,
+                        )),
+                    };
+                }
+                "isolate" => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "isolate expects 1 argument: Pkg<Domain> or Env<Domain>",
+                            span,
+                        ));
+                    }
+                    let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    return match arg_ty {
+                        Type::Pkg(_) | Type::Env(_) | Type::Any => Ok(Type::App),
+                        other => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!(
+                                "isolate expects Pkg<Domain> or Env<Domain>, found {}",
+                                other
+                            ),
+                            args[0].span,
+                        )),
+                    };
+                }
+                "shell" => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "shell expects 1 record argument: { env?, tools?, vars? }",
+                            span,
+                        ));
+                    }
+                    let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    if let Type::Record { fields, .. } = arg_ty {
+                        if let Some(env_ty) = fields.get("env") {
+                            if !matches!(env_ty, Type::Env(_) | Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!("shell.env must be Env<Domain>, found {}", env_ty),
+                                    args[0].span,
+                                ));
+                            }
+                        }
+                        if let Some(tools_ty) = fields.get("tools") {
+                            match tools_ty {
+                                Type::List(inner) if matches!(**inner, Type::App | Type::Any) => {}
+                                Type::List(inner) if matches!(**inner, Type::Pkg(_)) => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::TypeError,
+                                        format!(
+                                            "shell.tools expects List<App>, found List<{}>",
+                                            inner
+                                        ),
+                                        args[0].span,
+                                    )
+                                    .with_help(
+                                        "Wrap raw packages with `isolate(pkg)` so each ABI domain runs in its own isolated FHS namespace",
+                                    ));
+                                }
+                                other => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::TypeError,
+                                        format!("shell.tools must be List<App>, found {}", other),
+                                        args[0].span,
+                                    ));
+                                }
+                            }
+                        }
+                        return Ok(Type::Shell);
+                    } else {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("shell expects a record, found {}", arg_ty),
+                            args[0].span,
+                        ));
+                    }
+                }
+                "build" => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "build expects 1 record argument: { name, toolchain, run, src? }",
+                            span,
+                        ));
+                    }
+                    let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    if let Type::Record { fields, .. } = arg_ty {
+                        if let Some(tc) = fields.get("toolchain") {
+                            if !matches!(tc, Type::Env(_) | Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!(
+                                        "build.toolchain must be Env<Domain>, found {}",
+                                        tc
+                                    ),
+                                    args[0].span,
+                                ));
+                            }
+                        }
+                        if let Some(run_ty) = fields.get("run") {
+                            if !matches!(run_ty, Type::Cmd | Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!("build.run must be a typed Cmd (use `cmd \"...\"`), found {}", run_ty),
+                                    args[0].span,
+                                ));
+                            }
+                        }
+                        return Ok(Type::Build);
+                    } else {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("build expects a record, found {}", arg_ty),
+                            args[0].span,
+                        ));
+                    }
+                }
+                "map" => {
+                    if args.len() != 2 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "map expects 2 arguments: (fn, list)",
+                            span,
+                        ));
+                    }
+                    let fty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    let lty = self.check_expr(&args[1], self_ty, super_ty)?;
+                    return match (fty, lty) {
+                        (Type::Fn(_, ret), Type::List(_)) => Ok(Type::List(ret)),
+                        (_, Type::List(_)) => Ok(Type::List(Box::new(Type::Any))),
+                        (_, other) => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("map expects a List as second argument, found {}", other),
+                            args[1].span,
+                        )),
+                    };
+                }
+                "len" => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "len expects 1 argument",
+                            span,
+                        ));
+                    }
+                    let _ = self.check_expr(&args[0], self_ty, super_ty)?;
+                    return Ok(Type::Int);
+                }
+                _ => {}
+            }
+        }
+
+        let callee_ty = self.check_expr(callee, self_ty, super_ty)?;
+        let mut arg_tys = Vec::new();
+        for a in args {
+            arg_tys.push(self.check_expr(a, self_ty, super_ty)?);
+        }
+
+        match callee_ty {
+            Type::Fn(params, ret) => {
+                if params.len() != arg_tys.len() {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!(
+                            "function expects {} argument(s), but {} were provided",
+                            params.len(),
+                            arg_tys.len()
+                        ),
+                        span,
+                    ));
+                }
+                for (i, (p, a)) in params.iter().zip(arg_tys.iter()).enumerate() {
+                    if !is_assignable(a, p) {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!(
+                                "argument {} has type {}, expected {}",
+                                i + 1,
+                                a,
+                                p
+                            ),
+                            args[i].span,
+                        ));
+                    }
+                }
+                Ok(*ret)
+            }
+            Type::Any => Ok(Type::Any),
+            other => Err(Diagnostic::new(
+                DiagnosticKind::TypeError,
+                format!("cannot call value of type {}", other),
+                callee.span,
+            )),
+        }
+    }
+}
+
+/// Crucially enforces ABI domain safety when collecting packages into a list!
+fn unify_list_elem(a: &Type, b: &Type, span: Span) -> Result<Type, Diagnostic> {
+    if a == b {
+        return Ok(a.clone());
+    }
+    match (a, b) {
+        (Type::Any, other) | (other, Type::Any) => Ok(other.clone()),
+        (Type::Pkg(d1), Type::Pkg(d2)) if d1 != d2 => Err(Diagnostic::new(
+            DiagnosticKind::TypeError,
+            format!(
+                "ABI domain mismatch: cannot place Pkg<{}> and Pkg<{}> in the same list/FHS environment",
+                d1, d2
+            ),
+            span,
+        )
+        .with_help(format!(
+            "Packages from '{}' and '{}' have incompatible libc/ABI trees. Wrap cross-distro tools with `isolate(...)` (which returns `App`) to mix them safely!",
+            d1, d2
+        ))),
+        (Type::Record { fields: f1, .. }, Type::Record { fields: f2, .. }) => {
+            let mut common = BTreeMap::new();
+            for (k, v1) in f1 {
+                if let Some(v2) = f2.get(k) {
+                    if v1 == v2 {
+                        common.insert(k.clone(), v1.clone());
+                    }
+                }
+            }
+            Ok(Type::Record {
+                fields: common,
+                open: true,
+            })
+        }
+        _ => Err(Diagnostic::new(
+            DiagnosticKind::TypeError,
+            format!("incompatible list element types: {} and {}", a, b),
+            span,
+        )),
+    }
+}
+
+fn is_assignable(actual: &Type, expected: &Type) -> bool {
+    if actual == expected || matches!(expected, Type::Any) || matches!(actual, Type::Any) {
+        return true;
+    }
+    match (actual, expected) {
+        (Type::List(a), Type::List(e)) => is_assignable(a, e),
+        (
+            Type::Record { fields: af, .. },
+            Type::Record {
+                fields: ef,
+                open: true,
+            },
+        ) => ef
+            .iter()
+            .all(|(k, et)| af.get(k).map(|at| is_assignable(at, et)).unwrap_or(false)),
+        (
+            Type::Record { fields: af, .. },
+            Type::Record {
+                fields: ef,
+                open: false,
+            },
+        ) => {
+            af.len() == ef.len()
+                && ef
+                    .iter()
+                    .all(|(k, et)| af.get(k).map(|at| is_assignable(at, et)).unwrap_or(false))
+        }
+        _ => false,
+    }
+}
+
+fn insert_nested_type(map: &mut BTreeMap<String, Type>, path: &[String], ty: Type) {
+    if path.is_empty() {
+        return;
+    }
+    if path.len() == 1 {
+        map.insert(path[0].clone(), ty);
+        return;
+    }
+    let entry = map.entry(path[0].clone()).or_insert_with(|| Type::Record {
+        fields: BTreeMap::new(),
+        open: false,
+    });
+    if let Type::Record { fields, .. } = entry {
+        insert_nested_type(fields, &path[1..], ty);
+    }
+}
+
+fn merge_types(a: &Type, b: &Type) -> Type {
+    match (a, b) {
+        (
+            Type::Record {
+                fields: f1,
+                open: o1,
+            },
+            Type::Record {
+                fields: f2,
+                open: o2,
+            },
+        ) => {
+            let mut merged = f1.clone();
+            for (k, v) in f2 {
+                let next = match merged.get(k) {
+                    Some(prev) => merge_types(prev, v),
+                    None => v.clone(),
+                };
+                merged.insert(k.clone(), next);
+            }
+            Type::Record {
+                fields: merged,
+                open: *o1 || *o2,
+            }
+        }
+        (_, right) => right.clone(),
+    }
+}
+
+pub fn resolve_import_path(base_dir: Option<&Path>, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(base) = base_dir {
+        base.join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+pub fn default_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        other => other,
+    }
+}

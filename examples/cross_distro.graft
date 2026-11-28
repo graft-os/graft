@@ -1,0 +1,21 @@
+-- Cross-distro mixing demo!
+-- Combines Alpine 3.21 (musl) AND Debian Bookworm (glibc) in ONE shell with ZERO patchelf!
+-- Direct `compose [ alpine.jq, debian.mawk ]` is a compile-time Type Error,
+-- while `isolate debian.mawk` wraps the glibc binary in its own isolated FHS shim.
+
+import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+import debian from registry.debian { release = "bookworm", arch = "x86_64" }
+
+let default = shell {
+  -- Primary FHS: Alpine Linux (musl)
+  env = compose alpine.{ busybox, jq },
+
+  -- Cross-distro isolated tools: Debian Bookworm (glibc)
+  tools = [
+    isolate debian.mawk,
+  ],
+
+  vars = {
+    DEMO_TITLE = "Alpine (musl) + Debian (glibc) side-by-side!",
+  },
+}

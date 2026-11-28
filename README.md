@@ -1,0 +1,133 @@
+# `graft`
+
+> A next-gen functional package manager in Rust that **grafts existing Linux distro registries** onto a **statically typed functional DSL**, a **Content-Addressed Store (CAS)**, and **zero-patch FHS execution**.
+
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+---
+
+## Why `graft`?
+
+Nix proved that purely functional, declarative environments are the right foundation—but left three big pain points:
+1. **Untyped bespoke DSL** with confusing override mechanisms (`rec`, `with`, `override`, `overrideAttrs`, `finalAttrs`, `overlays`) and painful error traces.
+2. **Rebuilding the entire world** because ELF binaries must be rewritten with `/nix/store/<hash>` paths (`patchelf`).
+3. **Slow monorepo evaluation** without native multi-distro binary reuse.
+
+**Graft** takes a different approach:
+- **Keep a dedicated functional DSL—just make it modern.** Static structural types, lazy self-referential open records (`self` / `super`), one unified deep-merge operator (`&`), local module imports, `match` pattern matching, first-class `cmd "..."` templates, and Unison-style canonical AST hashing.
+- **Siphon existing distro registries (no recompiling the world).** Pull prebuilt binaries directly from **Alpine Linux** (`.apk`), **Debian** (`.deb`), and **Arch Linux** (`.pkg.tar.zst`) into a file-level deduplicated CAS store pinned by `graft.lock`.
+- **Compile-time ABI Domain Safety (`Pkg<Domain>`).** Mixing incompatible libc ecosystems (e.g., Alpine `musl` + Debian `glibc`) in the same FHS environment (`compose [...]`) is rejected **at type-check time**. Wrapping cross-distro tools with `isolate(...)` produces a domain-erased `App` shim so Alpine and Debian binaries run side-by-side in one shell with **zero `patchelf`**.
+
+---
+
+## Architecture
+
+```text
+  .graft source (Functional Typed DSL)
+        │
+        ▼  Parser + Structural Type Checker (Pkg<AbiDomain> phantom types)
+        │  Strict Evaluator + Lazy Open Records (self / super / &)
+        ▼
+  Foreign Registry Siphons ───► Alpine (APKINDEX) │ Debian (Packages.gz) │ Arch (core/extra.db)
+        │
+        ▼  Unified Transitive Solver (provides / OR-deps) ──► graft.lock
+        │
+        ▼  Content-Addressed Store (~/.graft/)
+           • objects/<2hex>/<sha256>-<mode>  (file-level hardlink deduplication)
+           • packages/<pkg-sha256>/          (immutable unpacked archives)
+           • envs/<env-sha256>/rootfs/       (zero-copy hardlinked virtual FHS)
+           • builds/<input-hash>/out/        (cached custom builds + CA output hash)
+        │
+        ▼  Zero-Patch FHS Runtime
+           bwrap (user+mount ns) ─► unshare --root ─► direct ld-musl/ld-linux fallback
+           + isolate(...) shims for cross-distro mixing
+```
+
+---
+
+## Language Highlights
+
+### 1. Unified Open Records & Merge (`&`) — No `overrideAttrs` boilerplate
+```ml
+let basePkg = {
+  name = "ripgrep",
+  version = "14.1.0",
+  tag = "${self.name}-${self.version}",
+  flags = ["--release"],
+}
+
+-- Overriding `version` automatically recomputes `self.tag`!
+let updatedPkg = basePkg & {
+  version = "15.0.0",
+  flags = super.flags ++ ["--locked"],
+}
+```
+
+### 2. Compile-Time ABI Domain Safety
+```ml
+import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+import debian from registry.debian { release = "bookworm", arch = "x86_64" }
+
+-- ❌ Compile-time Type Error! (cannot mix musl & glibc in one FHS)
+let broken = compose [ alpine.jq, debian.gcc ]
+
+-- ✅ Safe! Alpine FHS + isolated Debian glibc tool side-by-side
+let working = shell {
+  env = compose alpine.{ busybox, jq },
+  tools = [ isolate debian.mawk ],
+}
+```
+
+### 3. Local Modules, Pattern Matching & Custom Builds
+```ml
+import common from "./common.graft"
+import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+
+let default = build {
+  name = "feature-report",
+  toolchain = compose alpine.{ busybox, jq },
+  src = ./data.json,
+  run = cmd "jq -r '.project' \"$SRC\" > \"$OUT/REPORT.md\"",
+}
+```
+
+---
+
+## Quick Start
+
+```bash
+# 1. Run unit tests
+cargo test
+
+# 2. Evaluate open record overrides & Unison-style canonical AST hashes
+cargo run -- eval examples/override.graft --hashes
+
+# 3. Local module imports + pattern matching
+cargo run -- eval examples/module_match.graft
+
+# 4. Trigger compile-time ABI domain mismatch error
+cargo run -- check examples/type_error.graft
+
+# 5. Siphon Alpine 3.21 binaries into CAS and run them zero-patch
+cargo run -- run examples/devshell.graft -- sh -c 'echo "{\"msg\":\"$GREETING\"}" | jq .'
+
+# 6. Mix Alpine (musl) jq + Debian Bookworm (glibc) mawk in ONE pipeline!
+cargo run -- run examples/cross_distro.graft -- sh -c 'echo "{\"v\":\"cross-distro\"}" | jq -r .v | mawk "{ print toupper(\$0) }"'
+
+# 7. Run a declarative sandboxed build with CA output hashing
+cargo run -- build examples/custom_build.graft
+
+# 8. Enter an interactive zero-patch shell or lock/replay offline
+cargo run -- lock examples/devshell.graft -o graft.lock
+cargo run -- run examples/devshell.graft --locked -- jq --version
+cargo run -- shell examples/devshell.graft
+
+# 9. Inspect CAS deduplication stats
+cargo run -- store
+```
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

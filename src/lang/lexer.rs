@@ -1,0 +1,498 @@
+use crate::lang::span::{Diagnostic, DiagnosticKind, Span};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    // Keywords
+    Import,
+    From,
+    Let,
+    In,
+    Fn,
+    If,
+    Then,
+    Else,
+    Match,
+    True,
+    False,
+    SelfKw,
+    SuperKw,
+    CmdKw,
+
+    // Identifiers & Literals
+    Ident(String),
+    Int(i64),
+    Path(String),
+    /// Raw string segments with interpolation markers:
+    /// A full string literal is tokenized as StringStart, StrLit/Interp tokens, StringEnd
+    /// For simplicity in the prototype, lexer emits a raw StringToken containing chunks.
+    StringParts(Vec<RawStringChunk>),
+
+    // Punctuation & Operators
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Colon,
+    Semicolon,
+    Dot,
+    DotDot,
+    Arrow,     // ->
+    Backslash, // \
+    Eq,        // =
+    EqEq,      // ==
+    BangEq,    // !=
+    Lt,        // <
+    Le,        // <=
+    Gt,        // >
+    Ge,        // >=
+    Plus,      // +
+    PlusPlus,  // ++
+    Minus,     // -
+    Star,      // *
+    Slash,     // /
+    Amp,       // &
+    AmpAmp,    // &&
+    PipePipe,  // ||
+    Bang,      // !
+
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawStringChunk {
+    Lit(String),
+    /// Source substring & byte offset of `${ ... }`
+    Interp(String, usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+pub struct Lexer<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    base_offset: usize,
+}
+
+impl<'a> Lexer<'a> {
+    pub fn new(src: &'a str) -> Self {
+        Self::with_offset(src, 0)
+    }
+
+    pub fn with_offset(src: &'a str, base_offset: usize) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            base_offset,
+        }
+    }
+
+    pub fn tokenize(mut self) -> Result<Vec<Token>, Diagnostic> {
+        let mut tokens = Vec::new();
+        loop {
+            self.skip_ws_and_comments()?;
+            let start = self.pos;
+            if self.pos >= self.bytes.len() {
+                tokens.push(Token {
+                    kind: TokenKind::Eof,
+                    span: Span::new(self.base_offset + start, self.base_offset + start),
+                });
+                break;
+            }
+
+            let ch = self.peek().unwrap();
+            let kind = match ch {
+                '(' => {
+                    self.pos += 1;
+                    TokenKind::LParen
+                }
+                ')' => {
+                    self.pos += 1;
+                    TokenKind::RParen
+                }
+                '{' => {
+                    self.pos += 1;
+                    TokenKind::LBrace
+                }
+                '}' => {
+                    self.pos += 1;
+                    TokenKind::RBrace
+                }
+                '[' => {
+                    self.pos += 1;
+                    TokenKind::LBracket
+                }
+                ']' => {
+                    self.pos += 1;
+                    TokenKind::RBracket
+                }
+                ',' => {
+                    self.pos += 1;
+                    TokenKind::Comma
+                }
+                ':' => {
+                    self.pos += 1;
+                    TokenKind::Colon
+                }
+                ';' => {
+                    self.pos += 1;
+                    TokenKind::Semicolon
+                }
+                '\\' => {
+                    self.pos += 1;
+                    TokenKind::Backslash
+                }
+                '*' => {
+                    self.pos += 1;
+                    TokenKind::Star
+                }
+                '.' => {
+                    if self.peek_at(1) == Some('/')
+                        || (self.peek_at(1) == Some('.') && self.peek_at(2) == Some('/'))
+                    {
+                        self.lex_path()
+                    } else if self.peek_at(1) == Some('.') {
+                        self.pos += 2;
+                        TokenKind::DotDot
+                    } else {
+                        self.pos += 1;
+                        TokenKind::Dot
+                    }
+                }
+                '/' => {
+                    self.pos += 1;
+                    TokenKind::Slash
+                }
+                '+' => {
+                    if self.peek_at(1) == Some('+') {
+                        self.pos += 2;
+                        TokenKind::PlusPlus
+                    } else {
+                        self.pos += 1;
+                        TokenKind::Plus
+                    }
+                }
+                '-' => {
+                    if self.peek_at(1) == Some('>') {
+                        self.pos += 2;
+                        TokenKind::Arrow
+                    } else {
+                        self.pos += 1;
+                        TokenKind::Minus
+                    }
+                }
+                '=' => {
+                    if self.peek_at(1) == Some('=') {
+                        self.pos += 2;
+                        TokenKind::EqEq
+                    } else {
+                        self.pos += 1;
+                        TokenKind::Eq
+                    }
+                }
+                '!' => {
+                    if self.peek_at(1) == Some('=') {
+                        self.pos += 2;
+                        TokenKind::BangEq
+                    } else {
+                        self.pos += 1;
+                        TokenKind::Bang
+                    }
+                }
+                '<' => {
+                    if self.peek_at(1) == Some('=') {
+                        self.pos += 2;
+                        TokenKind::Le
+                    } else {
+                        self.pos += 1;
+                        TokenKind::Lt
+                    }
+                }
+                '>' => {
+                    if self.peek_at(1) == Some('=') {
+                        self.pos += 2;
+                        TokenKind::Ge
+                    } else {
+                        self.pos += 1;
+                        TokenKind::Gt
+                    }
+                }
+                '&' => {
+                    if self.peek_at(1) == Some('&') {
+                        self.pos += 2;
+                        TokenKind::AmpAmp
+                    } else {
+                        self.pos += 1;
+                        TokenKind::Amp
+                    }
+                }
+                '|' => {
+                    if self.peek_at(1) == Some('|') {
+                        self.pos += 2;
+                        TokenKind::PipePipe
+                    } else {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::LexError,
+                            "unexpected character '|' (did you mean '||'?)",
+                            Span::new(self.base_offset + start, self.base_offset + start + 1),
+                        ));
+                    }
+                }
+                '"' => self.lex_string()?,
+                c if c.is_ascii_digit() => self.lex_int()?,
+                c if is_ident_start(c) => self.lex_ident_or_kw(),
+                other => {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::LexError,
+                        format!("unexpected character '{}'", other),
+                        Span::new(self.base_offset + start, self.base_offset + start + 1),
+                    ));
+                }
+            };
+
+            let end = self.pos;
+            tokens.push(Token {
+                kind,
+                span: Span::new(self.base_offset + start, self.base_offset + end),
+            });
+        }
+        Ok(tokens)
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.src[self.pos..].chars().next()
+    }
+
+    fn peek_at(&self, byte_offset: usize) -> Option<char> {
+        let idx = self.pos + byte_offset;
+        if idx < self.bytes.len() {
+            self.src[idx..].chars().next()
+        } else {
+            None
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) -> Result<(), Diagnostic> {
+        loop {
+            while let Some(c) = self.peek() {
+                if c.is_whitespace() {
+                    self.pos += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            // `--` line comment
+            if self.src[self.pos..].starts_with("--") {
+                while let Some(c) = self.peek() {
+                    self.pos += c.len_utf8();
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            // `#` line comment (also convenient!)
+            if self.src[self.pos..].starts_with('#') {
+                while let Some(c) = self.peek() {
+                    self.pos += c.len_utf8();
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            // `/* ... */` block comment
+            if self.src[self.pos..].starts_with("/*") {
+                let start = self.pos;
+                self.pos += 2;
+                let mut closed = false;
+                while self.pos < self.bytes.len() {
+                    if self.src[self.pos..].starts_with("*/") {
+                        self.pos += 2;
+                        closed = true;
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if !closed {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::LexError,
+                        "unterminated block comment",
+                        Span::new(self.base_offset + start, self.base_offset + self.pos),
+                    ));
+                }
+                continue;
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    fn lex_path(&mut self) -> TokenKind {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        TokenKind::Path(self.src[start..self.pos].to_string())
+    }
+
+    fn lex_int(&mut self) -> Result<TokenKind, Diagnostic> {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() || c == '_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let raw = self.src[start..self.pos].replace('_', "");
+        let val = raw.parse::<i64>().map_err(|_| {
+            Diagnostic::new(
+                DiagnosticKind::LexError,
+                format!("invalid integer literal '{}'", raw),
+                Span::new(self.base_offset + start, self.base_offset + self.pos),
+            )
+        })?;
+        Ok(TokenKind::Int(val))
+    }
+
+    fn lex_ident_or_kw(&mut self) -> TokenKind {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if is_ident_continue(c) {
+                self.pos += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let text = &self.src[start..self.pos];
+        match text {
+            "import" => TokenKind::Import,
+            "from" => TokenKind::From,
+            "let" => TokenKind::Let,
+            "in" => TokenKind::In,
+            "fn" => TokenKind::Fn,
+            "if" => TokenKind::If,
+            "then" => TokenKind::Then,
+            "else" => TokenKind::Else,
+            "match" => TokenKind::Match,
+            "true" => TokenKind::True,
+            "false" => TokenKind::False,
+            "self" => TokenKind::SelfKw,
+            "super" => TokenKind::SuperKw,
+            "cmd" => TokenKind::CmdKw,
+            _ => TokenKind::Ident(text.to_string()),
+        }
+    }
+
+    fn lex_string(&mut self) -> Result<TokenKind, Diagnostic> {
+        let start = self.pos;
+        self.pos += 1; // opening '"'
+        let mut chunks = Vec::new();
+        let mut current = String::new();
+
+        while self.pos < self.bytes.len() {
+            let c = self.peek().unwrap();
+            if c == '"' {
+                self.pos += 1;
+                if !current.is_empty() || chunks.is_empty() {
+                    chunks.push(RawStringChunk::Lit(current));
+                }
+                return Ok(TokenKind::StringParts(chunks));
+            }
+            if c == '\\' {
+                self.pos += 1;
+                let esc = self.peek().ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::LexError,
+                        "unterminated escape sequence",
+                        Span::new(self.base_offset + start, self.base_offset + self.pos),
+                    )
+                })?;
+                self.pos += esc.len_utf8();
+                match esc {
+                    'n' => current.push('\n'),
+                    'r' => current.push('\r'),
+                    't' => current.push('\t'),
+                    '"' => current.push('"'),
+                    '\\' => current.push('\\'),
+                    '$' => current.push('$'),
+                    other => {
+                        current.push('\\');
+                        current.push(other);
+                    }
+                }
+                continue;
+            }
+            if c == '$' && self.peek_at(1) == Some('{') {
+                if !current.is_empty() {
+                    chunks.push(RawStringChunk::Lit(std::mem::take(&mut current)));
+                }
+                self.pos += 2; // skip `${`
+                let interp_start = self.pos;
+                let mut depth = 1usize;
+                let mut in_str = false;
+                while self.pos < self.bytes.len() && depth > 0 {
+                    let ic = self.peek().unwrap();
+                    if ic == '"' {
+                        in_str = !in_str;
+                        self.pos += 1;
+                    } else if !in_str && ic == '{' {
+                        depth += 1;
+                        self.pos += 1;
+                    } else if !in_str && ic == '}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        self.pos += 1;
+                    } else {
+                        self.pos += ic.len_utf8();
+                    }
+                }
+                if depth != 0 {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::LexError,
+                        "unterminated string interpolation '${...}'",
+                        Span::new(self.base_offset + interp_start, self.base_offset + self.pos),
+                    ));
+                }
+                let expr_src = self.src[interp_start..self.pos].to_string();
+                chunks.push(RawStringChunk::Interp(
+                    expr_src,
+                    self.base_offset + interp_start,
+                ));
+                self.pos += 1; // closing `}`
+                continue;
+            }
+            current.push(c);
+            self.pos += c.len_utf8();
+        }
+
+        Err(Diagnostic::new(
+            DiagnosticKind::LexError,
+            "unterminated string literal",
+            Span::new(self.base_offset + start, self.base_offset + self.pos),
+        ))
+    }
+}
+
+fn is_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+
+fn is_ident_continue(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
