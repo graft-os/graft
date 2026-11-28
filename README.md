@@ -117,12 +117,18 @@ cargo run -- run examples/cross_distro.graft -- sh -c 'echo "{\"v\":\"cross-dist
 # 7. Run a declarative sandboxed build with CA output hashing
 cargo run -- build examples/custom_build.graft
 
-# 8. Enter an interactive zero-patch shell or lock/replay offline
+# 8. Self-install `graft` into ~/.graft/profile/bin (or install any package/build!)
+cargo run -- self-install
+cargo run -- profile list
+# Or build & install graft from its self-hosting recipe:
+# graft install graft.graft
+
+# 9. Enter an interactive zero-patch shell or lock/replay offline
 cargo run -- lock examples/devshell.graft -o graft.lock
 cargo run -- run examples/devshell.graft --locked -- jq --version
 cargo run -- shell examples/devshell.graft
 
-# 9. Inspect CAS deduplication stats
+# 10. Inspect CAS deduplication stats
 cargo run -- store
 ```
 

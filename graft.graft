@@ -1,0 +1,20 @@
+-- Self-hosting recipe for `graft` itself!
+-- Build or install `graft` with:
+--   graft self-install
+--   graft build graft.graft
+--   graft install graft.graft
+
+import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+
+let default = build {
+  name = "graft",
+  toolchain = compose alpine.{
+    busybox,
+    rust,
+    cargo,
+    gcc,
+    musl-dev,
+  },
+  src = ./.,
+  run = cmd "mkdir -p \"$OUT/bin\" && cargo build --release --manifest-path \"$SRC/Cargo.toml\" && cp \"$SRC/target/release/graft\" \"$OUT/bin/graft\"",
+}

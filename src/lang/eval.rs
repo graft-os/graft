@@ -66,7 +66,18 @@ pub struct BuildSpec {
     pub run: CmdSpec,
 }
 
-/// First-class declarative OS configuration (`system { hostname, kernel, base, apps, files, vars }`)
+/// Declarative OS service definition inside `system { services = { ... } }`
+#[derive(Debug, Clone)]
+pub struct ServiceSpec {
+    pub name: String,
+    pub description: String,
+    pub exec: String,
+    pub restart: String, // "no" | "on-failure" | "always"
+    pub after: Vec<String>,
+    pub enabled: bool,
+}
+
+/// First-class declarative OS configuration (`system { hostname, kernel, base, apps, files, vars, services }`)
 #[derive(Debug, Clone)]
 pub struct SystemSpec {
     pub hostname: String,
@@ -75,6 +86,7 @@ pub struct SystemSpec {
     pub apps: Vec<AppSpec>,
     pub files: BTreeMap<String, String>,
     pub vars: BTreeMap<String, String>,
+    pub services: BTreeMap<String, ServiceSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,10 +184,11 @@ impl fmt::Display for Value {
             Value::Build(b) => write!(f, "Build {{ name = \"{}\", run = cmd \"{}\" }}", b.name, b.run.rendered),
             Value::System(s) => write!(
                 f,
-                "System {{ hostname = \"{}\", base = {}, apps = {} isolated, files = {} }}",
+                "System {{ hostname = \"{}\", base = {}, apps = {} isolated, services = {}, files = {} }}",
                 s.hostname,
                 Value::Env(s.base.clone()),
                 s.apps.len(),
+                s.services.len(),
                 s.files.len()
             ),
             Value::Closure { params, .. } => write!(f, "<fn({})>", params.join(", ")),
@@ -722,6 +735,16 @@ impl Evaluator {
                         sys.vars.insert(k, value_to_plain_string(&v));
                     }
                 }
+                if let Some(Value::Record(sr)) = map.get("services") {
+                    for (svc_name, svc_val) in self.force_record_to_map(sr)? {
+                        if let Value::Record(svc_rec) = svc_val {
+                            let fields = self.force_record_to_map(&svc_rec)?;
+                            let prev = sys.services.get(&svc_name).cloned();
+                            let merged = parse_service_spec(&svc_name, &fields, prev.as_ref());
+                            sys.services.insert(svc_name, merged);
+                        }
+                    }
+                }
                 Ok(Value::System(sys))
             }
             (BinaryOp::Eq, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a == b)),
@@ -996,6 +1019,18 @@ impl Evaluator {
                         vars.insert(k, value_to_plain_string(&v));
                     }
                 }
+                let mut services = BTreeMap::new();
+                if let Some(Value::Record(sr)) = rec.get("services") {
+                    for (svc_name, svc_val) in self.force_record_to_map(sr)? {
+                        if let Value::Record(svc_rec) = svc_val {
+                            let fields = self.force_record_to_map(&svc_rec)?;
+                            services.insert(
+                                svc_name.clone(),
+                                parse_service_spec(&svc_name, &fields, None),
+                            );
+                        }
+                    }
+                }
                 Ok(Value::System(SystemSpec {
                     hostname,
                     kernel,
@@ -1003,6 +1038,7 @@ impl Evaluator {
                     apps,
                     files,
                     vars,
+                    services,
                 }))
             }
             "map" => {
@@ -1043,6 +1079,47 @@ impl Evaluator {
                 span,
             )),
         }
+    }
+}
+
+fn parse_service_spec(
+    name: &str,
+    fields: &BTreeMap<String, Value>,
+    base: Option<&ServiceSpec>,
+) -> ServiceSpec {
+    let description = fields
+        .get("description")
+        .map(value_to_plain_string)
+        .or_else(|| base.map(|b| b.description.clone()))
+        .unwrap_or_else(|| format!("GraftOS service {}", name));
+    let exec = fields
+        .get("exec")
+        .map(|v| match v {
+            Value::Cmd(c) => c.rendered.clone(),
+            other => value_to_plain_string(other),
+        })
+        .or_else(|| base.map(|b| b.exec.clone()))
+        .unwrap_or_default();
+    let restart = fields
+        .get("restart")
+        .map(value_to_plain_string)
+        .or_else(|| base.map(|b| b.restart.clone()))
+        .unwrap_or_else(|| "no".to_string());
+    let after = match fields.get("after") {
+        Some(Value::List(items)) => items.iter().map(value_to_plain_string).collect(),
+        _ => base.map(|b| b.after.clone()).unwrap_or_default(),
+    };
+    let enabled = match fields.get("enabled") {
+        Some(Value::Bool(b)) => *b,
+        _ => base.map(|b| b.enabled).unwrap_or(true),
+    };
+    ServiceSpec {
+        name: name.to_string(),
+        description,
+        exec,
+        restart,
+        after,
+        enabled,
     }
 }
 

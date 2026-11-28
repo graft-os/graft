@@ -2,6 +2,7 @@ use clap::{Parser as ClapParser, Subcommand};
 use graft::builder;
 use graft::lang;
 use graft::lang::eval::{EnvSpec, ShellSpec, Value};
+use graft::profile::ProfileManager;
 use graft::registry;
 use graft::registry::solver;
 use graft::runtime;
@@ -11,7 +12,7 @@ use graft::store::Store;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 #[derive(ClapParser)]
 #[command(
@@ -87,6 +88,24 @@ enum Commands {
         #[arg(long)]
         backend: Option<String>,
     },
+    /// Install a Build, App (`isolate(...)`), or Pkg from a .graft file into `~/.graft/profile/bin`
+    Install {
+        file: PathBuf,
+        /// Target binding name (defaults to `default`)
+        #[arg(short, long)]
+        target: Option<String>,
+    },
+    /// Self-host: install `graft` itself into CAS and `~/.graft/profile/bin/graft`
+    SelfInstall {
+        /// Build a fresh optimized release binary with `cargo build --release` before installing
+        #[arg(long)]
+        release: bool,
+    },
+    /// Manage atomic user profile generations (`~/.graft/profile`)
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
     /// Inspect the local Content-Addressed Store
     Store,
     /// Internal entrypoint used by `isolate(...)` shim wrappers
@@ -97,6 +116,14 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum ProfileAction {
+    /// Show installed packages and profile generations
+    List,
+    /// Atomically roll back to a previous profile generation
+    Rollback { id: Option<u64> },
 }
 
 fn main() -> ExitCode {
@@ -228,6 +255,146 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             );
             println!("  input hash : {}", res.input_hash);
             println!("  ca output  : sha256:{}", &res.output_ca_hash[..24]);
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Install { file, target } => {
+            let src = read_source(&file)?;
+            let filename = file.display().to_string();
+            let (_, output) =
+                lang::check_and_eval_file(&src, &file).map_err(|d| d.render(&filename, &src))?;
+            let (binding_name, val) = if let Some(ref t) = target {
+                let v = output
+                    .bindings
+                    .get(t)
+                    .cloned()
+                    .ok_or_else(|| format!("binding '{}' not found in {}", t, filename))?;
+                (t.clone(), v)
+            } else if let Some(v) = output.bindings.get("default") {
+                ("default".to_string(), v.clone())
+            } else {
+                output
+                    .bindings
+                    .iter()
+                    .find(|(_, v)| matches!(v, Value::Build(_) | Value::App(_) | Value::Pkg(_)))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .ok_or_else(|| format!("no installable Build/App/Pkg found in {}", filename))?
+            };
+
+            let store = Store::open(Store::default_root())?;
+            let profile = ProfileManager::open(&store)?;
+
+            match val {
+                Value::Build(spec) => {
+                    let tc = spec
+                        .toolchain
+                        .as_ref()
+                        .ok_or("build.toolchain is required")?;
+                    let tc_locked = resolve_and_fetch_env(tc, &store, false)?;
+                    let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
+                    let res = builder::run_build(&spec, &tc_locked, base_dir, &store, None)?;
+                    let bin_dir = res.output_dir.join("bin");
+                    let (gen, bins) =
+                        profile.install_from_bin_dir(&spec.name, &res.output_ca_hash, &bin_dir)?;
+                    println!(
+                        "INSTALLED '{}' into profile generation #{} (bins: {:?})",
+                        spec.name, gen, bins
+                    );
+                    println!("  PATH entry: {}", profile.active_bin_dir().display());
+                }
+                Value::App(app) => {
+                    let locked = resolve_and_fetch_env(&app.env, &store, false)?;
+                    let (hash, rootfs) = store.materialize_fhs_env(&locked.domain, &locked.packages)?;
+                    let shim_dir = store.root.join("envs").join(&hash).join("profile-shims");
+                    runtime::materialize_shims(&shim_dir, &[(hash.clone(), rootfs)])?;
+                    let pkg_label = app.primary_pkg.unwrap_or(binding_name);
+                    let (gen, bins) = profile.install_from_bin_dir(&pkg_label, &hash, &shim_dir)?;
+                    println!(
+                        "INSTALLED isolated app '{}' into profile generation #{} (bins: {:?})",
+                        pkg_label, gen, bins
+                    );
+                    println!("  PATH entry: {}", profile.active_bin_dir().display());
+                }
+                Value::Pkg(pkg) => {
+                    let env = EnvSpec {
+                        domain: pkg.domain.clone(),
+                        packages: vec![pkg.clone()],
+                    };
+                    let locked = resolve_and_fetch_env(&env, &store, false)?;
+                    let (hash, rootfs) = store.materialize_fhs_env(&locked.domain, &locked.packages)?;
+                    let shim_dir = store.root.join("envs").join(&hash).join("profile-shims");
+                    runtime::materialize_shims(&shim_dir, &[(hash.clone(), rootfs)])?;
+                    let (gen, bins) = profile.install_from_bin_dir(&pkg.name, &hash, &shim_dir)?;
+                    println!(
+                        "INSTALLED '{}' ({}) into profile generation #{} (bins: {:?})",
+                        pkg.name, pkg.domain, gen, bins
+                    );
+                    println!("  PATH entry: {}", profile.active_bin_dir().display());
+                }
+                other => {
+                    return Err(format!(
+                        "cannot install {} (expected Build, App, or Pkg)",
+                        other
+                    ))
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::SelfInstall { release } => {
+            let store = Store::open(Store::default_root())?;
+            let profile = ProfileManager::open(&store)?;
+
+            let binary_path = if release {
+                eprintln!("==> Building optimized release binary (`cargo build --release`)...");
+                let st = Command::new("cargo")
+                    .args(["build", "--release"])
+                    .status()
+                    .map_err(|e| format!("failed running cargo build --release: {}", e))?;
+                if !st.success() {
+                    return Err("cargo build --release failed".to_string());
+                }
+                PathBuf::from("target/release/graft")
+            } else {
+                std::env::current_exe()
+                    .map_err(|e| format!("failed locating current graft binary: {}", e))?
+            };
+
+            let (gen, hash, installed_link) =
+                profile.install_single_binary(&store, "graft", &binary_path)?;
+            println!(
+                "SELF-INSTALLED graft into profile generation #{} [sha256:{}]",
+                gen,
+                &hash[..16]
+            );
+            println!("  Binary : {}", installed_link.display());
+            println!(
+                "  Add to PATH: export PATH=\"{}:$PATH\"",
+                profile.active_bin_dir().display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Profile { action } => {
+            let store = Store::open(Store::default_root())?;
+            let profile = ProfileManager::open(&store)?;
+            match action {
+                ProfileAction::List => {
+                    let cur = profile.current_generation();
+                    let gens = profile.list_generations();
+                    if gens.is_empty() {
+                        println!("No profile generations yet. Try `graft self-install`.");
+                    } else {
+                        for m in gens {
+                            let mark = if cur == Some(m.generation) { "*" } else { " " };
+                            let pkgs: Vec<&str> = m.installed.keys().map(|s| s.as_str()).collect();
+                            println!("{} #{} installed={:?}", mark, m.generation, pkgs);
+                        }
+                        println!("  Active bin dir: {}", profile.active_bin_dir().display());
+                    }
+                }
+                ProfileAction::Rollback { id } => {
+                    let gen = profile.rollback(id)?;
+                    println!("Rolled back profile to generation #{}.", gen);
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Store => {
@@ -499,12 +666,29 @@ mod tests {
                 files = {
                     "/etc/motd" = "Welcome to GraftOS!\n",
                 },
+                services = {
+                    networking = {
+                        description = "Bring up loopback",
+                        exec = cmd "/bin/sh -c 'ip link set lo up'",
+                        restart = "no",
+                        after = [],
+                    },
+                    syslog = {
+                        description = "System logger",
+                        exec = cmd "/bin/busybox syslogd -n",
+                        restart = "always",
+                        after = ["networking"],
+                    },
+                },
             }
 
             let customSys = baseSys & {
                 hostname = "devstation",
                 files = {
                     "/etc/profile.d/hi.sh" = "export HI=1\n",
+                },
+                services = {
+                    syslog = { enabled = false },
                 },
             }
         "#;
@@ -517,6 +701,10 @@ mod tests {
                 assert_eq!(s.files.len(), 2);
                 assert_eq!(s.files["/etc/motd"], "Welcome to GraftOS!\n");
                 assert_eq!(s.files["/etc/profile.d/hi.sh"], "export HI=1\n");
+                assert_eq!(s.services.len(), 2);
+                assert!(s.services["networking"].enabled);
+                assert!(!s.services["syslog"].enabled);
+                assert_eq!(s.services["syslog"].restart, "always");
             }
             other => panic!("expected System, got {:?}", other),
         }
