@@ -19,6 +19,25 @@ use tar::{Archive, EntryType};
 ///   `envs/<env-sha256>/rootfs/`       -- composed virtual FHS views (hardlinked from packages/)
 ///   `builds/<build-sha256>/out/`      -- cached custom build outputs + `.graft-ca-hash`
 ///   `indices/`                        -- cached upstream registry indices
+/// On-disk package format version. Bumped when extraction starts recording new metadata
+/// (v2: tar ownership in `.graft-owners.json`, Debian control scripts in `.graft-meta/`).
+/// Packages unpacked by an older format are transparently re-fetched.
+pub const PACKAGE_FORMAT: u32 = 2;
+
+/// Names of per-package metadata entries that must never be linked into a rootfs.
+pub fn is_graft_metadata_name(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with(".graft-")
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VerifyReport {
+    pub objects_checked: usize,
+    pub corrupted_objects: Vec<PathBuf>,
+    pub removed_packages: usize,
+    pub removed_envs: usize,
+    pub repaired: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     pub root: PathBuf,
@@ -65,6 +84,24 @@ impl Store {
         self.root.join("packages").join(sha256)
     }
 
+    /// A package directory is usable only if it was fully committed by the current extraction format.
+    pub fn package_ready(&self, sha256: &str) -> bool {
+        let dir = self.package_dir(sha256);
+        if !dir.join(".graft-complete").exists() {
+            return false;
+        }
+        fs::read_to_string(dir.join(".graft-format"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(|v| v >= PACKAGE_FORMAT)
+            .unwrap_or(false)
+    }
+
+    /// Directory holding the package's control metadata (Debian `postinst`, `conffiles`, ...).
+    pub fn package_meta_dir(&self, sha256: &str) -> PathBuf {
+        self.package_dir(sha256).join(".graft-meta")
+    }
+
     /// List executable binaries provided directly by a single unpacked CAS package.
     /// Useful for `graft run` to discover the main binary of a package whose binary name
     /// differs from the distro package name (e.g. `ripgrep` -> `rg`).
@@ -105,8 +142,7 @@ impl Store {
             .or_else(|| self.lookup_cached_sha(&meta.download_url, &meta.upstream_checksum));
 
         if let Some(sha) = cached_sha {
-            let pkg_dir = self.package_dir(&sha);
-            if pkg_dir.join(".graft-complete").exists() {
+            if self.package_ready(&sha) {
                 return Ok(LockedPackage {
                     name: meta.name.clone(),
                     version: meta.version.clone(),
@@ -156,7 +192,7 @@ impl Store {
         }
 
         let pkg_dir = self.package_dir(&sha256);
-        if !pkg_dir.join(".graft-complete").exists() {
+        if !self.package_ready(&sha256) {
             let tmp_dir = self.root.join("packages").join(format!(".tmp-{}", sha256));
             if tmp_dir.exists() {
                 let _ = fs::remove_dir_all(&tmp_dir);
@@ -165,6 +201,8 @@ impl Store {
                 .map_err(|e| format!("failed creating temp extract dir: {}", e))?;
 
             self.extract_package_auto(&meta.download_url, &pkg_bytes, &tmp_dir)?;
+            fs::write(tmp_dir.join(".graft-format"), PACKAGE_FORMAT.to_string())
+                .map_err(|e| format!("failed writing format marker: {}", e))?;
             fs::write(tmp_dir.join(".graft-complete"), &sha256)
                 .map_err(|e| format!("failed writing completion marker: {}", e))?;
 
@@ -216,7 +254,7 @@ impl Store {
     /// Ensure a `LockedPackage` is materialized in the CAS store (used for `--locked` offline replay).
     pub fn ensure_locked_package(&self, locked: &LockedPackage) -> Result<PathBuf, String> {
         let pkg_dir = self.package_dir(&locked.sha256);
-        if pkg_dir.join(".graft-complete").exists() {
+        if self.package_ready(&locked.sha256) {
             return Ok(pkg_dir);
         }
         let meta = PackageMeta {
@@ -232,6 +270,8 @@ impl Store {
             depends: locked.depends.clone(),
             provides: Vec::new(),
             provider_priority: 0,
+            conflicts: Vec::new(),
+            essential: false,
         };
         self.fetch_and_store_package(&meta, Some(&locked.sha256))?;
         Ok(pkg_dir)
@@ -265,19 +305,23 @@ impl Store {
         }
     }
 
-    /// Unpack a Debian `.deb` (`ar` archive containing `data.tar.{xz,zst,gz,}`), pure Rust.
+    /// Unpack a Debian `.deb` (`ar` archive containing `control.tar.*` + `data.tar.*`), pure Rust.
+    /// Control scripts (`postinst`, `conffiles`, ...) are kept under `.graft-meta/` so that
+    /// image builders can replay their declarative effects (alternatives, etc.).
     pub fn extract_deb_to_dir(&self, deb_bytes: &[u8], dest_dir: &Path) -> Result<(), String> {
         if !deb_bytes.starts_with(b"!<arch>\n") {
             return Err("invalid .deb archive: missing ar magic header".to_string());
         }
         let mut pos = 8usize;
+        let mut found_data = false;
         while pos + 60 <= deb_bytes.len() {
             let header = &deb_bytes[pos..pos + 60];
             pos += 60;
             let name_raw = std::str::from_utf8(&header[0..16])
                 .unwrap_or("")
                 .trim()
-                .trim_end_matches('/');
+                .trim_end_matches('/')
+                .to_string();
             let size_str = std::str::from_utf8(&header[48..58]).unwrap_or("0").trim();
             let size: usize = size_str
                 .parse()
@@ -292,33 +336,20 @@ impl Store {
                 pos += 1; // ar 2-byte alignment padding
             }
 
-            if name_raw.starts_with("data.tar") {
-                if name_raw.ends_with(".xz") || data.starts_with(b"\xfd7zXZ\x00") {
-                    let mut tar_bytes = Vec::new();
-                    let mut cur = Cursor::new(data);
-                    lzma_rs::xz_decompress(&mut cur, &mut tar_bytes)
-                        .map_err(|e| format!("xz decode error in .deb data.tar.xz: {}", e))?;
-                    return self.extract_tar_bytes(&tar_bytes, dest_dir);
-                } else if name_raw.ends_with(".zst") || data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
-                {
-                    let mut tar_bytes = Vec::new();
-                    let mut dec = StreamingDecoder::new(Cursor::new(data))
-                        .map_err(|e| format!("zstd init error in .deb data.tar.zst: {}", e))?;
-                    dec.read_to_end(&mut tar_bytes)
-                        .map_err(|e| format!("zstd decode error in .deb data.tar.zst: {}", e))?;
-                    return self.extract_tar_bytes(&tar_bytes, dest_dir);
-                } else if name_raw.ends_with(".gz") || data.starts_with(&[0x1f, 0x8b]) {
-                    let mut tar_bytes = Vec::new();
-                    let mut dec = GzDecoder::new(Cursor::new(data));
-                    dec.read_to_end(&mut tar_bytes)
-                        .map_err(|e| format!("gzip decode error in .deb data.tar.gz: {}", e))?;
-                    return self.extract_tar_bytes(&tar_bytes, dest_dir);
-                } else {
-                    return self.extract_tar_bytes(data, dest_dir);
-                }
+            if name_raw.starts_with("control.tar") {
+                let tar_bytes = decompress_member(&name_raw, data)?;
+                extract_control_tar(&tar_bytes, &dest_dir.join(".graft-meta"))?;
+            } else if name_raw.starts_with("data.tar") {
+                let tar_bytes = decompress_member(&name_raw, data)?;
+                self.extract_tar_bytes(&tar_bytes, dest_dir)?;
+                found_data = true;
             }
         }
-        Err("data.tar.* not found inside .deb archive".to_string())
+        if found_data {
+            Ok(())
+        } else {
+            Err("data.tar.* not found inside .deb archive".to_string())
+        }
     }
 
     /// Unpack an Alpine `.apk` (multiple concatenated gzip tar streams).
@@ -349,6 +380,7 @@ impl Store {
             .map_err(|e| format!("tar read error: {}", e))?;
 
         let mut special_modes: BTreeMap<String, u32> = BTreeMap::new();
+        let mut owners: BTreeMap<String, (u64, u64)> = BTreeMap::new();
 
         for entry_res in entries {
             let mut entry = entry_res.map_err(|e| format!("tar entry error: {}", e))?;
@@ -377,8 +409,25 @@ impl Store {
                 }
             }
 
+            // Refuse entries whose parent path goes through a symlink created earlier in this
+            // archive (e.g. `a -> /etc` followed by `a/passwd`): that would write outside dest_dir.
+            if has_symlink_ancestor(dest_dir, &rel_path) {
+                eprintln!(
+                    "  [warn] skipping archive entry '{}' (parent is a symlink)",
+                    rel_path.display()
+                );
+                continue;
+            }
+
             let target_path = dest_dir.join(&rel_path);
             let entry_type = entry.header().entry_type();
+            let uid = entry.header().uid().unwrap_or(0);
+            let gid = entry.header().gid().unwrap_or(0);
+            if (uid != 0 || gid != 0)
+                && matches!(entry_type, EntryType::Directory | EntryType::Regular | EntryType::Symlink)
+            {
+                owners.insert(rel_path.to_string_lossy().to_string(), (uid, gid));
+            }
             let raw_mode = entry.header().mode().unwrap_or(0o644) & 0o7777;
             if (raw_mode & 0o7000) != 0 {
                 special_modes.insert(rel_path.to_string_lossy().to_string(), raw_mode);
@@ -401,8 +450,8 @@ impl Store {
                         .map_err(|e| format!("read entry {}: {}", rel_path.display(), e))?;
 
                     let obj_path = self.store_object(&file_bytes, mode)?;
-                    if target_path.exists() || target_path.symlink_metadata().is_ok() {
-                        let _ = fs::remove_file(&target_path);
+                    if target_path.symlink_metadata().is_ok() {
+                        remove_any(&target_path);
                     }
                     if fs::hard_link(&obj_path, &target_path).is_err() {
                         fs::copy(&obj_path, &target_path)
@@ -432,13 +481,26 @@ impl Store {
                             if target_path.exists() || target_path.symlink_metadata().is_ok() {
                                 let _ = fs::remove_file(&target_path);
                             }
-                            if src.exists() {
+                            let src_is_file = !has_symlink_ancestor(dest_dir, &link_rel_check(&src, dest_dir))
+                                && fs::symlink_metadata(&src).map(|m| m.is_file()).unwrap_or(false);
+                            if src_is_file {
                                 let _ = fs::hard_link(&src, &target_path);
                             }
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+        if !owners.is_empty() {
+            let owners_path = dest_dir.join(".graft-owners.json");
+            let mut merged: BTreeMap<String, (u64, u64)> = fs::read_to_string(&owners_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            merged.extend(owners);
+            if let Ok(json) = serde_json::to_string_pretty(&merged) {
+                let _ = fs::write(&owners_path, json + "\n");
             }
         }
         if !special_modes.is_empty() {
@@ -462,6 +524,71 @@ impl Store {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
+    }
+
+    /// Reads recorded non-root ownership (`uid`, `gid`) for files of an unpacked CAS package.
+    pub fn load_package_owners(&self, pkg_sha256: &str) -> BTreeMap<String, (u64, u64)> {
+        let p = self.package_dir(pkg_sha256).join(".graft-owners.json");
+        fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// Re-hashes every CAS object and reports blobs whose content no longer matches their name
+    /// (e.g. because a hardlinked copy was written to in place). With `repair`, every package
+    /// and env that shares a corrupted inode is removed (it will be re-fetched on next use) and
+    /// the corrupted blobs are deleted.
+    pub fn verify(&self, repair: bool) -> Result<VerifyReport, String> {
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::MetadataExt;
+        let mut report = VerifyReport {
+            repaired: repair,
+            ..Default::default()
+        };
+        let mut bad_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
+        if let Ok(shards) = fs::read_dir(self.root.join("objects")) {
+            for shard in shards.flatten() {
+                let Ok(objs) = fs::read_dir(shard.path()) else { continue };
+                for obj in objs.flatten() {
+                    let name = obj.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') || name.len() < 64 {
+                        continue;
+                    }
+                    let Ok(meta) = obj.metadata() else { continue };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    report.objects_checked += 1;
+                    let bytes = fs::read(obj.path())
+                        .map_err(|e| format!("read {}: {}", obj.path().display(), e))?;
+                    if sha256_hex(&bytes) != name[..64] {
+                        bad_inodes.insert((meta.dev(), meta.ino()));
+                        report.corrupted_objects.push(obj.path());
+                    }
+                }
+            }
+        }
+        if !repair || bad_inodes.is_empty() {
+            return Ok(report);
+        }
+        for (sub, counter) in [("packages", 0usize), ("envs", 1usize)] {
+            let Ok(rd) = fs::read_dir(self.root.join(sub)) else { continue };
+            for entry in rd.flatten() {
+                if tree_contains_inode(&entry.path(), &bad_inodes) {
+                    let _ = fs::remove_dir_all(entry.path());
+                    if counter == 0 {
+                        report.removed_packages += 1;
+                    } else {
+                        report.removed_envs += 1;
+                    }
+                }
+            }
+        }
+        for obj in &report.corrupted_objects {
+            let _ = fs::remove_file(obj);
+        }
+        Ok(report)
     }
 
     fn store_object(&self, bytes: &[u8], mode: u32) -> Result<PathBuf, String> {
@@ -488,6 +615,8 @@ impl Store {
         packages: &[LockedPackage],
     ) -> Result<(String, PathBuf), String> {
         let mut hasher = Sha256::new();
+        // v2: usrmerge-preserving layout (distro `bin -> usr/bin` symlinks are kept)
+        hasher.update(b"GRAFT-ENV-V2\n");
         hasher.update(domain_key.as_bytes());
         hasher.update(b"\n");
         let mut sorted_shas: Vec<&str> = packages.iter().map(|p| p.sha256.as_str()).collect();
@@ -511,12 +640,17 @@ impl Store {
         }
         fs::create_dir_all(&rootfs).map_err(|e| format!("mkdir rootfs: {}", e))?;
 
+        for pkg in packages {
+            let pkg_dir = self.ensure_locked_package(pkg)?;
+            link_tree(&pkg_dir, &rootfs, &rootfs)?;
+        }
+
+        // Only create FHS dirs the packages didn't provide (as dirs *or* usrmerge symlinks)
         for dir in [
             "bin",
             "usr/bin",
             "lib",
             "usr/lib",
-            "lib64",
             "etc",
             "tmp",
             "proc",
@@ -524,13 +658,10 @@ impl Store {
             "work",
             "graft-shims",
         ] {
-            fs::create_dir_all(rootfs.join(dir))
-                .map_err(|e| format!("mkdir fhs {}: {}", dir, e))?;
-        }
-
-        for pkg in packages {
-            let pkg_dir = self.ensure_locked_package(pkg)?;
-            link_tree(&pkg_dir, &rootfs)?;
+            let p = rootfs.join(dir);
+            if p.symlink_metadata().is_err() {
+                fs::create_dir_all(&p).map_err(|e| format!("mkdir fhs {}: {}", dir, e))?;
+            }
         }
 
         ensure_fhs_compat_symlinks(&rootfs);
@@ -657,6 +788,18 @@ impl Store {
 }
 
 fn ensure_fhs_compat_symlinks(rootfs: &Path) {
+    // Mount points used by the bwrap runtime/builder (`--ro-bind rootfs /` cannot create them)
+    for d in ["work", "out", "tmp", "proc", "dev", "graft-shims", "graft-envs"] {
+        let p = rootfs.join(d);
+        if p.symlink_metadata().is_err() {
+            let _ = fs::create_dir_all(&p);
+        }
+    }
+    let resolv = rootfs.join("etc/resolv.conf");
+    if resolv.symlink_metadata().is_err() && rootfs.join("etc").is_dir() {
+        let _ = fs::write(&resolv, b"");
+    }
+
     if rootfs.join("bin/busybox").exists() {
         for applet in [
             "sh", "ash", "env", "ls", "cat", "echo", "mkdir", "rm", "cp", "mv", "grep",
@@ -734,13 +877,52 @@ fn count_entries(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
-fn link_tree(src: &Path, dst: &Path) -> Result<(), String> {
+/// Resolves `path` (inside `root`) through symlinked *directories* without ever leaving `root`:
+/// absolute link targets are re-rooted, so `lib64 -> /usr/lib64` never touches the host.
+pub fn resolve_dir_in_root(root: &Path, path: &Path) -> PathBuf {
+    let mut cur = path.to_path_buf();
+    for _ in 0..16 {
+        let Ok(meta) = fs::symlink_metadata(&cur) else { return cur };
+        if !meta.file_type().is_symlink() {
+            return cur;
+        }
+        let Ok(target) = fs::read_link(&cur) else { return cur };
+        let next = if target.is_absolute() {
+            root.join(target.strip_prefix("/").unwrap_or(&target))
+        } else {
+            cur.parent().unwrap_or(root).join(&target)
+        };
+        // Normalize `..` lexically and refuse to escape the root
+        let mut norm = PathBuf::new();
+        for c in next.components() {
+            match c {
+                Component::ParentDir => {
+                    norm.pop();
+                }
+                Component::CurDir => {}
+                other => norm.push(other.as_os_str()),
+            }
+        }
+        if !norm.starts_with(root) {
+            return root.join("__graft_escaped_symlink__");
+        }
+        cur = norm;
+    }
+    cur
+}
+
+/// Hardlinks the tree `src` into `dst` (both inside composed rootfs `root`), usrmerge-aware:
+/// - a directory in `src` landing on a symlink in `dst` is merged into the symlink's target
+///   (resolved inside `root`)
+/// - a symlink in `src` landing on a real directory in `dst` (e.g. `bin -> usr/bin` after some
+///   package created `bin/`) moves the directory's content into the target, then becomes the link
+pub fn link_tree(src: &Path, dst: &Path, root: &Path) -> Result<(), String> {
     let entries =
         fs::read_dir(src).map_err(|e| format!("read_dir {}: {}", src.display(), e))?;
     for entry_res in entries {
         let entry = entry_res.map_err(|e| format!("dir entry error: {}", e))?;
         let fname = entry.file_name();
-        if fname == ".graft-complete" || fname == ".graft-modes.json" {
+        if is_graft_metadata_name(&fname) {
             continue;
         }
         let src_path = entry.path();
@@ -748,32 +930,46 @@ fn link_tree(src: &Path, dst: &Path) -> Result<(), String> {
         let meta = fs::symlink_metadata(&src_path)
             .map_err(|e| format!("lstat {}: {}", src_path.display(), e))?;
         let ft = meta.file_type();
+        let dst_meta = dst_path.symlink_metadata().ok();
 
         if ft.is_symlink() {
             let link_target = fs::read_link(&src_path)
                 .map_err(|e| format!("read_link {}: {}", src_path.display(), e))?;
-            // Don't clobber an existing real directory (e.g. Debian usrmerge symlink vs pre-created dir)
-            if dst_path.symlink_metadata().map(|m| m.file_type().is_dir()).unwrap_or(false) {
-                continue;
-            }
-            if dst_path.symlink_metadata().is_ok() {
-                let _ = fs::remove_file(&dst_path);
+            if let Some(dm) = &dst_meta {
+                if dm.file_type().is_dir() {
+                    // usrmerge: fold the existing real dir into the link target, then link
+                    let tmp_link = dst.join(format!(".graft-tmp-link-{}", fname.to_string_lossy()));
+                    let _ = fs::remove_file(&tmp_link);
+                    symlink(&link_target, &tmp_link)
+                        .map_err(|e| format!("symlink {}: {}", tmp_link.display(), e))?;
+                    let target_dir = resolve_dir_in_root(root, &tmp_link);
+                    let _ = fs::remove_file(&tmp_link);
+                    if target_dir.starts_with(root) && target_dir != dst_path {
+                        fs::create_dir_all(&target_dir)
+                            .map_err(|e| format!("mkdir {}: {}", target_dir.display(), e))?;
+                        move_tree_into(&dst_path, &target_dir)?;
+                        let _ = fs::remove_dir_all(&dst_path);
+                    } else {
+                        continue;
+                    }
+                } else {
+                    let _ = fs::remove_file(&dst_path);
+                }
             }
             let _ = symlink(&link_target, &dst_path);
         } else if ft.is_dir() {
-            if dst_path
-                .symlink_metadata()
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                let _ = fs::create_dir_all(&dst_path);
-            } else {
-                fs::create_dir_all(&dst_path)
-                    .map_err(|e| format!("mkdir {}: {}", dst_path.display(), e))?;
+            let real_dst = match &dst_meta {
+                Some(dm) if dm.file_type().is_symlink() => resolve_dir_in_root(root, &dst_path),
+                _ => dst_path.clone(),
+            };
+            if !real_dst.starts_with(root) {
+                continue;
             }
-            link_tree(&src_path, &dst_path)?;
+            fs::create_dir_all(&real_dst)
+                .map_err(|e| format!("mkdir {}: {}", real_dst.display(), e))?;
+            link_tree(&src_path, &real_dst, root)?;
         } else if ft.is_file() {
-            if dst_path.symlink_metadata().is_ok() {
+            if dst_meta.is_some() {
                 let _ = fs::remove_file(&dst_path);
             }
             if fs::hard_link(&src_path, &dst_path).is_err() {
@@ -781,6 +977,149 @@ fn link_tree(src: &Path, dst: &Path) -> Result<(), String> {
                     .map_err(|e| format!("copy {}: {}", src_path.display(), e))?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Moves (renames) every entry of `from` into `to`, merging directories.
+fn move_tree_into(from: &Path, to: &Path) -> Result<(), String> {
+    let Ok(rd) = fs::read_dir(from) else { return Ok(()) };
+    for e in rd.flatten() {
+        let s = e.path();
+        let d = to.join(e.file_name());
+        let sm = s.symlink_metadata().map_err(|e| e.to_string())?;
+        match d.symlink_metadata() {
+            Ok(dm) if dm.is_dir() && sm.is_dir() => move_tree_into(&s, &d)?,
+            Ok(_) => {
+                // The usrmerge target already has this entry: keep the existing one.
+            }
+            Err(_) => {
+                fs::rename(&s, &d).map_err(|e| format!("move {}: {}", s.display(), e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes `contents` to `path` as a brand-new inode.
+///
+/// Staged rootfs trees are hardlinked from immutable CAS objects, so `fs::write` on an
+/// existing path (or through a symlink such as Debian's `/etc/os-release -> ../usr/lib/os-release`)
+/// would silently rewrite the shared CAS blob. This removes the directory entry first and never
+/// follows a final symlink.
+pub fn write_file_unlinked(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_dir() {
+            fs::remove_dir_all(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    std::io::Write::write_all(&mut f, contents.as_ref())
+}
+
+fn link_rel_check(abs: &Path, root: &Path) -> PathBuf {
+    abs.strip_prefix(root).map(|p| p.to_path_buf()).unwrap_or_default()
+}
+
+fn remove_any(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_dir() => {
+            let _ = fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+/// True if any *parent* component of `rel` (below `root`) is a symlink on disk.
+fn has_symlink_ancestor(root: &Path, rel: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    if comps.len() <= 1 {
+        return false;
+    }
+    for comp in &comps[..comps.len() - 1] {
+        cur.push(comp.as_os_str());
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn tree_contains_inode(
+    dir: &Path,
+    inodes: &std::collections::BTreeSet<(u64, u64)>,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(rd) = fs::read_dir(dir) else { return false };
+    for entry in rd.flatten() {
+        let Ok(meta) = entry.path().symlink_metadata() else { continue };
+        if meta.is_dir() {
+            if tree_contains_inode(&entry.path(), inodes) {
+                return true;
+            }
+        } else if meta.is_file() && inodes.contains(&(meta.dev(), meta.ino())) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Decompresses an `ar` member (`*.tar.xz`, `*.tar.zst`, `*.tar.gz`, or plain `*.tar`).
+fn decompress_member(name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    if name.ends_with(".xz") || data.starts_with(b"\xfd7zXZ\x00") {
+        let mut cur = Cursor::new(data);
+        lzma_rs::xz_decompress(&mut cur, &mut out)
+            .map_err(|e| format!("xz decode error in {}: {}", name, e))?;
+    } else if name.ends_with(".zst") || data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        let mut dec = StreamingDecoder::new(Cursor::new(data))
+            .map_err(|e| format!("zstd init error in {}: {}", name, e))?;
+        dec.read_to_end(&mut out)
+            .map_err(|e| format!("zstd decode error in {}: {}", name, e))?;
+    } else if name.ends_with(".gz") || data.starts_with(&[0x1f, 0x8b]) {
+        let mut dec = GzDecoder::new(Cursor::new(data));
+        dec.read_to_end(&mut out)
+            .map_err(|e| format!("gzip decode error in {}: {}", name, e))?;
+    } else {
+        out.extend_from_slice(data);
+    }
+    Ok(out)
+}
+
+/// Extracts the flat Debian `control.tar` (regular files only) into `meta_dir`.
+fn extract_control_tar(tar_bytes: &[u8], meta_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(meta_dir).map_err(|e| format!("mkdir {}: {}", meta_dir.display(), e))?;
+    let mut archive = Archive::new(Cursor::new(tar_bytes));
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("control tar read error: {}", e))?;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| format!("control tar entry error: {}", e))?;
+        if entry.header().entry_type() != EntryType::Regular {
+            continue;
+        }
+        let Ok(path) = entry.path() else { continue };
+        let Some(fname) = path.file_name().map(|f| f.to_os_string()) else { continue };
+        let mut bytes = Vec::new();
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("control tar read: {}", e))?;
+        let dst = meta_dir.join(fname);
+        fs::write(&dst, bytes).map_err(|e| format!("write {}: {}", dst.display(), e))?;
     }
     Ok(())
 }

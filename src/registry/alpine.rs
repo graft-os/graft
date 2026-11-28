@@ -167,6 +167,8 @@ pub fn parse_apkindex(text: &str, repo_base_url: &str, index: &mut RegistryIndex
                 depends,
                 provides,
                 provider_priority,
+                conflicts: Vec::new(),
+                essential: false,
             });
         }
     }

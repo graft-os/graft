@@ -67,6 +67,8 @@ pub struct BuildSpec {
     pub run: CmdSpec,
     pub main: Option<String>,
     pub vars: BTreeMap<String, String>,
+    /// Allow network access inside the build sandbox (impure; default `false`).
+    pub network: bool,
     /// Directory of the `.graft` file that defined this build (so imported modules resolve `src = ./.` accurately)
     pub source_dir: Option<PathBuf>,
 }
@@ -98,6 +100,9 @@ pub struct UserSpec {
     pub shell: String,
     pub groups: Vec<String>,
     pub password_hash: Option<String>,
+    /// Plain-text password applied only when the account is first created (like NixOS
+    /// `initialPassword`); hashed at build time, never stored in the rootfs.
+    pub initial_password: Option<String>,
     pub is_normal_user: bool,
 }
 
@@ -818,6 +823,9 @@ impl Evaluator {
                 if let Some(v) = map.get("main") {
                     b.main = Some(value_to_plain_string(v));
                 }
+                if let Some(Value::Bool(n)) = map.get("network") {
+                    b.network = *n;
+                }
                 if let Some(Value::Record(vr)) = map.get("vars") {
                     for (k, v) in self.force_record_to_map(vr)? {
                         b.vars.insert(k, value_to_plain_string(&v));
@@ -1222,6 +1230,7 @@ impl Evaluator {
                         vars.insert(k, value_to_plain_string(&v));
                     }
                 }
+                let network = matches!(rec.get("network"), Some(Value::Bool(true)));
                 let run = match rec.get("run") {
                     Some(Value::Cmd(c)) => c.clone(),
                     _ => {
@@ -1239,6 +1248,7 @@ impl Evaluator {
                     run,
                     main,
                     vars,
+                    network,
                     source_dir: self.base_dir.clone(),
                 }))
             }
@@ -1675,6 +1685,16 @@ fn parse_user_spec(
         .get("password_hash")
         .map(value_to_plain_string)
         .or_else(|| base.and_then(|b| b.password_hash.clone()));
+    let initial_password = fields
+        .get("initial_password")
+        .or_else(|| fields.get("initialPassword"))
+        .map(value_to_plain_string)
+        .or_else(|| base.and_then(|b| b.initial_password.clone()));
+    let password_hash = password_hash.or_else(|| {
+        fields
+            .get("hashedPassword")
+            .map(value_to_plain_string)
+    });
     let is_normal_user = match fields
         .get("is_normal_user")
         .or_else(|| fields.get("isNormalUser"))
@@ -1690,6 +1710,7 @@ fn parse_user_spec(
         shell,
         groups,
         password_hash,
+        initial_password,
         is_normal_user,
     }
 }

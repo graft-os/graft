@@ -2,6 +2,7 @@ pub mod alpine;
 pub mod arch;
 pub mod debian;
 pub mod solver;
+pub mod version;
 
 use crate::lang::types::AbiDomain;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,13 @@ pub struct PackageMeta {
     /// Virtual capabilities provided by this package
     pub provides: Vec<String>,
     pub provider_priority: u32,
+    /// Packages this one cannot be installed alongside (Debian `Conflicts` + `Breaks`), with
+    /// optional version constraints (`foo<2.0`).
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+    /// Debian `Essential: yes`: always installed, never declared as a dependency.
+    #[serde(default)]
+    pub essential: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -57,8 +65,29 @@ impl RegistryIndex {
         self.packages.entry(pkg_name).or_default().push(pkg);
     }
 
+    /// Returns the highest version of `name` present in the index.
+    /// Names of all `Essential: yes` packages (Debian's implicit base, as debootstrap installs).
+    pub fn essential_packages(&self) -> Vec<String> {
+        self.packages
+            .iter()
+            .filter(|(_, v)| v.iter().any(|m| m.essential))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     pub fn get_latest(&self, name: &str) -> Option<&PackageMeta> {
-        self.packages.get(name).and_then(|v| v.first())
+        self.packages
+            .get(name)
+            .and_then(|v| v.iter().max_by(|a, b| version::compare(&a.version, &b.version)))
+    }
+
+    /// Returns the highest version of `name` that satisfies `constraint`.
+    pub fn get_matching(&self, name: &str, constraint: &version::Constraint) -> Option<&PackageMeta> {
+        self.packages.get(name).and_then(|v| {
+            v.iter()
+                .filter(|m| constraint.matches(&m.version))
+                .max_by(|a, b| version::compare(&a.version, &b.version))
+        })
     }
 }
 

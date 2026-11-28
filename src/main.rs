@@ -28,6 +28,16 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum StoreAction {
+    /// Re-hash every CAS object and report blobs whose content no longer matches its hash
+    Verify {
+        /// Delete corrupted blobs and every package/env that uses them (re-fetched on next use)
+        #[arg(long)]
+        repair: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Type-check a .graft file (catches ABI domain mismatches statically!)
     Check { file: PathBuf },
@@ -150,7 +160,10 @@ enum Commands {
         dry_run: bool,
     },
     /// Inspect the local Content-Addressed Store
-    Store,
+    Store {
+        #[command(subcommand)]
+        action: Option<StoreAction>,
+    },
     /// Internal entrypoint used by `isolate(...)` shim wrappers
     #[command(name = "__exec-rootfs", hide = true)]
     ExecRootfs {
@@ -618,7 +631,30 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Store => {
+        Commands::Store {
+            action: Some(StoreAction::Verify { repair }),
+        } => {
+            let store = Store::open(Store::default_root())?;
+            let rep = store.verify(repair)?;
+            println!("Graft CAS verify: {}", store.root.display());
+            println!("  Objects checked   : {}", rep.objects_checked);
+            println!("  Corrupted objects : {}", rep.corrupted_objects.len());
+            for p in rep.corrupted_objects.iter().take(20) {
+                println!("    ! {}", p.display());
+            }
+            if rep.repaired {
+                println!("  Removed packages  : {}", rep.removed_packages);
+                println!("  Removed envs      : {}", rep.removed_envs);
+            } else if !rep.corrupted_objects.is_empty() {
+                println!("  Run `graft store verify --repair` to remove them.");
+            }
+            Ok(if rep.corrupted_objects.is_empty() || rep.repaired {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Commands::Store { action: None } => {
             let store = Store::open(Store::default_root())?;
             let stats = store.stats();
             println!("Graft CAS Store: {}", store.root.display());

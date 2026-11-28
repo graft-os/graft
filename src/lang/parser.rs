@@ -86,6 +86,26 @@ impl Parser {
         }
     }
 
+    /// A field / package name after `.`: an identifier, or a plain string literal for names that
+    /// aren't valid identifiers (`arch."wlroots0.20"`, `debian.{ "libstdc++6", gcc }`).
+    fn expect_field_name(&mut self, label: &str) -> Result<(String, Span), Diagnostic> {
+        if let TokenKind::StringParts(parts) = &self.peek().kind {
+            let mut lit = String::new();
+            let mut plain = true;
+            for p in parts {
+                match p {
+                    RawStringChunk::Lit(s) => lit.push_str(s),
+                    _ => plain = false,
+                }
+            }
+            if plain {
+                let tok = self.bump();
+                return Ok((lit, tok.span));
+            }
+        }
+        self.expect_ident(label)
+    }
+
     fn parse_program(&mut self) -> Result<Program, Diagnostic> {
         let mut items = Vec::new();
         while !self.is_eof() {
@@ -656,7 +676,7 @@ impl Parser {
                         self.bump();
                         let mut fields = Vec::new();
                         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
-                            let (f, _) = self.expect_ident("field name")?;
+                            let (f, _) = self.expect_field_name("field name")?;
                             fields.push(f);
                             if matches!(self.peek().kind, TokenKind::Comma) {
                                 self.bump();
@@ -674,7 +694,7 @@ impl Parser {
                             span,
                         );
                     } else {
-                        let (field, fspan) = self.expect_ident("field name")?;
+                        let (field, fspan) = self.expect_field_name("field name")?;
                         let span = expr.span.merge(fspan);
                         expr = Expr::new(
                             ExprKind::FieldAccess {

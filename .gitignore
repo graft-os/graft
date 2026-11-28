@@ -1,5 +1,4 @@
 /target
-graft.lock
 examples/graft.lock
 .graft/
 *.swp

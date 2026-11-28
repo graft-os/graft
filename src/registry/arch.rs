@@ -198,5 +198,7 @@ pub fn parse_arch_desc(desc: &str, repo_base_url: &str) -> Option<PackageMeta> {
         depends,
         provides,
         provider_priority: 0,
+        conflicts: Vec::new(),
+        essential: false,
     })
 }

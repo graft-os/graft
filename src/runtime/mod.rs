@@ -61,6 +61,36 @@ fn command_succeeds(bin: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// Locates the env's dynamic loader, preferring a regular file: distro symlinks such as Debian's
+/// `/usr/lib64/ld-linux-x86-64.so.2 -> /lib/x86_64-linux-gnu/...` are absolute and would resolve
+/// against whatever root the shim runs in.
+pub fn find_loader_rel(rootfs: &Path) -> Option<String> {
+    for dir in [
+        "usr/lib/x86_64-linux-gnu",
+        "usr/lib/aarch64-linux-gnu",
+        "lib/x86_64-linux-gnu",
+        "lib/aarch64-linux-gnu",
+        "lib",
+        "usr/lib",
+        "usr/lib64",
+        "lib64",
+    ] {
+        if let Ok(rd) = fs::read_dir(rootfs.join(dir)) {
+            let mut names: Vec<String> = rd
+                .flatten()
+                .filter(|e| e.path().symlink_metadata().map(|m| m.is_file()).unwrap_or(false))
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with("ld-musl-") || n.starts_with("ld-linux"))
+                .collect();
+            names.sort();
+            if let Some(n) = names.into_iter().next() {
+                return Some(format!("{}/{}", dir, n));
+            }
+        }
+    }
+    None
+}
+
 /// Generate executable shim wrappers for `isolate(...)` tools so cross-distro binaries
 /// can sit side-by-side in a single `$PATH` while each executes inside its own FHS rootfs.
 pub fn materialize_shims(
@@ -72,30 +102,68 @@ pub fn materialize_shims(
     }
     fs::create_dir_all(shim_dir).map_err(|e| format!("mkdir shim_dir: {}", e))?;
 
-    let current_exe = std::env::current_exe()
-        .map_err(|e| format!("failed locating graft binary: {}", e))?;
     let mut exposed = Vec::new();
 
     for (env_hash, rootfs) in isolated_apps {
+        // Each isolated rootfs is run through its *own* dynamic loader (zero patchelf). Inside a
+        // bwrap sandbox the store's envs/ dir is visible at `/graft-envs`; on the host (direct
+        // loader backend) the shim falls back to the real store path.
+        let Some(loader_rel) = find_loader_rel(rootfs) else {
+            eprintln!(
+                "  [warn] isolated env {} has no dynamic loader; skipping its shims",
+                &env_hash[..8.min(env_hash.len())]
+            );
+            continue;
+        };
+        let lib_rels: Vec<&str> = [
+            "lib",
+            "usr/lib",
+            "lib64",
+            "usr/lib64",
+            "lib/x86_64-linux-gnu",
+            "usr/lib/x86_64-linux-gnu",
+        ]
+        .into_iter()
+        .filter(|r| rootfs.join(r).is_dir())
+        .collect();
+        let env_dir_name = rootfs
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| env_hash.clone());
         for bin_sub in ["usr/bin", "bin"] {
             let dir = rootfs.join(bin_sub);
             if let Ok(entries) = fs::read_dir(&dir) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if exposed.contains(&name) {
+                    if exposed.iter().any(|e: &String| e.starts_with(&format!("{} ", name))) {
                         continue;
                     }
+                    let is_elf = fs::read(entry.path())
+                        .map(|b| b.len() >= 4 && &b[..4] == b"\x7fELF")
+                        .unwrap_or(false);
+                    if !is_elf {
+                        continue;
+                    }
+                    let lib_path = lib_rels
+                        .iter()
+                        .map(|r| format!("$R/{}", r))
+                        .collect::<Vec<_>>()
+                        .join(":");
                     let shim_path = shim_dir.join(&name);
                     let script = format!(
-                        "#!/bin/sh\nexec '{}' __exec-rootfs '{}' '{}' \"$@\"\n",
-                        current_exe.display(),
-                        rootfs.display(),
-                        name
+                        "#!/bin/sh\nR='/graft-envs/{env}/rootfs'\n[ -d \"$R\" ] || R='{host}'\nexec \"$R/{ld}\" --argv0 '{name}' --library-path \"{libs}\" \"$R/{sub}/{name}\" \"$@\"\n",
+                        env = env_dir_name,
+                        host = rootfs.display().to_string().replace('\'', "'\\''"),
+                        ld = loader_rel,
+                        name = name,
+                        libs = lib_path,
+                        sub = bin_sub
                     );
                     fs::write(&shim_path, script)
                         .map_err(|e| format!("write shim {}: {}", name, e))?;
                     let _ = fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755));
-                    exposed.push(format!("{} (isolated:{})", name, &env_hash[..8]));
+                    exposed.push(format!("{} (isolated:{})", name, &env_hash[..8.min(env_hash.len())]));
                 }
             }
         }
@@ -369,6 +437,10 @@ pub fn exec_in_rootfs(
             }
             if let Some(sdir) = shim_dir {
                 cmd.arg("--ro-bind").arg(sdir).arg("/graft-shims");
+                let envs = crate::store::Store::default_root().join("envs");
+                if envs.is_dir() {
+                    cmd.arg("--ro-bind").arg(envs).arg("/graft-envs");
+                }
             }
 
             let path_val = if shim_dir.is_some() {

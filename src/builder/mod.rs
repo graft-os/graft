@@ -52,6 +52,10 @@ pub fn run_build(
     hasher.update(src_hash.as_bytes());
     hasher.update(b"\n");
     hasher.update(spec.run.rendered.as_bytes());
+    if spec.network {
+        // Network builds are impure: keep them in a separate cache namespace.
+        hasher.update(b"\nNETWORK:1");
+    }
     for (k, v) in &spec.vars {
         hasher.update(b"\nVAR:");
         hasher.update(k.as_bytes());
@@ -110,6 +114,9 @@ pub fn run_build(
         backend.label()
     );
     eprintln!("    cmd: {}", spec.run.rendered);
+    if spec.network {
+        eprintln!("    [warn] network access enabled for this build (impure, `network = true`)");
+    }
 
     let status = match backend {
         IsolationBackend::Bubblewrap => {
@@ -124,18 +131,28 @@ pub fn run_build(
             };
             vars.insert("OUT".to_string(), "/out".to_string());
             vars.insert("SRC".to_string(), src_in_sandbox);
-            run_bwrap_build(&tc_rootfs, &tmp_work, &tmp_out, &spec.run.rendered, &vars)?
+            run_bwrap_build(
+                &tc_rootfs,
+                &tmp_work,
+                &tmp_out,
+                &spec.run.rendered,
+                &vars,
+                spec.network,
+            )?
         }
         IsolationBackend::UnshareChroot => {
-            // Hardlink tc_rootfs into tmp_root/sandbox (near-zero copy!) so unshare --root has full FHS `/usr/include`, `/usr/lib`, `/work`, `/out`!
+            // Hardlink tc_rootfs into tmp_root/sandbox (near-zero copy). The sandbox root is
+            // remounted read-only inside the namespace so the build can never write through a
+            // hardlink into a shared CAS object; /work, /out and /tmp are bound read-write on top.
             let sandbox_root = tmp_root.join("sandbox");
             hardlink_dir_recursive(&tc_rootfs, &sandbox_root)?;
-            let sb_work = sandbox_root.join("work");
-            let sb_out = sandbox_root.join("out");
-            let _ = fs::remove_dir_all(&sb_work);
-            let _ = fs::remove_dir_all(&sb_out);
-            fs::rename(&tmp_work, &sb_work).map_err(|e| format!("stage /work: {}", e))?;
-            fs::rename(&tmp_out, &sb_out).map_err(|e| format!("stage /out: {}", e))?;
+            for mp in ["work", "out", "tmp"] {
+                let p = sandbox_root.join(mp);
+                if p.symlink_metadata().is_ok() && !p.is_dir() {
+                    let _ = fs::remove_file(&p);
+                }
+                let _ = fs::create_dir_all(&p);
+            }
 
             let src_in_sandbox = if let Some(ref src_path) = src_abs {
                 if src_path.is_dir() {
@@ -149,10 +166,14 @@ pub fn run_build(
             vars.insert("OUT".to_string(), "/out".to_string());
             vars.insert("SRC".to_string(), src_in_sandbox);
 
-            let st = run_unshare_build(&sandbox_root, &spec.run.rendered, &vars)?;
-            // Move build outputs back to `tmp_out` so commit logic is identical across backends
-            fs::rename(&sb_out, &tmp_out).map_err(|e| format!("retrieve /out: {}", e))?;
-            st
+            run_unshare_build(
+                &sandbox_root,
+                &tmp_work,
+                &tmp_out,
+                &spec.run.rendered,
+                &vars,
+                spec.network,
+            )?
         }
         IsolationBackend::DirectLoader => {
             vars.insert("OUT".to_string(), tmp_out.display().to_string());
@@ -234,8 +255,14 @@ fn run_bwrap_build(
     out_dir: &Path,
     script: &str,
     vars: &BTreeMap<String, String>,
+    network: bool,
 ) -> Result<std::process::ExitStatus, String> {
     let mut cmd = std::process::Command::new("bwrap");
+    // Hermetic by default: fresh user/pid/ipc/uts/net namespaces, no network unless opted in.
+    cmd.arg("--unshare-all").arg("--die-with-parent");
+    if network {
+        cmd.arg("--share-net");
+    }
     cmd.arg("--ro-bind")
         .arg(tc_rootfs)
         .arg("/")
@@ -277,8 +304,11 @@ fn run_bwrap_build(
 
 fn run_unshare_build(
     sandbox_root: &Path,
+    work_dir: &Path,
+    out_dir: &Path,
     script: &str,
     vars: &BTreeMap<String, String>,
+    network: bool,
 ) -> Result<std::process::ExitStatus, String> {
     // Prepare mount targets for `/dev/{null,zero,urandom,random}` and `/proc` inside sandbox
     let dev_dir = sandbox_root.join("dev");
@@ -295,13 +325,22 @@ fn run_unshare_build(
     let mount_bin = runtime::find_host_binary("mount");
     let chroot_bin = runtime::find_host_binary("chroot");
 
-    let sb_str = sandbox_root.display().to_string().replace('\'', "'\\''");
+    let q = |p: &Path| p.display().to_string().replace('\'', "'\\''");
+    let sb_str = q(sandbox_root);
+    let work_str = q(work_dir);
+    let out_str = q(out_dir);
     let mount_str = mount_bin.display().to_string().replace('\'', "'\\''");
     let chroot_str = chroot_bin.display().to_string().replace('\'', "'\\''");
     let inner_script = format!("cd /work && {}", script).replace('\'', "'\\''");
 
     let bootstrap = format!(
-        "'{mount}' --bind /dev/null '{sb}/dev/null' 2>/dev/null || true; \
+        "set -e; \
+         '{mount}' --rbind '{sb}' '{sb}'; \
+         '{mount}' -o remount,bind,ro '{sb}' || {{ echo 'graft: cannot make build root read-only' >&2; exit 97; }}; \
+         '{mount}' --bind '{work}' '{sb}/work'; \
+         '{mount}' --bind '{out}' '{sb}/out'; \
+         '{mount}' -t tmpfs tmpfs '{sb}/tmp'; \
+         '{mount}' --bind /dev/null '{sb}/dev/null' 2>/dev/null || true; \
          '{mount}' --bind /dev/zero '{sb}/dev/zero' 2>/dev/null || true; \
          '{mount}' --bind /dev/urandom '{sb}/dev/urandom' 2>/dev/null || true; \
          '{mount}' --bind /dev/random '{sb}/dev/random' 2>/dev/null || true; \
@@ -310,17 +349,17 @@ fn run_unshare_build(
         mount = mount_str,
         chroot = chroot_str,
         sb = sb_str,
+        work = work_str,
+        out = out_str,
         inner = inner_script
     );
 
     let mut cmd = std::process::Command::new(unshare_bin);
-    cmd.arg("--user")
-        .arg("--map-root-user")
-        .arg("--mount")
-        .arg("--")
-        .arg("/bin/sh")
-        .arg("-c")
-        .arg(bootstrap);
+    cmd.arg("--user").arg("--map-root-user").arg("--mount");
+    if !network {
+        cmd.arg("--net");
+    }
+    cmd.arg("--").arg("/bin/sh").arg("-c").arg(bootstrap);
     cmd.env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env(
@@ -341,7 +380,7 @@ fn hardlink_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     for entry in fs::read_dir(src).map_err(|e| format!("read_dir {}: {}", src.display(), e))? {
         let entry = entry.map_err(|e| format!("entry err: {}", e))?;
         let fname = entry.file_name();
-        if fname == ".graft-complete" || fname == ".graft-modes.json" {
+        if crate::store::is_graft_metadata_name(&fname) {
             continue;
         }
         let s = entry.path();

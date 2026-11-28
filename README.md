@@ -142,6 +142,23 @@ cargo run -- store
 
 ---
 
+## Integrity, Reproducibility & Hermeticity
+
+- **Immutable CAS**: rootfs trees are hardlinked from `objects/`; every writer creates fresh inodes.
+  `graft store verify [--repair]` re-hashes all blobs and evicts anything corrupted.
+- **Verified indices**: Debian `InRelease` → `Packages.gz` SHA256 chain is always checked; the
+  OpenPGP signature is verified with `gpgv` when `GRAFT_DEBIAN_KEYRING` (or the system Debian keyring)
+  is available (`GRAFT_REQUIRE_SIGNATURES=1` makes it mandatory).
+- **Pinned snapshots**: `registry.debian { release = "trixie@20251101T000000Z" }` resolves against
+  `snapshot.debian.org`, so `graft.lock` URLs never disappear after point releases.
+- **Real solver**: dpkg version ordering, versioned dependencies (`libc6 (>= 2.36)`), Debian
+  `Conflicts`/`Breaks`, virtual packages prefer already-selected providers.
+- **Hermetic builds**: build sandboxes have no network by default (`network = true` opts in and is
+  cached separately); the unshare fallback mounts the toolchain root read-only.
+- Package names that aren't identifiers can be quoted: `arch.{ "wlroots0.20", gcc }`.
+
+---
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
