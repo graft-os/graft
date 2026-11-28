@@ -66,6 +66,9 @@ pub struct BuildSpec {
     pub src: Option<String>,
     pub run: CmdSpec,
     pub main: Option<String>,
+    pub vars: BTreeMap<String, String>,
+    /// Directory of the `.graft` file that defined this build (so imported modules resolve `src = ./.` accurately)
+    pub source_dir: Option<PathBuf>,
 }
 
 /// Declarative OS service definition inside `system { services = { ... } }`
@@ -79,16 +82,79 @@ pub struct ServiceSpec {
     pub enabled: bool,
 }
 
-/// First-class declarative OS configuration (`system { hostname, kernel, base, apps, files, vars, services }`)
+#[derive(Debug, Clone)]
+pub struct FilesystemSpec {
+    pub device: String,
+    pub fs_type: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserSpec {
+    pub name: String,
+    pub uid: Option<u32>,
+    pub description: String,
+    pub home: String,
+    pub shell: String,
+    pub groups: Vec<String>,
+    pub password_hash: Option<String>,
+    pub is_normal_user: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BootloaderSpec {
+    pub kind: String, // "systemd-boot" | "grub" | "efi-stub"
+    pub efi_can_touch_variables: bool,
+    pub kernel_params: Vec<String>,
+    pub timeout: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocaleSpec {
+    pub default: String,
+    pub extra: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct KernelModulesSpec {
+    pub initrd: Vec<String>,
+    pub boot: Vec<String>,
+}
+
+/// First-class declarative OS configuration
 #[derive(Debug, Clone)]
 pub struct SystemSpec {
     pub hostname: String,
+    pub init: String, // "posix" | "graft-init" | "systemd"
+    pub timezone: Option<String>,
+    pub locale: Option<LocaleSpec>,
+    pub bootloader: Option<BootloaderSpec>,
+    pub kernel_modules: KernelModulesSpec,
     pub kernel: Option<PkgRef>,
+    pub firmware: Option<EnvSpec>,
     pub base: EnvSpec,
     pub apps: Vec<AppSpec>,
+    pub builds: Vec<BuildSpec>,
+    pub filesystems: BTreeMap<String, FilesystemSpec>,
+    pub swap: Vec<String>,
+    pub users: BTreeMap<String, UserSpec>,
     pub files: BTreeMap<String, String>,
     pub vars: BTreeMap<String, String>,
     pub services: BTreeMap<String, ServiceSpec>,
+    pub enable_units: Vec<String>,
+    pub user_units: Vec<String>,
+}
+
+/// First-class declarative user environment (replaces Home Manager!)
+#[derive(Debug, Clone)]
+pub struct HomeSpec {
+    pub username: String,
+    pub home_dir: String,
+    pub env: Option<EnvSpec>,
+    pub packages: Vec<AppSpec>,
+    pub builds: Vec<BuildSpec>,
+    pub files: BTreeMap<String, String>,
+    pub vars: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +177,7 @@ pub enum Value {
     Shell(ShellSpec),
     Build(BuildSpec),
     System(SystemSpec),
+    Home(HomeSpec),
     Closure {
         params: Vec<String>,
         body: Expr,
@@ -186,12 +253,25 @@ impl fmt::Display for Value {
             Value::Build(b) => write!(f, "Build {{ name = \"{}\", run = cmd \"{}\" }}", b.name, b.run.rendered),
             Value::System(s) => write!(
                 f,
-                "System {{ hostname = \"{}\", base = {}, apps = {} isolated, services = {}, files = {} }}",
+                "System {{ hostname = \"{}\", init = \"{}\", base = {}, apps = {} isolated, builds = {}, users = {}, services = {}, files = {} }}",
                 s.hostname,
+                s.init,
                 Value::Env(s.base.clone()),
                 s.apps.len(),
+                s.builds.len(),
+                s.users.len(),
                 s.services.len(),
                 s.files.len()
+            ),
+            Value::Home(h) => write!(
+                f,
+                "Home {{ username = \"{}\", home_dir = \"{}\", packages = {}, builds = {}, files = {}, vars = {} }}",
+                h.username,
+                h.home_dir,
+                h.packages.len(),
+                h.builds.len(),
+                h.files.len(),
+                h.vars.len()
             ),
             Value::Closure { params, .. } => write!(f, "<fn({})>", params.join(", ")),
             Value::Builtin(name) => write!(f, "<builtin {}>", name),
@@ -218,7 +298,7 @@ impl Evaluator {
     pub fn with_base_dir(base_dir: Option<PathBuf>) -> Self {
         let mut globals = BTreeMap::new();
         for name in [
-            "compose", "isolate", "shell", "build", "system", "map", "len", "toString",
+            "compose", "isolate", "shell", "build", "system", "home", "map", "len", "toString",
         ] {
             globals.insert(name.to_string(), Value::Builtin(name.to_string()));
         }
@@ -738,6 +818,11 @@ impl Evaluator {
                 if let Some(v) = map.get("main") {
                     b.main = Some(value_to_plain_string(v));
                 }
+                if let Some(Value::Record(vr)) = map.get("vars") {
+                    for (k, v) in self.force_record_to_map(vr)? {
+                        b.vars.insert(k, value_to_plain_string(&v));
+                    }
+                }
                 Ok(Value::Build(b))
             }
             (BinaryOp::Merge, Value::System(mut sys), Value::Record(rec)) => {
@@ -745,16 +830,108 @@ impl Evaluator {
                 if let Some(v) = map.get("hostname") {
                     sys.hostname = value_to_plain_string(v);
                 }
+                if let Some(v) = map.get("init") {
+                    sys.init = value_to_plain_string(v);
+                }
+                if let Some(v) = map.get("timezone") {
+                    sys.timezone = Some(value_to_plain_string(v));
+                }
+                if let Some(Value::Record(lr)) = map.get("locale") {
+                    let lm = self.force_record_to_map(lr)?;
+                    sys.locale = Some(parse_locale_spec(&lm, sys.locale.as_ref(), self)?);
+                }
+                if let Some(Value::Record(br)) = map.get("bootloader") {
+                    let bm = self.force_record_to_map(br)?;
+                    sys.bootloader = Some(parse_bootloader_spec(&bm, sys.bootloader.as_ref()));
+                }
+                if let Some(Value::Record(kmr)) = map.get("kernel_modules") {
+                    let km = self.force_record_to_map(kmr)?;
+                    merge_kernel_modules(&mut sys.kernel_modules, &km);
+                }
                 if let Some(Value::Pkg(k)) = map.get("kernel") {
                     sys.kernel = Some(k.clone());
                 }
+                if let Some(fw_val) = map.get("firmware") {
+                    if let Some(fw_env) = parse_firmware_env(fw_val, span)? {
+                        match &mut sys.firmware {
+                            Some(existing) if existing.domain == fw_env.domain => {
+                                existing.packages.extend(fw_env.packages);
+                            }
+                            _ => sys.firmware = Some(fw_env),
+                        }
+                    }
+                }
                 if let Some(Value::Env(e)) = map.get("base") {
                     sys.base = e.clone();
+                }
+                if let Some(Value::List(extra_pkgs)) = map.get("extra_packages") {
+                    for p in extra_pkgs {
+                        if let Value::Pkg(pkg) = p {
+                            if pkg.domain != sys.base.domain {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::EvalError,
+                                    format!(
+                                        "ABI domain mismatch in system.extra_packages: base is {}, package '{}' is {}",
+                                        sys.base.domain, pkg.name, pkg.domain
+                                    ),
+                                    span,
+                                ));
+                            }
+                            sys.base.packages.push(pkg.clone());
+                        }
+                    }
                 }
                 if let Some(Value::List(apps)) = map.get("apps") {
                     for a in apps {
                         if let Value::App(app) = a {
                             sys.apps.push(app.clone());
+                        }
+                    }
+                }
+                if let Some(Value::List(builds)) = map.get("builds") {
+                    for b in builds {
+                        if let Value::Build(bspec) = b {
+                            sys.builds.push(bspec.clone());
+                        }
+                    }
+                }
+                if let Some(Value::Record(fsr)) = map.get("filesystems") {
+                    for (mount_point, fs_val) in self.force_record_to_map(fsr)? {
+                        if let Value::Record(frec) = fs_val {
+                            let fields = self.force_record_to_map(&frec)?;
+                            sys.filesystems
+                                .insert(mount_point, parse_filesystem_spec(&fields));
+                        }
+                    }
+                }
+                if let Some(Value::List(swaps)) = map.get("swap") {
+                    for sw in swaps {
+                        match sw {
+                            Value::Str(s) | Value::Path(s) => {
+                                if !sys.swap.contains(s) {
+                                    sys.swap.push(s.clone());
+                                }
+                            }
+                            Value::Record(sr) => {
+                                let sm = self.force_record_to_map(sr)?;
+                                if let Some(dev) = sm.get("device") {
+                                    let d = value_to_plain_string(dev);
+                                    if !sys.swap.contains(&d) {
+                                        sys.swap.push(d);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(Value::Record(ur)) = map.get("users") {
+                    for (uname, uval) in self.force_record_to_map(ur)? {
+                        if let Value::Record(urec) = uval {
+                            let fields = self.force_record_to_map(&urec)?;
+                            let prev = sys.users.get(&uname).cloned();
+                            sys.users
+                                .insert(uname.clone(), parse_user_spec(&uname, &fields, prev.as_ref()));
                         }
                     }
                 }
@@ -778,7 +955,68 @@ impl Evaluator {
                         }
                     }
                 }
+                if let Some(Value::List(units)) = map.get("enable_units") {
+                    for u in units {
+                        let s = value_to_plain_string(u);
+                        if !sys.enable_units.contains(&s) {
+                            sys.enable_units.push(s);
+                        }
+                    }
+                }
+                if let Some(Value::List(units)) = map.get("user_units") {
+                    for u in units {
+                        let s = value_to_plain_string(u);
+                        if !sys.user_units.contains(&s) {
+                            sys.user_units.push(s);
+                        }
+                    }
+                }
                 Ok(Value::System(sys))
+            }
+            (BinaryOp::Merge, Value::Home(mut home), Value::Record(rec)) => {
+                let map = self.force_record_to_map(&rec)?;
+                if let Some(v) = map.get("username") {
+                    home.username = value_to_plain_string(v);
+                }
+                if let Some(v) = map.get("home_dir") {
+                    home.home_dir = value_to_plain_string(v);
+                }
+                if let Some(Value::Env(e)) = map.get("env") {
+                    home.env = Some(e.clone());
+                }
+                if let Some(Value::List(pkgs)) = map.get("packages") {
+                    for p in pkgs {
+                        match p {
+                            Value::App(a) => home.packages.push(a.clone()),
+                            Value::Pkg(pkg) => home.packages.push(AppSpec {
+                                env: EnvSpec {
+                                    domain: pkg.domain.clone(),
+                                    packages: vec![pkg.clone()],
+                                },
+                                primary_pkg: Some(pkg.name.clone()),
+                            }),
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(Value::List(builds)) = map.get("builds") {
+                    for b in builds {
+                        if let Value::Build(bspec) = b {
+                            home.builds.push(bspec.clone());
+                        }
+                    }
+                }
+                if let Some(Value::Record(fr)) = map.get("files") {
+                    for (k, v) in self.force_record_to_map(fr)? {
+                        home.files.insert(k, value_to_plain_string(&v));
+                    }
+                }
+                if let Some(Value::Record(vr)) = map.get("vars") {
+                    for (k, v) in self.force_record_to_map(vr)? {
+                        home.vars.insert(k, value_to_plain_string(&v));
+                    }
+                }
+                Ok(Value::Home(home))
             }
             (BinaryOp::Eq, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a == b)),
             (BinaryOp::Eq, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a == b)),
@@ -978,6 +1216,12 @@ impl Evaluator {
                 };
                 let src = rec.get("src").map(value_to_plain_string);
                 let main = rec.get("main").map(value_to_plain_string);
+                let mut vars = BTreeMap::new();
+                if let Some(Value::Record(vr)) = rec.get("vars") {
+                    for (k, v) in self.force_record_to_map(vr)? {
+                        vars.insert(k, value_to_plain_string(&v));
+                    }
+                }
                 let run = match rec.get("run") {
                     Some(Value::Cmd(c)) => c.clone(),
                     _ => {
@@ -994,6 +1238,8 @@ impl Evaluator {
                     src,
                     run,
                     main,
+                    vars,
+                    source_dir: self.base_dir.clone(),
                 }))
             }
             "system" => {
@@ -1011,6 +1257,30 @@ impl Evaluator {
                     .get("hostname")
                     .map(value_to_plain_string)
                     .unwrap_or_else(|| "graftos".to_string());
+                let init = rec
+                    .get("init")
+                    .map(value_to_plain_string)
+                    .unwrap_or_else(|| "posix".to_string());
+                let timezone = rec.get("timezone").map(value_to_plain_string);
+                let locale = match rec.get("locale") {
+                    Some(Value::Record(lr)) => {
+                        let lm = self.force_record_to_map(lr)?;
+                        Some(parse_locale_spec(&lm, None, self)?)
+                    }
+                    _ => None,
+                };
+                let bootloader = match rec.get("bootloader") {
+                    Some(Value::Record(br)) => {
+                        let bm = self.force_record_to_map(br)?;
+                        Some(parse_bootloader_spec(&bm, None))
+                    }
+                    _ => None,
+                };
+                let mut kernel_modules = KernelModulesSpec::default();
+                if let Some(Value::Record(kmr)) = rec.get("kernel_modules") {
+                    let km = self.force_record_to_map(kmr)?;
+                    merge_kernel_modules(&mut kernel_modules, &km);
+                }
                 let kernel = match rec.get("kernel") {
                     Some(Value::Pkg(p)) => Some(p.clone()),
                     None => None,
@@ -1022,7 +1292,11 @@ impl Evaluator {
                         ))
                     }
                 };
-                let base = match rec.get("base") {
+                let firmware = match rec.get("firmware") {
+                    Some(v) => parse_firmware_env(v, span)?,
+                    None => None,
+                };
+                let mut base = match rec.get("base") {
                     Some(Value::Env(e)) => e.clone(),
                     Some(other) => {
                         return Err(Diagnostic::new(
@@ -1039,6 +1313,23 @@ impl Evaluator {
                         ))
                     }
                 };
+                if let Some(Value::List(extra_pkgs)) = rec.get("extra_packages") {
+                    for p in extra_pkgs {
+                        if let Value::Pkg(pkg) = p {
+                            if pkg.domain != base.domain {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::EvalError,
+                                    format!(
+                                        "ABI domain mismatch in system.extra_packages: {} vs {}",
+                                        base.domain, pkg.domain
+                                    ),
+                                    span,
+                                ));
+                            }
+                            base.packages.push(pkg.clone());
+                        }
+                    }
+                }
                 let mut apps = Vec::new();
                 if let Some(Value::List(items)) = rec.get("apps") {
                     for it in items {
@@ -1051,6 +1342,54 @@ impl Evaluator {
                                     span,
                                 ))
                             }
+                        }
+                    }
+                }
+                let mut builds = Vec::new();
+                if let Some(Value::List(items)) = rec.get("builds") {
+                    for it in items {
+                        match it {
+                            Value::Build(b) => builds.push(b.clone()),
+                            other => {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::EvalError,
+                                    format!("system.builds item must be Build, got {}", other),
+                                    span,
+                                ))
+                            }
+                        }
+                    }
+                }
+                let mut filesystems = BTreeMap::new();
+                if let Some(Value::Record(fsr)) = rec.get("filesystems") {
+                    for (mp, fval) in self.force_record_to_map(fsr)? {
+                        if let Value::Record(frec) = fval {
+                            let fields = self.force_record_to_map(&frec)?;
+                            filesystems.insert(mp, parse_filesystem_spec(&fields));
+                        }
+                    }
+                }
+                let mut swap = Vec::new();
+                if let Some(Value::List(items)) = rec.get("swap") {
+                    for it in items {
+                        match it {
+                            Value::Str(s) | Value::Path(s) => swap.push(s.clone()),
+                            Value::Record(sr) => {
+                                let sm = self.force_record_to_map(sr)?;
+                                if let Some(dev) = sm.get("device") {
+                                    swap.push(value_to_plain_string(dev));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut users = BTreeMap::new();
+                if let Some(Value::Record(ur)) = rec.get("users") {
+                    for (uname, uval) in self.force_record_to_map(ur)? {
+                        if let Value::Record(urec) = uval {
+                            let fields = self.force_record_to_map(&urec)?;
+                            users.insert(uname.clone(), parse_user_spec(&uname, &fields, None));
                         }
                     }
                 }
@@ -1078,14 +1417,127 @@ impl Evaluator {
                         }
                     }
                 }
+                let mut enable_units = Vec::new();
+                if let Some(Value::List(items)) = rec.get("enable_units") {
+                    for it in items {
+                        enable_units.push(value_to_plain_string(it));
+                    }
+                }
+                let mut user_units = Vec::new();
+                if let Some(Value::List(items)) = rec.get("user_units") {
+                    for it in items {
+                        user_units.push(value_to_plain_string(it));
+                    }
+                }
                 Ok(Value::System(SystemSpec {
                     hostname,
+                    init,
+                    timezone,
+                    locale,
+                    bootloader,
+                    kernel_modules,
                     kernel,
+                    firmware,
                     base,
                     apps,
+                    builds,
+                    filesystems,
+                    swap,
+                    users,
                     files,
                     vars,
                     services,
+                    enable_units,
+                    user_units,
+                }))
+            }
+            "home" => {
+                let rec = match args.into_iter().next() {
+                    Some(Value::Record(r)) => self.force_record_to_map(&r)?,
+                    _ => {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            "home expects a record",
+                            span,
+                        ))
+                    }
+                };
+                let username = rec
+                    .get("username")
+                    .map(value_to_plain_string)
+                    .unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "user".into()));
+                let home_dir = rec
+                    .get("home_dir")
+                    .map(value_to_plain_string)
+                    .unwrap_or_else(|| format!("/home/{}", username));
+                let env = match rec.get("env") {
+                    Some(Value::Env(e)) => Some(e.clone()),
+                    None => None,
+                    Some(other) => {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            format!("home.env must be Env, got {}", other),
+                            span,
+                        ))
+                    }
+                };
+                let mut packages = Vec::new();
+                if let Some(Value::List(items)) = rec.get("packages") {
+                    for it in items {
+                        match it {
+                            Value::App(a) => packages.push(a.clone()),
+                            Value::Pkg(p) => packages.push(AppSpec {
+                                env: EnvSpec {
+                                    domain: p.domain.clone(),
+                                    packages: vec![p.clone()],
+                                },
+                                primary_pkg: Some(p.name.clone()),
+                            }),
+                            other => {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::EvalError,
+                                    format!("home.packages item must be App or Pkg, got {}", other),
+                                    span,
+                                ))
+                            }
+                        }
+                    }
+                }
+                let mut builds = Vec::new();
+                if let Some(Value::List(items)) = rec.get("builds") {
+                    for it in items {
+                        match it {
+                            Value::Build(b) => builds.push(b.clone()),
+                            other => {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::EvalError,
+                                    format!("home.builds item must be Build, got {}", other),
+                                    span,
+                                ))
+                            }
+                        }
+                    }
+                }
+                let mut files = BTreeMap::new();
+                if let Some(Value::Record(fr)) = rec.get("files") {
+                    for (k, v) in self.force_record_to_map(fr)? {
+                        files.insert(k, value_to_plain_string(&v));
+                    }
+                }
+                let mut vars = BTreeMap::new();
+                if let Some(Value::Record(vr)) = rec.get("vars") {
+                    for (k, v) in self.force_record_to_map(vr)? {
+                        vars.insert(k, value_to_plain_string(&v));
+                    }
+                }
+                Ok(Value::Home(HomeSpec {
+                    username,
+                    home_dir,
+                    env,
+                    packages,
+                    builds,
+                    files,
+                    vars,
                 }))
             }
             "map" => {
@@ -1167,6 +1619,201 @@ fn parse_service_spec(
         restart,
         after,
         enabled,
+    }
+}
+
+fn parse_filesystem_spec(fields: &BTreeMap<String, Value>) -> FilesystemSpec {
+    let device = fields
+        .get("device")
+        .map(value_to_plain_string)
+        .unwrap_or_default();
+    let fs_type = fields
+        .get("fsType")
+        .or_else(|| fields.get("fs_type"))
+        .map(value_to_plain_string)
+        .unwrap_or_else(|| "auto".to_string());
+    let options = match fields.get("options") {
+        Some(Value::List(items)) => items.iter().map(value_to_plain_string).collect(),
+        _ => Vec::new(),
+    };
+    FilesystemSpec {
+        device,
+        fs_type,
+        options,
+    }
+}
+
+fn parse_user_spec(
+    name: &str,
+    fields: &BTreeMap<String, Value>,
+    base: Option<&UserSpec>,
+) -> UserSpec {
+    let uid = match fields.get("uid") {
+        Some(Value::Int(n)) if *n >= 0 => Some(*n as u32),
+        _ => base.and_then(|b| b.uid),
+    };
+    let description = fields
+        .get("description")
+        .map(value_to_plain_string)
+        .or_else(|| base.map(|b| b.description.clone()))
+        .unwrap_or_else(|| name.to_string());
+    let home = fields
+        .get("home")
+        .map(value_to_plain_string)
+        .or_else(|| base.map(|b| b.home.clone()))
+        .unwrap_or_else(|| format!("/home/{}", name));
+    let shell = fields
+        .get("shell")
+        .map(value_to_plain_string)
+        .or_else(|| base.map(|b| b.shell.clone()))
+        .unwrap_or_else(|| "/bin/bash".to_string());
+    let groups = match fields.get("groups").or_else(|| fields.get("extraGroups")) {
+        Some(Value::List(items)) => items.iter().map(value_to_plain_string).collect(),
+        _ => base.map(|b| b.groups.clone()).unwrap_or_default(),
+    };
+    let password_hash = fields
+        .get("password_hash")
+        .map(value_to_plain_string)
+        .or_else(|| base.and_then(|b| b.password_hash.clone()));
+    let is_normal_user = match fields
+        .get("is_normal_user")
+        .or_else(|| fields.get("isNormalUser"))
+    {
+        Some(Value::Bool(b)) => *b,
+        _ => base.map(|b| b.is_normal_user).unwrap_or(true),
+    };
+    UserSpec {
+        name: name.to_string(),
+        uid,
+        description,
+        home,
+        shell,
+        groups,
+        password_hash,
+        is_normal_user,
+    }
+}
+
+fn parse_bootloader_spec(
+    fields: &BTreeMap<String, Value>,
+    base: Option<&BootloaderSpec>,
+) -> BootloaderSpec {
+    let kind = fields
+        .get("kind")
+        .or_else(|| fields.get("type"))
+        .map(value_to_plain_string)
+        .or_else(|| base.map(|b| b.kind.clone()))
+        .unwrap_or_else(|| "systemd-boot".to_string());
+    let efi_can_touch_variables = match fields.get("efi_can_touch_variables") {
+        Some(Value::Bool(b)) => *b,
+        _ => base.map(|b| b.efi_can_touch_variables).unwrap_or(true),
+    };
+    let mut kernel_params = base.map(|b| b.kernel_params.clone()).unwrap_or_default();
+    if let Some(Value::List(items)) = fields.get("kernel_params") {
+        for it in items {
+            let s = value_to_plain_string(it);
+            if !kernel_params.contains(&s) {
+                kernel_params.push(s);
+            }
+        }
+    }
+    let timeout = match fields.get("timeout") {
+        Some(Value::Int(n)) if *n >= 0 => *n as u32,
+        _ => base.map(|b| b.timeout).unwrap_or(5),
+    };
+    BootloaderSpec {
+        kind,
+        efi_can_touch_variables,
+        kernel_params,
+        timeout,
+    }
+}
+
+fn parse_locale_spec(
+    fields: &BTreeMap<String, Value>,
+    base: Option<&LocaleSpec>,
+    eval: &Evaluator,
+) -> Result<LocaleSpec, Diagnostic> {
+    let default = fields
+        .get("default")
+        .map(value_to_plain_string)
+        .or_else(|| base.map(|b| b.default.clone()))
+        .unwrap_or_else(|| "en_US.UTF-8".to_string());
+    let mut extra = base.map(|b| b.extra.clone()).unwrap_or_default();
+    if let Some(Value::Record(er)) = fields.get("extra") {
+        for (k, v) in eval.force_record_to_map(er)? {
+            extra.insert(k, value_to_plain_string(&v));
+        }
+    }
+    Ok(LocaleSpec { default, extra })
+}
+
+fn merge_kernel_modules(dst: &mut KernelModulesSpec, fields: &BTreeMap<String, Value>) {
+    if let Some(Value::List(items)) = fields.get("initrd") {
+        for it in items {
+            let s = value_to_plain_string(it);
+            if !dst.initrd.contains(&s) {
+                dst.initrd.push(s);
+            }
+        }
+    }
+    if let Some(Value::List(items)) = fields.get("boot") {
+        for it in items {
+            let s = value_to_plain_string(it);
+            if !dst.boot.contains(&s) {
+                dst.boot.push(s);
+            }
+        }
+    }
+}
+
+fn parse_firmware_env(val: &Value, span: Span) -> Result<Option<EnvSpec>, Diagnostic> {
+    match val {
+        Value::Env(e) => Ok(Some(e.clone())),
+        Value::List(items) => {
+            if items.is_empty() {
+                return Ok(None);
+            }
+            let mut pkgs = Vec::new();
+            let mut domain: Option<AbiDomain> = None;
+            for item in items {
+                match item {
+                    Value::Pkg(p) => {
+                        if let Some(d) = &domain {
+                            if d != &p.domain {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::EvalError,
+                                    format!(
+                                        "ABI domain mismatch in system.firmware: {} vs {}",
+                                        d, p.domain
+                                    ),
+                                    span,
+                                ));
+                            }
+                        } else {
+                            domain = Some(p.domain.clone());
+                        }
+                        pkgs.push(p.clone());
+                    }
+                    other => {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            format!("system.firmware list item must be Pkg, got {}", other),
+                            span,
+                        ));
+                    }
+                }
+            }
+            Ok(domain.map(|d| EnvSpec {
+                domain: d,
+                packages: pkgs,
+            }))
+        }
+        other => Err(Diagnostic::new(
+            DiagnosticKind::EvalError,
+            format!("system.firmware must be Env or List<Pkg>, got {}", other),
+            span,
+        )),
     }
 }
 

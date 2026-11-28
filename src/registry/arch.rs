@@ -31,7 +31,13 @@ pub fn load_arch_index(
         ARCH_MIRROR.to_string()
     };
 
-    for repo in ["core", "extra"] {
+    let repos: &[&str] = if domain.arch == "x86_64" {
+        &["core", "extra", "multilib"]
+    } else {
+        &["core", "extra"]
+    };
+
+    for &repo in repos {
         let db_url = format!("{}/{}/os/{}/{}.db", base_mirror, repo, domain.arch, repo);
         let cache_file = cache_dir
             .join("indices")
@@ -42,18 +48,26 @@ pub fn load_arch_index(
                 .map_err(|e| format!("failed reading cached Arch db: {}", e))?
         } else {
             eprintln!("  [fetch] {}", db_url);
-            let resp = ureq::get(&db_url)
-                .call()
-                .map_err(|e| format!("HTTP error fetching {}: {}", db_url, e))?;
-            let mut buf = Vec::new();
-            resp.into_reader()
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("error reading Arch .db: {}", e))?;
-            if let Some(parent) = cache_file.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("mkdir cache dir: {}", e))?;
+            match ureq::get(&db_url).call() {
+                Ok(resp) => {
+                    let mut buf = Vec::new();
+                    resp.into_reader()
+                        .read_to_end(&mut buf)
+                        .map_err(|e| format!("error reading Arch .db: {}", e))?;
+                    if let Some(parent) = cache_file.parent() {
+                        fs::create_dir_all(parent).map_err(|e| format!("mkdir cache dir: {}", e))?;
+                    }
+                    let _ = fs::write(&cache_file, &buf);
+                    buf
+                }
+                Err(e) if repo == "multilib" => {
+                    eprintln!("  [skip] optional Arch repo {} ({})", repo, e);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(format!("HTTP error fetching {}: {}", db_url, e));
+                }
             }
-            let _ = fs::write(&cache_file, &buf);
-            buf
         };
 
         let tar_bytes = decompress_auto(&db_bytes)?;

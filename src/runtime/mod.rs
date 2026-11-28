@@ -27,16 +27,28 @@ impl IsolationBackend {
 
 /// Probe which zero-patch FHS isolation backend is available on this host kernel.
 pub fn detect_backend() -> IsolationBackend {
-    if command_succeeds("bwrap", &["--ro-bind", "/", "/", "--", "/bin/true"]) {
+    if command_succeeds("bwrap", &["--ro-bind", "/", "/", "--", "/bin/sh", "-c", "true"]) {
         return IsolationBackend::Bubblewrap;
     }
     if command_succeeds(
         "unshare",
-        &["--user", "--map-root-user", "--mount", "--", "/bin/true"],
+        &["--user", "--map-root-user", "--mount", "--", "/bin/sh", "-c", "true"],
     ) {
         return IsolationBackend::UnshareChroot;
     }
     IsolationBackend::DirectLoader
+}
+
+pub fn find_host_binary(bin: &str) -> PathBuf {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(bin);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from(bin)
 }
 
 fn command_succeeds(bin: &str, args: &[&str]) -> bool {
@@ -397,7 +409,7 @@ pub fn exec_in_rootfs(
                     .display()
             );
 
-            let mut cmd = Command::new("unshare");
+            let mut cmd = Command::new(find_host_binary("unshare"));
             cmd.arg("--user")
                 .arg("--map-root-user")
                 .arg("--mount")
@@ -409,6 +421,10 @@ pub fn exec_in_rootfs(
 
             cmd.env_clear()
                 .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                .env(
+                    "LD_LIBRARY_PATH",
+                    "/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/usr/lib64:/lib64:/usr/lib:/lib",
+                )
                 .env("HOME", "/tmp")
                 .env("GRAFT_ENV", "1");
             if let Ok(term) = std::env::var("TERM") {

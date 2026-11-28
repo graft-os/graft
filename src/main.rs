@@ -1,5 +1,6 @@
 use clap::{Parser as ClapParser, Subcommand};
 use graft::builder;
+use graft::home::HomeManager;
 use graft::lang;
 use graft::lang::eval::{EnvSpec, PkgRef, ShellSpec, Value};
 use graft::lang::types::{default_arch, AbiDomain};
@@ -137,6 +138,17 @@ enum Commands {
         #[command(subcommand)]
         action: ProfileAction,
     },
+    /// Declarative Home Manager (`home { username, packages, builds, files, vars }`)
+    Home {
+        #[command(subcommand)]
+        action: HomeAction,
+    },
+    /// Garbage-collect unreferenced packages, envs, builds, and CAS objects
+    Gc {
+        /// Preview what would be deleted without removing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Inspect the local Content-Addressed Store
     Store,
     /// Internal entrypoint used by `isolate(...)` shim wrappers
@@ -155,6 +167,26 @@ enum ProfileAction {
     List,
     /// Atomically roll back to a previous profile generation
     Rollback { id: Option<u64> },
+}
+
+#[derive(Subcommand)]
+enum HomeAction {
+    /// Build and atomically switch to a declarative `home { ... }` generation
+    Switch {
+        file: PathBuf,
+        /// Target Home binding name (defaults to `default` or first Home)
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Evaluate and build without modifying `$HOME` symlinks
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List declarative home generations
+    Generations,
+    /// Atomically roll back to a previous home generation
+    Rollback { id: Option<u64> },
+    /// Show binary, dotfile, and env var diffs between two home generations
+    Diff { from: u64, to: u64 },
 }
 
 fn main() -> ExitCode {
@@ -453,6 +485,137 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     println!("Rolled back profile to generation #{}.", gen);
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Home { action } => {
+            let store = Store::open(Store::default_root())?;
+            let hm = HomeManager::open(&store)?;
+            match action {
+                HomeAction::Switch {
+                    file,
+                    target,
+                    dry_run,
+                } => {
+                    let src = read_source(&file)?;
+                    let filename = file.display().to_string();
+                    let (_, output) = lang::check_and_eval_file(&src, &file)
+                        .map_err(|d| d.render(&filename, &src))?;
+                    let val = if let Some(ref t) = target {
+                        output
+                            .bindings
+                            .get(t)
+                            .cloned()
+                            .ok_or_else(|| format!("binding '{}' not found in {}", t, filename))?
+                    } else if let Some(v) = output.bindings.get("default") {
+                        v.clone()
+                    } else {
+                        output
+                            .bindings
+                            .values()
+                            .find(|v| matches!(v, Value::Home(_)))
+                            .cloned()
+                            .ok_or_else(|| format!("no `home {{ ... }}` binding found in {}", filename))?
+                    };
+                    let spec = match val {
+                        Value::Home(h) => h,
+                        other => return Err(format!("expected Home, found {}", other)),
+                    };
+                    let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
+                    let res = hm.switch(&spec, &store, base_dir, dry_run)?;
+                    println!(
+                        "{} Home Generation #{} ({})",
+                        if res.dry_run { "DRY-RUN" } else { "SWITCHED ->" },
+                        res.manifest.generation,
+                        res.manifest.username
+                    );
+                    println!("  Home dir   : {}", res.manifest.home_dir);
+                    println!("  Bins       : {} executable(s)", res.manifest.bins.len());
+                    println!("  Files      : {} managed dotfile(s)", res.manifest.managed_files.len());
+                    println!("  Env vars   : {}", res.manifest.vars.len());
+                    if !res.backed_up_files.is_empty() {
+                        println!("  Backed up  : {:?}", res.backed_up_files);
+                    }
+                    println!("  Shell init : source \"{}/env.sh\"", hm.current_link().display());
+                }
+                HomeAction::Generations => {
+                    let cur = hm.current_generation();
+                    let gens = hm.list_generations();
+                    if gens.is_empty() {
+                        println!("No home generations yet. Run `graft home switch <home.graft>`.");
+                    } else {
+                        for m in gens {
+                            let mark = if cur == Some(m.generation) { "*" } else { " " };
+                            println!(
+                                "{} #{:<3} user={:<12} bins={:<3} files={:<3} vars={}",
+                                mark,
+                                m.generation,
+                                m.username,
+                                m.bins.len(),
+                                m.managed_files.len(),
+                                m.vars.len()
+                            );
+                        }
+                    }
+                }
+                HomeAction::Rollback { id } => {
+                    let gen = hm.rollback(id)?;
+                    println!("Rolled back home configuration to generation #{}.", gen);
+                }
+                HomeAction::Diff { from, to } => {
+                    print!("{}", hm.render_diff(from, to)?);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Gc { dry_run } => {
+            let store = Store::open(Store::default_root())?;
+            let profile = ProfileManager::open(&store)?;
+            let hm = HomeManager::open(&store)?;
+
+            let mut live_pkgs = std::collections::BTreeSet::new();
+            let mut live_envs = std::collections::BTreeSet::new();
+            let mut live_builds = std::collections::BTreeSet::new();
+
+            // Roots from user profile generations
+            for pm in profile.list_generations() {
+                for entry in pm.installed.values() {
+                    live_envs.insert(entry.source_hash.clone());
+                    live_pkgs.insert(format!("self-{}", &entry.source_hash[..entry.source_hash.len().min(24)]));
+                }
+            }
+            // Roots from declarative home generations
+            hm.collect_live_roots(&mut live_pkgs, &mut live_envs, &mut live_builds);
+
+            // Roots from `~/.graft-os/generations/*/graft.lock` if present
+            if let Ok(home) = std::env::var("HOME") {
+                let os_gens = PathBuf::from(home).join(".graft-os/generations");
+                if let Ok(rd) = fs::read_dir(&os_gens) {
+                    for entry in rd.flatten() {
+                        let lf_path = entry.path().join("graft.lock");
+                        if let Ok(lf) = Lockfile::load(&lf_path) {
+                            for env in lf.environments.values() {
+                                for p in &env.packages {
+                                    live_pkgs.insert(p.sha256.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let rep = store.gc(&live_pkgs, &live_envs, &live_builds, dry_run)?;
+            println!(
+                "{} Graft CAS Garbage Collection:",
+                if dry_run { "[DRY-RUN]" } else { "COMPLETED" }
+            );
+            println!("  Removed envs     : {}", rep.removed_envs);
+            println!("  Removed builds   : {}", rep.removed_builds);
+            println!("  Removed packages : {}", rep.removed_packages);
+            println!(
+                "  Removed objects  : {} ({:.2} MB reclaimed)",
+                rep.removed_objects,
+                rep.reclaimed_bytes as f64 / (1024.0 * 1024.0)
+            );
             Ok(ExitCode::SUCCESS)
         }
         Commands::Store => {
@@ -1857,6 +2020,113 @@ oniguruma
                 assert_eq!(args, vec!["--version"]);
             }
             _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn test_extended_nixos_replacement_system_and_home_specs() {
+        let src = r#"
+            import debian from registry.debian { release = "trixie", arch = "x86_64" }
+            import arch from registry.arch { release = "latest", arch = "x86_64" }
+
+            let myTool = build {
+                name = "mytool",
+                toolchain = compose debian.{ bash, coreutils },
+                run = cmd "mkdir -p $OUT/bin && echo hi > $OUT/bin/mytool",
+                vars = { CC = "gcc" },
+            }
+
+            let base = system {
+                hostname = "nixos",
+                init = "systemd",
+                timezone = "Asia/Seoul",
+                locale = {
+                    default = "en_US.UTF-8",
+                    extra = { LC_TIME = "ko_KR.UTF-8" },
+                },
+                bootloader = {
+                    kind = "systemd-boot",
+                    efi_can_touch_variables = true,
+                    kernel_params = ["quiet"],
+                },
+                kernel_modules = {
+                    initrd = ["nvme", "btrfs"],
+                    boot = ["kvm-amd"],
+                },
+                kernel = debian.linux-image-amd64,
+                firmware = compose debian.{ amd64-microcode, firmware-linux-nonfree },
+                base = compose debian.{ systemd, bash, coreutils },
+                filesystems = {
+                    "/" = { device = "/dev/disk/by-uuid/1111", fsType = "btrfs", options = ["subvol=@"] },
+                    "/boot" = { device = "/dev/disk/by-uuid/2222", fsType = "vfat", options = ["fmask=0077"] },
+                },
+                swap = [ "/dev/disk/by-uuid/3333" ],
+                users = {
+                    jihoo = {
+                        uid = 1000,
+                        description = "jihoo",
+                        groups = ["wheel", "networkmanager"],
+                    },
+                },
+                enable_units = ["NetworkManager.service"],
+                user_units = ["pipewire.service"],
+            }
+
+            let merged = base & {
+                extra_packages = debian.{ vim, git },
+                builds = [ myTool ],
+                apps = [ isolate arch.ghostty ],
+                enable_units = ["gdm.service"],
+            }
+
+            let myHome = home {
+                username = "jihoo",
+                home_dir = "/tmp/graft-home-test",
+                packages = [ isolate arch.ripgrep ],
+                builds = [ myTool ],
+                files = {
+                    ".gitconfig" = "[user]\n\tname = jihoo\n",
+                },
+                vars = {
+                    EDITOR = "nvim",
+                },
+            }
+        "#;
+
+        let (types, eval) = lang::check_and_eval(src).expect("extended system+home must eval");
+        assert_eq!(types.get("merged"), Some(&Type::System));
+        assert_eq!(types.get("myHome"), Some(&Type::Home));
+
+        match eval.bindings.get("merged") {
+            Some(Value::System(s)) => {
+                assert_eq!(s.init, "systemd");
+                assert_eq!(s.timezone.as_deref(), Some("Asia/Seoul"));
+                assert_eq!(s.locale.as_ref().unwrap().default, "en_US.UTF-8");
+                assert_eq!(s.locale.as_ref().unwrap().extra["LC_TIME"], "ko_KR.UTF-8");
+                assert_eq!(s.bootloader.as_ref().unwrap().kind, "systemd-boot");
+                assert_eq!(s.kernel_modules.initrd, vec!["nvme", "btrfs"]);
+                assert_eq!(s.kernel_modules.boot, vec!["kvm-amd"]);
+                assert_eq!(s.base.packages.len(), 5); // systemd, bash, coreutils + vim, git
+                assert_eq!(s.builds.len(), 1);
+                assert_eq!(s.apps.len(), 1);
+                assert_eq!(s.filesystems.len(), 2);
+                assert_eq!(s.swap, vec!["/dev/disk/by-uuid/3333"]);
+                assert_eq!(s.users["jihoo"].uid, Some(1000));
+                assert_eq!(s.enable_units, vec!["NetworkManager.service", "gdm.service"]);
+                assert_eq!(s.user_units, vec!["pipewire.service"]);
+            }
+            other => panic!("expected System, got {:?}", other),
+        }
+
+        match eval.bindings.get("myHome") {
+            Some(Value::Home(h)) => {
+                assert_eq!(h.username, "jihoo");
+                assert_eq!(h.packages.len(), 1);
+                assert_eq!(h.builds.len(), 1);
+                assert_eq!(h.files[".gitconfig"], "[user]\n\tname = jihoo\n");
+                assert_eq!(h.vars["EDITOR"], "nvim");
+            }
+            other => panic!("expected Home, got {:?}", other),
         }
     }
 }

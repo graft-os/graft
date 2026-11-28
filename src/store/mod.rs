@@ -33,6 +33,15 @@ pub struct StoreStats {
     pub objects_bytes: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct GcReport {
+    pub removed_envs: usize,
+    pub removed_builds: usize,
+    pub removed_packages: usize,
+    pub removed_objects: usize,
+    pub reclaimed_bytes: u64,
+}
+
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self, String> {
         for sub in ["objects", "packages", "envs", "builds", "indices"] {
@@ -339,6 +348,8 @@ impl Store {
             .entries()
             .map_err(|e| format!("tar read error: {}", e))?;
 
+        let mut special_modes: BTreeMap<String, u32> = BTreeMap::new();
+
         for entry_res in entries {
             let mut entry = entry_res.map_err(|e| format!("tar entry error: {}", e))?;
             let raw_path = entry
@@ -368,7 +379,11 @@ impl Store {
 
             let target_path = dest_dir.join(&rel_path);
             let entry_type = entry.header().entry_type();
-            let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
+            let raw_mode = entry.header().mode().unwrap_or(0o644) & 0o7777;
+            if (raw_mode & 0o7000) != 0 {
+                special_modes.insert(rel_path.to_string_lossy().to_string(), raw_mode);
+            }
+            let mode = raw_mode & 0o777;
 
             match entry_type {
                 EntryType::Directory => {
@@ -426,7 +441,27 @@ impl Store {
                 _ => {}
             }
         }
+        if !special_modes.is_empty() {
+            let modes_path = dest_dir.join(".graft-modes.json");
+            let mut merged: BTreeMap<String, u32> = fs::read_to_string(&modes_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            merged.extend(special_modes);
+            if let Ok(json) = serde_json::to_string_pretty(&merged) {
+                let _ = fs::write(&modes_path, json + "\n");
+            }
+        }
         Ok(())
+    }
+
+    /// Reads any recorded special permission bits (`0o7000`: setuid/setgid/sticky) for an unpacked CAS package.
+    pub fn load_package_special_modes(&self, pkg_sha256: &str) -> BTreeMap<String, u32> {
+        let p = self.package_dir(pkg_sha256).join(".graft-modes.json");
+        fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
     }
 
     fn store_object(&self, bytes: &[u8], mode: u32) -> Result<PathBuf, String> {
@@ -467,6 +502,7 @@ impl Store {
         let marker = env_dir.join(".graft-complete");
 
         if marker.exists() {
+            ensure_fhs_compat_symlinks(&rootfs);
             return Ok((env_hash, rootfs));
         }
 
@@ -497,19 +533,7 @@ impl Store {
             link_tree(&pkg_dir, &rootfs)?;
         }
 
-        // Wire up core busybox applets when busybox is installed without running post-install scripts
-        if rootfs.join("bin/busybox").exists() {
-            for applet in [
-                "sh", "ash", "env", "ls", "cat", "echo", "mkdir", "rm", "cp", "mv", "grep",
-                "sed", "awk", "tr", "uname", "pwd", "head", "tail", "wc", "sort", "uniq",
-                "chmod", "touch", "dirname", "basename",
-            ] {
-                let link_path = rootfs.join("bin").join(applet);
-                if link_path.symlink_metadata().is_err() {
-                    let _ = symlink("busybox", &link_path);
-                }
-            }
-        }
+        ensure_fhs_compat_symlinks(&rootfs);
 
         let etc_passwd = rootfs.join("etc/passwd");
         if !etc_passwd.exists() {
@@ -554,6 +578,150 @@ impl Store {
             objects_bytes,
         }
     }
+
+    /// Garbage-collects unreferenced `envs/`, `builds/`, `packages/`, and orphaned CAS blobs in `objects/`.
+    /// `live_pkg_shas`, `live_env_hashes`, and `live_build_hashes` specify the root set to preserve.
+    pub fn gc(
+        &self,
+        live_pkg_shas: &std::collections::BTreeSet<String>,
+        live_env_hashes: &std::collections::BTreeSet<String>,
+        live_build_hashes: &std::collections::BTreeSet<String>,
+        dry_run: bool,
+    ) -> Result<GcReport, String> {
+        use std::os::unix::fs::MetadataExt;
+        let mut report = GcReport::default();
+
+        // 1. Remove unreferenced materialized FHS envs
+        if let Ok(rd) = fs::read_dir(self.root.join("envs")) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || live_env_hashes.contains(&name) {
+                    continue;
+                }
+                report.removed_envs += 1;
+                if !dry_run {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+
+        // 2. Remove unreferenced custom builds
+        if let Ok(rd) = fs::read_dir(self.root.join("builds")) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || live_build_hashes.contains(&name) {
+                    continue;
+                }
+                report.removed_builds += 1;
+                if !dry_run {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+
+        // 3. Remove unreferenced unpacked packages
+        if let Ok(rd) = fs::read_dir(self.root.join("packages")) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || live_pkg_shas.contains(&name) {
+                    continue;
+                }
+                report.removed_packages += 1;
+                if !dry_run {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+
+        // 4. Remove orphaned CAS objects whose hardlink count dropped to 1 (only in objects/)
+        if let Ok(shards) = fs::read_dir(self.root.join("objects")) {
+            for shard in shards.flatten() {
+                if let Ok(objs) = fs::read_dir(shard.path()) {
+                    for obj in objs.flatten() {
+                        if let Ok(meta) = obj.metadata() {
+                            if meta.is_file() && meta.nlink() <= 1 {
+                                report.removed_objects += 1;
+                                report.reclaimed_bytes += meta.len();
+                                if !dry_run {
+                                    let _ = fs::remove_file(obj.path());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+fn ensure_fhs_compat_symlinks(rootfs: &Path) {
+    if rootfs.join("bin/busybox").exists() {
+        for applet in [
+            "sh", "ash", "env", "ls", "cat", "echo", "mkdir", "rm", "cp", "mv", "grep",
+            "sed", "awk", "tr", "uname", "pwd", "head", "tail", "wc", "sort", "uniq",
+            "chmod", "touch", "dirname", "basename",
+        ] {
+            let link_path = rootfs.join("bin").join(applet);
+            if link_path.symlink_metadata().is_err() {
+                let _ = symlink("busybox", &link_path);
+            }
+        }
+    }
+
+    let bin_sh = rootfs.join("bin/sh");
+    if bin_sh.symlink_metadata().is_err() {
+        for (check_rel, target) in [
+            ("usr/bin/dash", "/usr/bin/dash"),
+            ("bin/dash", "/bin/dash"),
+            ("usr/bin/bash", "/usr/bin/bash"),
+            ("bin/bash", "/bin/bash"),
+            ("usr/bin/busybox", "/usr/bin/busybox"),
+            ("bin/busybox", "/bin/busybox"),
+        ] {
+            if rootfs.join(check_rel).symlink_metadata().is_ok() {
+                let _ = symlink(target, &bin_sh);
+                break;
+            }
+        }
+    }
+
+    let ld_dst = rootfs.join("lib64/ld-linux-x86-64.so.2");
+    if ld_dst.symlink_metadata().is_err() {
+        for cand in [
+            "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            "usr/lib64/ld-linux-x86-64.so.2",
+        ] {
+            if rootfs.join(cand).symlink_metadata().is_ok() {
+                let _ = symlink(format!("/{}", cand), &ld_dst);
+                break;
+            }
+        }
+    }
+
+    // Debian Trixie usrmerge compatibility: `libc.so` linker script references `/lib/<arch>-linux-gnu/libc.so.6`
+    for multiarch in ["x86_64-linux-gnu", "aarch64-linux-gnu"] {
+        let usr_ma = rootfs.join("usr/lib").join(multiarch);
+        let lib_ma = rootfs.join("lib").join(multiarch);
+        if usr_ma.exists() && lib_ma.symlink_metadata().is_err() {
+            let _ = symlink(format!("/usr/lib/{}", multiarch), &lib_ma);
+        }
+    }
+
+    let py3 = rootfs.join("usr/bin/python3");
+    if py3.symlink_metadata().is_err() {
+        if let Ok(rd) = fs::read_dir(rootfs.join("usr/bin")) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("python3.") && !name.ends_with("-config") {
+                    let _ = symlink(&name, &py3);
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn count_entries(dir: &Path) -> usize {
@@ -572,7 +740,7 @@ fn link_tree(src: &Path, dst: &Path) -> Result<(), String> {
     for entry_res in entries {
         let entry = entry_res.map_err(|e| format!("dir entry error: {}", e))?;
         let fname = entry.file_name();
-        if fname == ".graft-complete" {
+        if fname == ".graft-complete" || fname == ".graft-modes.json" {
             continue;
         }
         let src_path = entry.path();

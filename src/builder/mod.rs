@@ -29,9 +29,10 @@ pub fn run_build(
     let (tc_hash, tc_rootfs) =
         store.materialize_fhs_env(&toolchain_locked.domain, &toolchain_locked.packages)?;
 
-    // Resolve and hash optional `src` path
+    // Resolve and hash optional `src` path (prefer the defining module's `source_dir`!)
+    let effective_base = spec.source_dir.as_deref().unwrap_or(base_dir);
     let (src_abs, src_hash) = if let Some(ref rel) = spec.src {
-        let p = base_dir.join(rel);
+        let p = effective_base.join(rel);
         if !p.exists() {
             return Err(format!("build.src '{}' does not exist", p.display()));
         }
@@ -43,7 +44,7 @@ pub fn run_build(
 
     // Deterministic input build hash
     let mut hasher = Sha256::new();
-    hasher.update(b"GRAFT-BUILD-V1\n");
+    hasher.update(b"GRAFT-BUILD-V2\n");
     hasher.update(spec.name.as_bytes());
     hasher.update(b"\n");
     hasher.update(tc_hash.as_bytes());
@@ -51,6 +52,12 @@ pub fn run_build(
     hasher.update(src_hash.as_bytes());
     hasher.update(b"\n");
     hasher.update(spec.run.rendered.as_bytes());
+    for (k, v) in &spec.vars {
+        hasher.update(b"\nVAR:");
+        hasher.update(k.as_bytes());
+        hasher.update(b"=");
+        hasher.update(v.as_bytes());
+    }
     let input_hash = hex::encode(hasher.finalize())[..24].to_string();
 
     let build_root = store.root.join("builds").join(&input_hash);
@@ -92,23 +99,7 @@ pub fn run_build(
         }
     }
 
-    let mut vars = BTreeMap::new();
-    vars.insert("OUT".to_string(), tmp_out.display().to_string());
-    vars.insert(
-        "SRC".to_string(),
-        if let Some(ref src_path) = src_abs {
-            if src_path.is_dir() {
-                tmp_work.join("src").display().to_string()
-            } else {
-                tmp_work
-                    .join(src_path.file_name().unwrap())
-                    .display()
-                    .to_string()
-            }
-        } else {
-            tmp_work.display().to_string()
-        },
-    );
+    let mut vars = spec.vars.clone();
     vars.insert("GRAFT_BUILD_NAME".to_string(), spec.name.clone());
 
     let backend = force_backend.unwrap_or_else(runtime::detect_backend);
@@ -120,21 +111,76 @@ pub fn run_build(
     );
     eprintln!("    cmd: {}", spec.run.rendered);
 
-    // Note: in bwrap mode /work is host cwd; to make $OUT and $SRC accessible cleanly across
-    // all backends, use DirectLoader when running host-path staging or bind-mount in bwrap.
-    let status = runtime::exec_in_rootfs(
-        &tc_rootfs,
-        "sh",
-        &["-eu".to_string(), "-c".to_string(), spec.run.rendered.clone()],
-        &vars,
-        None,
-        Some(if backend == IsolationBackend::DirectLoader {
-            IsolationBackend::DirectLoader
-        } else {
-            // DirectLoader guarantees host $OUT / $SRC paths match seamlessly without extra mount rules
-            IsolationBackend::DirectLoader
-        }),
-    )?;
+    let status = match backend {
+        IsolationBackend::Bubblewrap => {
+            let src_in_sandbox = if let Some(ref src_path) = src_abs {
+                if src_path.is_dir() {
+                    "/work/src".to_string()
+                } else {
+                    format!("/work/{}", src_path.file_name().unwrap().to_string_lossy())
+                }
+            } else {
+                "/work".to_string()
+            };
+            vars.insert("OUT".to_string(), "/out".to_string());
+            vars.insert("SRC".to_string(), src_in_sandbox);
+            run_bwrap_build(&tc_rootfs, &tmp_work, &tmp_out, &spec.run.rendered, &vars)?
+        }
+        IsolationBackend::UnshareChroot => {
+            // Hardlink tc_rootfs into tmp_root/sandbox (near-zero copy!) so unshare --root has full FHS `/usr/include`, `/usr/lib`, `/work`, `/out`!
+            let sandbox_root = tmp_root.join("sandbox");
+            hardlink_dir_recursive(&tc_rootfs, &sandbox_root)?;
+            let sb_work = sandbox_root.join("work");
+            let sb_out = sandbox_root.join("out");
+            let _ = fs::remove_dir_all(&sb_work);
+            let _ = fs::remove_dir_all(&sb_out);
+            fs::rename(&tmp_work, &sb_work).map_err(|e| format!("stage /work: {}", e))?;
+            fs::rename(&tmp_out, &sb_out).map_err(|e| format!("stage /out: {}", e))?;
+
+            let src_in_sandbox = if let Some(ref src_path) = src_abs {
+                if src_path.is_dir() {
+                    "/work/src".to_string()
+                } else {
+                    format!("/work/{}", src_path.file_name().unwrap().to_string_lossy())
+                }
+            } else {
+                "/work".to_string()
+            };
+            vars.insert("OUT".to_string(), "/out".to_string());
+            vars.insert("SRC".to_string(), src_in_sandbox);
+
+            let st = run_unshare_build(&sandbox_root, &spec.run.rendered, &vars)?;
+            // Move build outputs back to `tmp_out` so commit logic is identical across backends
+            fs::rename(&sb_out, &tmp_out).map_err(|e| format!("retrieve /out: {}", e))?;
+            st
+        }
+        IsolationBackend::DirectLoader => {
+            vars.insert("OUT".to_string(), tmp_out.display().to_string());
+            vars.insert(
+                "SRC".to_string(),
+                if let Some(ref src_path) = src_abs {
+                    if src_path.is_dir() {
+                        tmp_work.join("src").display().to_string()
+                    } else {
+                        tmp_work
+                            .join(src_path.file_name().unwrap())
+                            .display()
+                            .to_string()
+                    }
+                } else {
+                    tmp_work.display().to_string()
+                },
+            );
+            runtime::exec_in_rootfs(
+                &tc_rootfs,
+                "sh",
+                &["-eu".to_string(), "-c".to_string(), spec.run.rendered.clone()],
+                &vars,
+                None,
+                Some(IsolationBackend::DirectLoader),
+            )?
+        }
+    };
 
     if !status.success() {
         let _ = fs::remove_dir_all(&tmp_root);
@@ -182,6 +228,147 @@ pub fn hash_path_tree(path: &Path) -> Result<String, String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+fn run_bwrap_build(
+    tc_rootfs: &Path,
+    work_dir: &Path,
+    out_dir: &Path,
+    script: &str,
+    vars: &BTreeMap<String, String>,
+) -> Result<std::process::ExitStatus, String> {
+    let mut cmd = std::process::Command::new("bwrap");
+    cmd.arg("--ro-bind")
+        .arg(tc_rootfs)
+        .arg("/")
+        .arg("--dev")
+        .arg("/dev")
+        .arg("--proc")
+        .arg("/proc")
+        .arg("--tmpfs")
+        .arg("/tmp")
+        .arg("--bind")
+        .arg(work_dir)
+        .arg("/work")
+        .arg("--bind")
+        .arg(out_dir)
+        .arg("/out")
+        .arg("--chdir")
+        .arg("/work")
+        .arg("--clearenv")
+        .arg("--setenv")
+        .arg("PATH")
+        .arg("/usr/local/bin:/usr/bin:/bin")
+        .arg("--setenv")
+        .arg("HOME")
+        .arg("/tmp")
+        .arg("--setenv")
+        .arg("GRAFT_ENV")
+        .arg("1");
+    for (k, v) in vars {
+        cmd.arg("--setenv").arg(k).arg(v);
+    }
+    cmd.arg("--")
+        .arg("/bin/sh")
+        .arg("-eu")
+        .arg("-c")
+        .arg(script);
+    cmd.status()
+        .map_err(|e| format!("failed spawning bwrap build sandbox: {}", e))
+}
+
+fn run_unshare_build(
+    sandbox_root: &Path,
+    script: &str,
+    vars: &BTreeMap<String, String>,
+) -> Result<std::process::ExitStatus, String> {
+    // Prepare mount targets for `/dev/{null,zero,urandom,random}` and `/proc` inside sandbox
+    let dev_dir = sandbox_root.join("dev");
+    let _ = fs::create_dir_all(&dev_dir);
+    let _ = fs::create_dir_all(sandbox_root.join("proc"));
+    for node in ["null", "zero", "urandom", "random"] {
+        let p = dev_dir.join(node);
+        if !p.exists() {
+            let _ = fs::write(&p, b"");
+        }
+    }
+
+    let unshare_bin = runtime::find_host_binary("unshare");
+    let mount_bin = runtime::find_host_binary("mount");
+    let chroot_bin = runtime::find_host_binary("chroot");
+
+    let sb_str = sandbox_root.display().to_string().replace('\'', "'\\''");
+    let mount_str = mount_bin.display().to_string().replace('\'', "'\\''");
+    let chroot_str = chroot_bin.display().to_string().replace('\'', "'\\''");
+    let inner_script = format!("cd /work && {}", script).replace('\'', "'\\''");
+
+    let bootstrap = format!(
+        "'{mount}' --bind /dev/null '{sb}/dev/null' 2>/dev/null || true; \
+         '{mount}' --bind /dev/zero '{sb}/dev/zero' 2>/dev/null || true; \
+         '{mount}' --bind /dev/urandom '{sb}/dev/urandom' 2>/dev/null || true; \
+         '{mount}' --bind /dev/random '{sb}/dev/random' 2>/dev/null || true; \
+         '{mount}' --rbind /proc '{sb}/proc' 2>/dev/null || true; \
+         exec '{chroot}' '{sb}' /bin/sh -eu -c '{inner}'",
+        mount = mount_str,
+        chroot = chroot_str,
+        sb = sb_str,
+        inner = inner_script
+    );
+
+    let mut cmd = std::process::Command::new(unshare_bin);
+    cmd.arg("--user")
+        .arg("--map-root-user")
+        .arg("--mount")
+        .arg("--")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(bootstrap);
+    cmd.env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env(
+            "LD_LIBRARY_PATH",
+            "/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/usr/lib64:/lib64:/usr/lib:/lib",
+        )
+        .env("HOME", "/tmp")
+        .env("GRAFT_ENV", "1");
+    for (k, v) in vars {
+        cmd.env(k, v);
+    }
+    cmd.status()
+        .map_err(|e| format!("failed spawning unshare build sandbox: {}", e))
+}
+
+fn hardlink_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {}", dst.display(), e))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("read_dir {}: {}", src.display(), e))? {
+        let entry = entry.map_err(|e| format!("entry err: {}", e))?;
+        let fname = entry.file_name();
+        if fname == ".graft-complete" || fname == ".graft-modes.json" {
+            continue;
+        }
+        let s = entry.path();
+        let d = dst.join(&fname);
+        let meta = fs::symlink_metadata(&s).map_err(|e| format!("lstat {}: {}", s.display(), e))?;
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = fs::read_link(&s) {
+                let _ = std::os::unix::fs::symlink(target, &d);
+            }
+        } else if meta.file_type().is_dir() {
+            hardlink_dir_recursive(&s, &d)?;
+        } else if meta.file_type().is_file() {
+            if fs::hard_link(&s, &d).is_err() {
+                fs::copy(&s, &d).map_err(|e| format!("copy {}: {}", s.display(), e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn should_skip_src_entry(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "target" | "build" | "builddir" | "result" | "node_modules" | ".graft" | ".graft-os"
+    )
+}
+
 fn collect_files(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
     if cur.is_file() {
         let rel = cur
@@ -195,6 +382,10 @@ fn collect_files(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) -> R
     if cur.is_dir() {
         let rd = fs::read_dir(cur).map_err(|e| format!("read_dir {}: {}", cur.display(), e))?;
         for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if should_skip_src_entry(&fname) {
+                continue;
+            }
             collect_files(root, &entry.path(), out)?;
         }
     }
@@ -205,11 +396,20 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {}", dst.display(), e))?;
     for entry in fs::read_dir(src).map_err(|e| format!("read_dir {}: {}", src.display(), e))? {
         let entry = entry.map_err(|e| format!("entry err: {}", e))?;
+        let fname = entry.file_name();
+        if should_skip_src_entry(&fname.to_string_lossy()) {
+            continue;
+        }
         let s = entry.path();
-        let d = dst.join(entry.file_name());
-        if s.is_dir() {
+        let d = dst.join(&fname);
+        let meta = fs::symlink_metadata(&s).map_err(|e| format!("lstat {}: {}", s.display(), e))?;
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = fs::read_link(&s) {
+                let _ = std::os::unix::fs::symlink(target, &d);
+            }
+        } else if meta.file_type().is_dir() {
             copy_dir_recursive(&s, &d)?;
-        } else {
+        } else if meta.file_type().is_file() {
             fs::copy(&s, &d).map_err(|e| format!("copy {}: {}", s.display(), e))?;
         }
     }

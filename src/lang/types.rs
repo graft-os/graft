@@ -33,6 +33,7 @@ pub enum Type {
     Shell,
     Build,
     System,
+    Home,
     /// Package belonging to a specific ABI domain (`Pkg<alpine:3.21:x86_64>`)
     Pkg(AbiDomain),
     /// Composed FHS environment belonging to a specific ABI domain (`Env<alpine:3.21:x86_64>`)
@@ -61,6 +62,7 @@ impl fmt::Display for Type {
             Type::Shell => write!(f, "Shell"),
             Type::Build => write!(f, "Build"),
             Type::System => write!(f, "System"),
+            Type::Home => write!(f, "Home"),
             Type::Pkg(d) => write!(f, "Pkg<{}>", d),
             Type::Env(d) => write!(f, "Env<{}>", d),
             Type::Registry(d) => write!(f, "Registry<{}>", d),
@@ -116,6 +118,7 @@ impl TypeChecker {
         env.insert("shell".to_string(), Type::Any);
         env.insert("build".to_string(), Type::Any);
         env.insert("system".to_string(), Type::Any);
+        env.insert("home".to_string(), Type::Any);
         env.insert("map".to_string(), Type::Any);
         env.insert("len".to_string(), Type::Any);
         env.insert(
@@ -268,6 +271,7 @@ impl TypeChecker {
                 "Shell" => Ok(Type::Shell),
                 "Build" => Ok(Type::Build),
                 "System" => Ok(Type::System),
+                "Home" => Ok(Type::Home),
                 "Any" => Ok(Type::Any),
                 other => Err(Diagnostic::new(
                     DiagnosticKind::TypeError,
@@ -693,6 +697,7 @@ impl TypeChecker {
                         (Type::Shell, Type::Record { .. }) => Ok(Type::Shell),
                         (Type::Build, Type::Record { .. }) => Ok(Type::Build),
                         (Type::System, Type::Record { .. }) => Ok(Type::System),
+                        (Type::Home, Type::Record { .. }) => Ok(Type::Home),
                         (Type::Any, _) | (_, Type::Any) => Ok(Type::Any),
                         _ => Err(Diagnostic::new(
                             DiagnosticKind::TypeError,
@@ -966,11 +971,91 @@ impl TypeChecker {
                                 }
                             }
                         }
+                        if let Some(builds_ty) = fields.get("builds") {
+                            match builds_ty {
+                                Type::List(inner) if matches!(**inner, Type::Build | Type::Any) => {}
+                                other => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::TypeError,
+                                        format!("system.builds must be List<Build>, found {}", other),
+                                        args[0].span,
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(fw_ty) = fields.get("firmware") {
+                            if !matches!(fw_ty, Type::Env(_) | Type::List(_) | Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!(
+                                        "system.firmware must be Env<Domain> or List<Pkg<Domain>>, found {}",
+                                        fw_ty
+                                    ),
+                                    args[0].span,
+                                ));
+                            }
+                        }
                         return Ok(Type::System);
                     } else {
                         return Err(Diagnostic::new(
                             DiagnosticKind::TypeError,
                             format!("system expects a record, found {}", arg_ty),
+                            args[0].span,
+                        ));
+                    }
+                }
+                "home" => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "home expects 1 record argument: { username, home_dir?, env?, packages?, builds?, files?, vars? }",
+                            span,
+                        ));
+                    }
+                    let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    if let Type::Record { fields, .. } = arg_ty {
+                        if let Some(env_ty) = fields.get("env") {
+                            if !matches!(env_ty, Type::Env(_) | Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!("home.env must be Env<Domain>, found {}", env_ty),
+                                    args[0].span,
+                                ));
+                            }
+                        }
+                        if let Some(pkgs_ty) = fields.get("packages") {
+                            match pkgs_ty {
+                                Type::List(inner)
+                                    if matches!(**inner, Type::App | Type::Pkg(_) | Type::Any) => {}
+                                other => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::TypeError,
+                                        format!(
+                                            "home.packages must be List<App> or List<Pkg<Domain>>, found {}",
+                                            other
+                                        ),
+                                        args[0].span,
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(builds_ty) = fields.get("builds") {
+                            match builds_ty {
+                                Type::List(inner) if matches!(**inner, Type::Build | Type::Any) => {}
+                                other => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::TypeError,
+                                        format!("home.builds must be List<Build>, found {}", other),
+                                        args[0].span,
+                                    ));
+                                }
+                            }
+                        }
+                        return Ok(Type::Home);
+                    } else {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("home expects a record, found {}", arg_ty),
                             args[0].span,
                         ));
                     }

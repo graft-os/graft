@@ -15,7 +15,8 @@ pub fn map_debian_arch(arch: &str) -> &str {
     }
 }
 
-/// Fetches (or loads cached) Debian `Packages.gz` for `main` and parses it into the unified `RegistryIndex`.
+/// Fetches (or loads cached) Debian `Packages.gz` for `main`, `contrib`, `non-free`, and `non-free-firmware`
+/// and parses them into the unified `RegistryIndex`.
 pub fn load_debian_index(
     domain: &AbiDomain,
     cache_dir: &Path,
@@ -23,40 +24,54 @@ pub fn load_debian_index(
 ) -> Result<RegistryIndex, String> {
     let mut index = RegistryIndex::new(domain.clone());
     let deb_arch = map_debian_arch(&domain.arch);
-    let url = format!(
-        "{}/dists/{}/main/binary-{}/Packages.gz",
-        DEBIAN_MIRROR, domain.release, deb_arch
-    );
-    let cache_file = cache_dir
-        .join("indices")
-        .join(format!("debian-{}-{}-Packages.gz", domain.release, deb_arch));
 
-    let gz_bytes = if !refresh && cache_file.exists() {
-        fs::read(&cache_file)
-            .map_err(|e| format!("failed reading cached Debian index: {}", e))?
-    } else {
-        eprintln!("  [fetch] {}", url);
-        let resp = ureq::get(&url)
-            .call()
-            .map_err(|e| format!("HTTP error fetching {}: {}", url, e))?;
-        let mut buf = Vec::new();
-        resp.into_reader()
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("error reading Debian Packages.gz: {}", e))?;
-        if let Some(parent) = cache_file.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir cache dir: {}", e))?;
-        }
-        let _ = fs::write(&cache_file, &buf);
-        buf
-    };
+    for component in ["main", "contrib", "non-free", "non-free-firmware"] {
+        let url = format!(
+            "{}/dists/{}/{}/binary-{}/Packages.gz",
+            DEBIAN_MIRROR, domain.release, component, deb_arch
+        );
+        let cache_file = cache_dir.join("indices").join(format!(
+            "debian-{}-{}-{}-Packages.gz",
+            domain.release, component, deb_arch
+        ));
 
-    let mut decoder = GzDecoder::new(&gz_bytes[..]);
-    let mut text = String::new();
-    decoder
-        .read_to_string(&mut text)
-        .map_err(|e| format!("gzip decode error in Debian Packages.gz: {}", e))?;
+        let gz_bytes = if !refresh && cache_file.exists() {
+            fs::read(&cache_file)
+                .map_err(|e| format!("failed reading cached Debian index: {}", e))?
+        } else {
+            eprintln!("  [fetch] {}", url);
+            match ureq::get(&url).call() {
+                Ok(resp) => {
+                    let mut buf = Vec::new();
+                    resp.into_reader()
+                        .read_to_end(&mut buf)
+                        .map_err(|e| format!("error reading Debian Packages.gz: {}", e))?;
+                    if let Some(parent) = cache_file.parent() {
+                        fs::create_dir_all(parent).map_err(|e| format!("mkdir cache dir: {}", e))?;
+                    }
+                    let _ = fs::write(&cache_file, &buf);
+                    buf
+                }
+                Err(e) if component != "main" => {
+                    // Older releases or snapshots may not carry every optional component
+                    eprintln!("  [skip] optional component {} ({})", component, e);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(format!("HTTP error fetching {}: {}", url, e));
+                }
+            }
+        };
 
-    parse_debian_packages(&text, DEBIAN_MIRROR, &mut index);
+        let mut decoder = GzDecoder::new(&gz_bytes[..]);
+        let mut text = String::new();
+        decoder
+            .read_to_string(&mut text)
+            .map_err(|e| format!("gzip decode error in Debian {} Packages.gz: {}", component, e))?;
+
+        parse_debian_packages(&text, DEBIAN_MIRROR, &mut index);
+    }
+
     Ok(index)
 }
 
