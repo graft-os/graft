@@ -32,6 +32,7 @@ pub enum Type {
     App,
     Shell,
     Build,
+    System,
     /// Package belonging to a specific ABI domain (`Pkg<alpine:3.21:x86_64>`)
     Pkg(AbiDomain),
     /// Composed FHS environment belonging to a specific ABI domain (`Env<alpine:3.21:x86_64>`)
@@ -59,6 +60,7 @@ impl fmt::Display for Type {
             Type::App => write!(f, "App"),
             Type::Shell => write!(f, "Shell"),
             Type::Build => write!(f, "Build"),
+            Type::System => write!(f, "System"),
             Type::Pkg(d) => write!(f, "Pkg<{}>", d),
             Type::Env(d) => write!(f, "Env<{}>", d),
             Type::Registry(d) => write!(f, "Registry<{}>", d),
@@ -113,6 +115,7 @@ impl TypeChecker {
         env.insert("isolate".to_string(), Type::Any);
         env.insert("shell".to_string(), Type::Any);
         env.insert("build".to_string(), Type::Any);
+        env.insert("system".to_string(), Type::Any);
         env.insert("map".to_string(), Type::Any);
         env.insert("len".to_string(), Type::Any);
         env.insert(
@@ -264,6 +267,7 @@ impl TypeChecker {
                 "App" => Ok(Type::App),
                 "Shell" => Ok(Type::Shell),
                 "Build" => Ok(Type::Build),
+                "System" => Ok(Type::System),
                 "Any" => Ok(Type::Any),
                 other => Err(Diagnostic::new(
                     DiagnosticKind::TypeError,
@@ -688,6 +692,7 @@ impl TypeChecker {
                         }
                         (Type::Shell, Type::Record { .. }) => Ok(Type::Shell),
                         (Type::Build, Type::Record { .. }) => Ok(Type::Build),
+                        (Type::System, Type::Record { .. }) => Ok(Type::System),
                         (Type::Any, _) | (_, Type::Any) => Ok(Type::Any),
                         _ => Err(Diagnostic::new(
                             DiagnosticKind::TypeError,
@@ -881,6 +886,68 @@ impl TypeChecker {
                         return Err(Diagnostic::new(
                             DiagnosticKind::TypeError,
                             format!("build expects a record, found {}", arg_ty),
+                            args[0].span,
+                        ));
+                    }
+                }
+                "system" => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "system expects 1 record argument: { hostname, kernel?, base, apps?, files?, vars? }",
+                            span,
+                        ));
+                    }
+                    let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    if let Type::Record { fields, .. } = arg_ty {
+                        if let Some(base_ty) = fields.get("base") {
+                            if !matches!(base_ty, Type::Env(_) | Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!("system.base must be Env<Domain>, found {}", base_ty),
+                                    args[0].span,
+                                ));
+                            }
+                        }
+                        if let Some(kernel_ty) = fields.get("kernel") {
+                            if !matches!(kernel_ty, Type::Pkg(_) | Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!("system.kernel must be Pkg<Domain>, found {}", kernel_ty),
+                                    args[0].span,
+                                ));
+                            }
+                        }
+                        if let Some(apps_ty) = fields.get("apps") {
+                            match apps_ty {
+                                Type::List(inner) if matches!(**inner, Type::App | Type::Any) => {}
+                                Type::List(inner) if matches!(**inner, Type::Pkg(_)) => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::TypeError,
+                                        format!(
+                                            "system.apps expects List<App>, found List<{}>",
+                                            inner
+                                        ),
+                                        args[0].span,
+                                    )
+                                    .with_help(
+                                        "Wrap cross-distro OS apps with `isolate(pkg)` so they run in isolated FHS namespaces without clobbering the base OS libc",
+                                    ));
+                                }
+                                other => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::TypeError,
+                                        format!("system.apps must be List<App>, found {}", other),
+                                        args[0].span,
+                                    ));
+                                }
+                            }
+                        }
+                        return Ok(Type::System);
+                    } else {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("system expects a record, found {}", arg_ty),
                             args[0].span,
                         ));
                     }

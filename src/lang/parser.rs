@@ -856,12 +856,34 @@ impl Parser {
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
             let fstart = self.peek().span;
             let mut path = Vec::new();
-            let (first, _) = self.expect_ident("record field name")?;
-            path.push(first);
-            while matches!(self.peek().kind, TokenKind::Dot) {
-                self.bump();
-                let (seg, _) = self.expect_ident("nested field name")?;
-                path.push(seg);
+            // Support quoted string keys (e.g. `"/etc/motd" = "..."`) as well as identifier paths!
+            if let TokenKind::StringParts(chunks) = self.peek().kind.clone() {
+                let tok = self.bump();
+                if chunks.len() == 1 {
+                    if let RawStringChunk::Lit(s) = &chunks[0] {
+                        path.push(s.clone());
+                    } else {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::ParseError,
+                            "record string key cannot contain interpolation",
+                            tok.span,
+                        ));
+                    }
+                } else {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::ParseError,
+                        "record string key cannot contain interpolation",
+                        tok.span,
+                    ));
+                }
+            } else {
+                let (first, _) = self.expect_ident("record field name")?;
+                path.push(first);
+                while matches!(self.peek().kind, TokenKind::Dot) {
+                    self.bump();
+                    let (seg, _) = self.expect_ident("nested field name")?;
+                    path.push(seg);
+                }
             }
             // Field punning: `{ a, b }` -> `{ a = a, b = b }`
             let value = if matches!(self.peek().kind, TokenKind::Eq) {

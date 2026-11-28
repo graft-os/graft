@@ -1,19 +1,17 @@
-mod builder;
-mod lang;
-mod registry;
-mod runtime;
-mod store;
-
 use clap::{Parser as ClapParser, Subcommand};
-use lang::eval::{EnvSpec, ShellSpec, Value};
-use registry::solver;
-use runtime::IsolationBackend;
+use graft::builder;
+use graft::lang;
+use graft::lang::eval::{EnvSpec, ShellSpec, Value};
+use graft::registry;
+use graft::registry::solver;
+use graft::runtime;
+use graft::runtime::IsolationBackend;
+use graft::store::lockfile::{LockedEnv, Lockfile};
+use graft::store::Store;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use store::lockfile::{LockedEnv, Lockfile};
-use store::Store;
 
 #[derive(ClapParser)]
 #[command(
@@ -485,7 +483,44 @@ fn resolve_and_fetch_env(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lang::types::{AbiDomain, Type};
+    use graft::lang::types::{AbiDomain, Type};
+
+    #[test]
+    fn test_system_spec_and_string_record_keys() {
+        let src = r#"
+            import debian from registry.debian { release = "trixie", arch = "x86_64" }
+            import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+
+            let baseSys = system {
+                hostname = "graftbox",
+                kernel = debian.linux-image-cloud-amd64,
+                base = compose debian.{ bash, coreutils },
+                apps = [ isolate alpine.jq ],
+                files = {
+                    "/etc/motd" = "Welcome to GraftOS!\n",
+                },
+            }
+
+            let customSys = baseSys & {
+                hostname = "devstation",
+                files = {
+                    "/etc/profile.d/hi.sh" = "export HI=1\n",
+                },
+            }
+        "#;
+        let (types, eval) = lang::check_and_eval(src).expect("system spec should eval");
+        assert_eq!(types.get("customSys"), Some(&Type::System));
+        match eval.bindings.get("customSys") {
+            Some(Value::System(s)) => {
+                assert_eq!(s.hostname, "devstation");
+                assert_eq!(s.apps.len(), 1);
+                assert_eq!(s.files.len(), 2);
+                assert_eq!(s.files["/etc/motd"], "Welcome to GraftOS!\n");
+                assert_eq!(s.files["/etc/profile.d/hi.sh"], "export HI=1\n");
+            }
+            other => panic!("expected System, got {:?}", other),
+        }
+    }
 
     #[test]
     fn test_self_referential_open_record_override() {

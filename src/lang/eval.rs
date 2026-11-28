@@ -66,6 +66,17 @@ pub struct BuildSpec {
     pub run: CmdSpec,
 }
 
+/// First-class declarative OS configuration (`system { hostname, kernel, base, apps, files, vars }`)
+#[derive(Debug, Clone)]
+pub struct SystemSpec {
+    pub hostname: String,
+    pub kernel: Option<PkgRef>,
+    pub base: EnvSpec,
+    pub apps: Vec<AppSpec>,
+    pub files: BTreeMap<String, String>,
+    pub vars: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     Int(i64),
@@ -85,6 +96,7 @@ pub enum Value {
     App(AppSpec),
     Shell(ShellSpec),
     Build(BuildSpec),
+    System(SystemSpec),
     Closure {
         params: Vec<String>,
         body: Expr,
@@ -158,6 +170,14 @@ impl fmt::Display for Value {
                 )
             }
             Value::Build(b) => write!(f, "Build {{ name = \"{}\", run = cmd \"{}\" }}", b.name, b.run.rendered),
+            Value::System(s) => write!(
+                f,
+                "System {{ hostname = \"{}\", base = {}, apps = {} isolated, files = {} }}",
+                s.hostname,
+                Value::Env(s.base.clone()),
+                s.apps.len(),
+                s.files.len()
+            ),
             Value::Closure { params, .. } => write!(f, "<fn({})>", params.join(", ")),
             Value::Builtin(name) => write!(f, "<builtin {}>", name),
         }
@@ -183,7 +203,7 @@ impl Evaluator {
     pub fn with_base_dir(base_dir: Option<PathBuf>) -> Self {
         let mut globals = BTreeMap::new();
         for name in [
-            "compose", "isolate", "shell", "build", "map", "len", "toString",
+            "compose", "isolate", "shell", "build", "system", "map", "len", "toString",
         ] {
             globals.insert(name.to_string(), Value::Builtin(name.to_string()));
         }
@@ -674,6 +694,36 @@ impl Evaluator {
                 }
                 Ok(Value::Shell(sh))
             }
+            (BinaryOp::Merge, Value::System(mut sys), Value::Record(rec)) => {
+                let map = self.force_record_to_map(&rec)?;
+                if let Some(v) = map.get("hostname") {
+                    sys.hostname = value_to_plain_string(v);
+                }
+                if let Some(Value::Pkg(k)) = map.get("kernel") {
+                    sys.kernel = Some(k.clone());
+                }
+                if let Some(Value::Env(e)) = map.get("base") {
+                    sys.base = e.clone();
+                }
+                if let Some(Value::List(apps)) = map.get("apps") {
+                    for a in apps {
+                        if let Value::App(app) = a {
+                            sys.apps.push(app.clone());
+                        }
+                    }
+                }
+                if let Some(Value::Record(fr)) = map.get("files") {
+                    for (k, v) in self.force_record_to_map(fr)? {
+                        sys.files.insert(k, value_to_plain_string(&v));
+                    }
+                }
+                if let Some(Value::Record(vr)) = map.get("vars") {
+                    for (k, v) in self.force_record_to_map(vr)? {
+                        sys.vars.insert(k, value_to_plain_string(&v));
+                    }
+                }
+                Ok(Value::System(sys))
+            }
             (BinaryOp::Eq, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a == b)),
             (BinaryOp::Eq, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a == b)),
             (BinaryOp::Eq, Value::Str(a), Value::Str(b)) => Ok(Value::Bool(a == b)),
@@ -874,6 +924,85 @@ impl Evaluator {
                     toolchain,
                     src,
                     run,
+                }))
+            }
+            "system" => {
+                let rec = match args.into_iter().next() {
+                    Some(Value::Record(r)) => self.force_record_to_map(&r)?,
+                    _ => {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            "system expects a record",
+                            span,
+                        ))
+                    }
+                };
+                let hostname = rec
+                    .get("hostname")
+                    .map(value_to_plain_string)
+                    .unwrap_or_else(|| "graftos".to_string());
+                let kernel = match rec.get("kernel") {
+                    Some(Value::Pkg(p)) => Some(p.clone()),
+                    None => None,
+                    Some(other) => {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            format!("system.kernel must be Pkg, got {}", other),
+                            span,
+                        ))
+                    }
+                };
+                let base = match rec.get("base") {
+                    Some(Value::Env(e)) => e.clone(),
+                    Some(other) => {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            format!("system.base must be Env, got {}", other),
+                            span,
+                        ))
+                    }
+                    None => {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            "system.base is required (use `compose ...`)",
+                            span,
+                        ))
+                    }
+                };
+                let mut apps = Vec::new();
+                if let Some(Value::List(items)) = rec.get("apps") {
+                    for it in items {
+                        match it {
+                            Value::App(a) => apps.push(a.clone()),
+                            other => {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::EvalError,
+                                    format!("system.apps item must be App, got {}", other),
+                                    span,
+                                ))
+                            }
+                        }
+                    }
+                }
+                let mut files = BTreeMap::new();
+                if let Some(Value::Record(fr)) = rec.get("files") {
+                    for (k, v) in self.force_record_to_map(fr)? {
+                        files.insert(k, value_to_plain_string(&v));
+                    }
+                }
+                let mut vars = BTreeMap::new();
+                if let Some(Value::Record(vr)) = rec.get("vars") {
+                    for (k, v) in self.force_record_to_map(vr)? {
+                        vars.insert(k, value_to_plain_string(&v));
+                    }
+                }
+                Ok(Value::System(SystemSpec {
+                    hostname,
+                    kernel,
+                    base,
+                    apps,
+                    files,
+                    vars,
                 }))
             }
             "map" => {
