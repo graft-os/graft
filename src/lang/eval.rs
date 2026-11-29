@@ -451,6 +451,17 @@ impl Evaluator {
             "unique",
             "flatten",
             "assert",
+            "foldl",
+            "range",
+            "optionals",
+            "has",
+            "getOr",
+            "upper",
+            "lower",
+            "sort",
+            "reverse",
+            "head",
+            "tail",
         ] {
             globals.insert(name.to_string(), Value::Builtin(name.to_string()));
         }
@@ -2015,6 +2026,163 @@ impl Evaluator {
                     span,
                 )),
             },
+            "foldl" => {
+                let mut it = args.into_iter();
+                let (Some(func), Some(init), Some(list)) = (it.next(), it.next(), it.next()) else {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "foldl expects 3 arguments: (fn(acc, x), init, list)",
+                        span,
+                    ));
+                };
+                let Value::List(items) = list else {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        format!("foldl expects a List as third argument, got {}", list),
+                        span,
+                    ));
+                };
+                let mut acc = init;
+                for item in items {
+                    acc = self.apply(func.clone(), vec![acc, item], span)?;
+                }
+                Ok(acc)
+            }
+            "range" => match (args.first(), args.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => {
+                    const MAX_RANGE: i64 = 1_000_000;
+                    if b.saturating_sub(*a) > MAX_RANGE {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            format!("range({}, {}) exceeds {} elements", a, b, MAX_RANGE),
+                            span,
+                        ));
+                    }
+                    Ok(Value::List((*a..*b).map(Value::Int).collect()))
+                }
+                _ => Err(Diagnostic::new(
+                    DiagnosticKind::EvalError,
+                    "range expects 2 Int arguments: (start, end) with end exclusive",
+                    span,
+                )),
+            },
+            "optionals" => match (args.first(), args.get(1)) {
+                (Some(Value::Bool(c)), Some(Value::List(items))) => {
+                    Ok(Value::List(if *c { items.clone() } else { Vec::new() }))
+                }
+                _ => Err(Diagnostic::new(
+                    DiagnosticKind::EvalError,
+                    "optionals expects (Bool, List)",
+                    span,
+                )),
+            },
+            "has" | "getOr" => {
+                let want = if name == "has" { 2 } else { 3 };
+                if args.len() != want {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        if name == "has" {
+                            "has expects (record, \"field\")"
+                        } else {
+                            "getOr expects (record, \"field\", default)"
+                        },
+                        span,
+                    ));
+                }
+                let mut it = args.into_iter();
+                let target = it.next().unwrap();
+                let field = match it.next() {
+                    Some(Value::Str(f)) => f,
+                    other => {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            format!("{} expects a String field name, got {:?}", name, other.map(|v| v.to_string())),
+                            span,
+                        ))
+                    }
+                };
+                let present = match &target {
+                    Value::Record(rec) => rec.layers.iter().any(|l| l.fields.contains_key(&field)),
+                    Value::Module(m) => m.contains_key(&field),
+                    other => {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            format!("{} expects a Record, got {}", name, other),
+                            span,
+                        ))
+                    }
+                };
+                if name == "has" {
+                    return Ok(Value::Bool(present));
+                }
+                let default = it.next().unwrap();
+                if !present {
+                    return Ok(default);
+                }
+                match target {
+                    Value::Record(rec) => self.eval_record_field(&rec, &field, span),
+                    Value::Module(m) => Ok(m.get(&field).cloned().unwrap_or(default)),
+                    _ => Ok(default),
+                }
+            }
+            "upper" | "lower" => match args.first() {
+                Some(Value::Str(s)) => Ok(Value::Str(if name == "upper" {
+                    s.to_uppercase()
+                } else {
+                    s.to_lowercase()
+                })),
+                _ => Err(Diagnostic::new(
+                    DiagnosticKind::EvalError,
+                    format!("{} expects a String", name),
+                    span,
+                )),
+            },
+            "sort" | "reverse" | "head" | "tail" => {
+                let Some(Value::List(mut items)) = args.into_iter().next() else {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        format!("{} expects a List", name),
+                        span,
+                    ));
+                };
+                match name {
+                    "sort" => {
+                        if items.iter().all(|v| matches!(v, Value::Int(_))) {
+                            items.sort_by_key(|v| if let Value::Int(n) = v { *n } else { 0 });
+                        } else if items.iter().all(|v| matches!(v, Value::Str(_))) {
+                            items.sort_by(|a, b| match (a, b) {
+                                (Value::Str(x), Value::Str(y)) => x.cmp(y),
+                                _ => std::cmp::Ordering::Equal,
+                            });
+                        } else {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::EvalError,
+                                "sort expects a List<Int> or List<String>",
+                                span,
+                            ));
+                        }
+                        Ok(Value::List(items))
+                    }
+                    "reverse" => {
+                        items.reverse();
+                        Ok(Value::List(items))
+                    }
+                    "head" => items.into_iter().next().ok_or_else(|| {
+                        Diagnostic::new(DiagnosticKind::EvalError, "head of an empty list", span)
+                    }),
+                    _ => {
+                        if items.is_empty() {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::EvalError,
+                                "tail of an empty list",
+                                span,
+                            ));
+                        }
+                        items.remove(0);
+                        Ok(Value::List(items))
+                    }
+                }
+            }
             "unique" => match args.into_iter().next() {
                 Some(Value::List(items)) => {
                     let mut out: Vec<Value> = Vec::with_capacity(items.len());

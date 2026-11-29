@@ -147,6 +147,16 @@ impl TypeChecker {
         env.insert("keys".to_string(), Type::Any);
         env.insert("unique".to_string(), Type::Any);
         env.insert("flatten".to_string(), Type::Any);
+        for poly in ["foldl", "optionals", "has", "getOr", "sort", "reverse", "head", "tail"] {
+            env.insert(poly.to_string(), Type::Any);
+        }
+        env.insert(
+            "range".to_string(),
+            Type::Fn(vec![Type::Int, Type::Int], Box::new(Type::List(Box::new(Type::Int)))),
+        );
+        for case in ["upper", "lower"] {
+            env.insert(case.to_string(), Type::Fn(vec![Type::Str], Box::new(Type::Str)));
+        }
         env.insert(
             "assert".to_string(),
             Type::Fn(vec![Type::Bool, Type::Str], Box::new(Type::Bool)),
@@ -220,6 +230,41 @@ impl TypeChecker {
         let Some(def) = self.lambdas.get(name).cloned() else {
             return Ok(None);
         };
+        self.specialize_def(def, name, arg_tys, span)
+    }
+
+    /// Specializes a function-valued argument: a named lambda or an inline `\x -> ...`.
+    fn specialize_fn_arg(
+        &mut self,
+        fexpr: &Expr,
+        arg_tys: &[Type],
+        span: Span,
+    ) -> Result<Option<Type>, Diagnostic> {
+        match &fexpr.kind {
+            ExprKind::Var(name) => self.specialize_call(name, arg_tys, span),
+            ExprKind::Lambda { params, body } => {
+                if expr_uses_self(body) {
+                    return Ok(None);
+                }
+                let def = std::rc::Rc::new(LambdaDef {
+                    params: params.clone(),
+                    body: (**body).clone(),
+                    env: self.env.clone(),
+                    lambdas: self.lambdas.clone(),
+                });
+                self.specialize_def(def, "<lambda>", arg_tys, span)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn specialize_def(
+        &mut self,
+        def: std::rc::Rc<LambdaDef>,
+        name: &str,
+        arg_tys: &[Type],
+        span: Span,
+    ) -> Result<Option<Type>, Diagnostic> {
         if def.params.len() != arg_tys.len()
             || self.specialize_depth >= MAX_SPECIALIZE_DEPTH
             || !def
@@ -261,16 +306,21 @@ impl TypeChecker {
                     .collect::<Vec<_>>()
                     .join(", ");
                 // Report at the call site: that is where the offending argument was written.
+                let (what, whose) = if name == "<lambda>" {
+                    ("lambda applied to".to_string(), "this lambda".to_string())
+                } else {
+                    (format!("calling '{}' with", name), format!("the body of '{}'", name))
+                };
                 let mut diag = Diagnostic::new(
                     d.kind,
-                    format!("calling '{}' with ({}): {}", name, sig, d.message),
+                    format!("{} ({}): {}", what, sig, d.message),
                     span,
                 );
                 diag.help = Some(match d.help {
                     Some(h) => h,
                     None => format!(
-                        "the body of '{}' does not accept these argument types; annotate its parameters (e.g. `\\x: Int -> ...`) to document the expected types",
-                        name
+                        "{} does not accept these argument types; annotate its parameters (e.g. `\\x: Int -> ...`) to document the expected types",
+                        whose
                     ),
                 });
                 Err(diag)
@@ -981,6 +1031,141 @@ impl TypeChecker {
         }
     }
 
+    /// Static types for the polymorphic list/record helpers.
+    fn check_list_record_builtin(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        self_ty: Option<&Type>,
+        super_ty: Option<&Type>,
+    ) -> Result<Type, Diagnostic> {
+        let (arity, usage) = match name {
+            "sort" | "reverse" | "head" | "tail" => (1, "(list)"),
+            "optionals" => (2, "(cond: Bool, list)"),
+            "has" => (2, "(record, \"field\")"),
+            "getOr" => (3, "(record, \"field\", default)"),
+            _ => (3, "(fn(acc, x), init, list)"),
+        };
+        if args.len() != arity {
+            return Err(Diagnostic::new(
+                DiagnosticKind::TypeError,
+                format!("{} expects {} argument(s): {}", name, arity, usage),
+                span,
+            ));
+        }
+        let mut tys = Vec::with_capacity(args.len());
+        for a in args {
+            tys.push(self.check_expr(a, self_ty, super_ty)?);
+        }
+        let list_elem = |t: &Type, idx: usize| -> Result<Type, Diagnostic> {
+            match t {
+                Type::List(e) => Ok((**e).clone()),
+                Type::Any => Ok(Type::Any),
+                other => Err(Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!("{} expects a List, found {}", name, other),
+                    args[idx].span,
+                )),
+            }
+        };
+        let expect_record_and_key = |tys: &[Type]| -> Result<(), Diagnostic> {
+            if !matches!(tys[0], Type::Record { .. } | Type::Any) {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!("{} expects a Record, found {}", name, tys[0]),
+                    args[0].span,
+                ));
+            }
+            if !matches!(tys[1], Type::Str | Type::Any) {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!("{} expects a String field name, found {}", name, tys[1]),
+                    args[1].span,
+                ));
+            }
+            Ok(())
+        };
+        match name {
+            "sort" => {
+                let elem = list_elem(&tys[0], 0)?;
+                if !matches!(elem, Type::Int | Type::Str | Type::Any) {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!("sort expects List<Int> or List<String>, found List<{}>", elem),
+                        args[0].span,
+                    ));
+                }
+                Ok(Type::List(Box::new(elem)))
+            }
+            "reverse" | "tail" => Ok(Type::List(Box::new(list_elem(&tys[0], 0)?))),
+            "head" => list_elem(&tys[0], 0),
+            "optionals" => {
+                if !matches!(tys[0], Type::Bool | Type::Any) {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!("optionals condition must be Bool, found {}", tys[0]),
+                        args[0].span,
+                    ));
+                }
+                Ok(Type::List(Box::new(list_elem(&tys[1], 1)?)))
+            }
+            "has" => {
+                expect_record_and_key(&tys)?;
+                Ok(Type::Bool)
+            }
+            "getOr" => {
+                expect_record_and_key(&tys)?;
+                // A literal key that the (closed or open) record type declares: use its type.
+                if let (Type::Record { fields, .. }, ExprKind::Str(parts)) = (&tys[0], &args[1].kind) {
+                    if let [StringPart::Literal(key)] = parts.as_slice() {
+                        if let Some(ft) = fields.get(key) {
+                            if !is_assignable(&tys[2], ft) && !matches!(tys[2], Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!(
+                                        "getOr default has type {}, but field '{}' is {}",
+                                        tys[2], key, ft
+                                    ),
+                                    args[2].span,
+                                ));
+                            }
+                            return Ok(ft.clone());
+                        }
+                    }
+                }
+                Ok(tys[2].clone())
+            }
+            _ => {
+                // foldl
+                let elem = list_elem(&tys[2], 2)?;
+                match &tys[0] {
+                    Type::Fn(params, ret) => {
+                        if params.len() != 2 {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("foldl function must take 2 parameters (acc, x), found {}", params.len()),
+                                args[0].span,
+                            ));
+                        }
+                        if let Some(t) =
+                            self.specialize_fn_arg(&args[0], &[tys[1].clone(), elem], args[0].span)?
+                        {
+                            return Ok(t);
+                        }
+                        Ok(if matches!(**ret, Type::Any) { tys[1].clone() } else { (**ret).clone() })
+                    }
+                    Type::Any => Ok(tys[1].clone()),
+                    other => Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!("foldl expects a function as first argument, found {}", other),
+                        args[0].span,
+                    )),
+                }
+            }
+        }
+    }
+
     fn check_call(
         &mut self,
         callee: &Expr,
@@ -1323,6 +1508,12 @@ impl TypeChecker {
                     }
                     let fty = self.check_expr(&args[0], self_ty, super_ty)?;
                     let lty = self.check_expr(&args[1], self_ty, super_ty)?;
+                    if let (Type::Fn(..), Type::List(elem)) = (&fty, &lty) {
+                        let elem = (**elem).clone();
+                        if let Some(t) = self.specialize_fn_arg(&args[0], &[elem], args[0].span)? {
+                            return Ok(Type::List(Box::new(t)));
+                        }
+                    }
                     return match (fty, lty) {
                         (Type::Fn(_, ret), Type::List(_)) => Ok(Type::List(ret)),
                         (_, Type::List(_)) => Ok(Type::List(Box::new(Type::Any))),
@@ -1332,6 +1523,10 @@ impl TypeChecker {
                             args[1].span,
                         )),
                     };
+                }
+                "sort" | "reverse" | "head" | "tail" | "optionals" | "foldl" | "has"
+                | "getOr" => {
+                    return self.check_list_record_builtin(name, args, span, self_ty, super_ty);
                 }
                 "filter" => {
                     if args.len() != 2 {
@@ -1343,6 +1538,14 @@ impl TypeChecker {
                     }
                     let fty = self.check_expr(&args[0], self_ty, super_ty)?;
                     let lty = self.check_expr(&args[1], self_ty, super_ty)?;
+                    let mut fty = fty;
+                    if let (Type::Fn(ps, _), Type::List(elem)) = (&fty, &lty) {
+                        let ps = ps.clone();
+                        let elem = (**elem).clone();
+                        if let Some(t) = self.specialize_fn_arg(&args[0], &[elem], args[0].span)? {
+                            fty = Type::Fn(ps, Box::new(t));
+                        }
+                    }
                     match &fty {
                         Type::Fn(_, ret) if !matches!(**ret, Type::Bool | Type::Any) => {
                             return Err(Diagnostic::new(
@@ -1501,8 +1704,8 @@ impl TypeChecker {
                         ));
                     }
                 }
-                if let ExprKind::Var(name) = &callee.kind {
-                    if let Some(specialized) = self.specialize_call(name, &arg_tys, span)? {
+                {
+                    if let Some(specialized) = self.specialize_fn_arg(callee, &arg_tys, span)? {
                         // The specialized result is at least as precise as the generic one.
                         if is_assignable(&specialized, &ret) {
                             return Ok(specialized);
@@ -1744,5 +1947,52 @@ mod multi_error_tests {
         // `w = y` must not report "undefined variable 'y'".
         assert!(diags.iter().all(|d| !d.message.contains("undefined")));
         assert_eq!(types["ok"].to_string(), "Int");
+    }
+}
+
+#[cfg(test)]
+mod builtin_tests {
+    use crate::lang::{check_and_eval, check_only};
+
+    #[test]
+    fn list_and_record_helpers_evaluate_with_precise_types() {
+        let src = r#"
+let cfg = { desktop = true, name = "box" }
+let total = foldl(\acc, x -> acc + x, 0, range(1, 5))
+let pkgs = ["base"] ++ optionals(cfg.desktop, ["gnome"]) ++ optionals(false, ["x"])
+let port = getOr(cfg, "port", 8080)
+let nm = getOr(cfg, "name", "default")
+let flags = [has(cfg, "name"), has(cfg, "nope")]
+let up = upper(cfg.name)
+let sorted = sort(["c", "a", "b"])
+let rev = reverse(range(0, 3))
+let h = head(pkgs)
+let t = tail(pkgs)
+"#;
+        let (types, out) = check_and_eval(src).unwrap();
+        let v = |k: &str| out.bindings[k].to_string();
+        assert_eq!(v("total"), "10");
+        assert_eq!(v("pkgs"), r#"["base", "gnome"]"#);
+        assert_eq!(v("port"), "8080");
+        assert_eq!(v("nm"), r#""box""#);
+        assert_eq!(v("flags"), "[true, false]");
+        assert_eq!(v("up"), r#""BOX""#);
+        assert_eq!(v("sorted"), r#"["a", "b", "c"]"#);
+        assert_eq!(v("rev"), "[2, 1, 0]");
+        assert_eq!(v("h"), r#""base""#);
+        assert_eq!(v("t"), r#"["gnome"]"#);
+        assert_eq!(types["total"].to_string(), "Int");
+        assert_eq!(types["h"].to_string(), "String");
+        assert_eq!(types["nm"].to_string(), "String");
+    }
+
+    #[test]
+    fn inline_lambdas_are_specialized_in_map_filter_and_foldl() {
+        assert!(check_only("let xs = map(\\x -> x + 1, [\"a\"])\n").is_err());
+        assert!(check_only("let b = foldl(\\a, x -> a ++ x, 0, [1])\n").is_err());
+        assert!(check_only("let r = {name = \"x\"}\nlet b = getOr(r, \"name\", 3)\n").is_err());
+        let types = check_only("let ys = map(\\x -> [x], [1])\nlet zs = filter(\\x -> x > 1, [1, 2])\n").unwrap();
+        assert_eq!(types["ys"].to_string(), "List<List<Int>>");
+        assert_eq!(types["zs"].to_string(), "List<Int>");
     }
 }
