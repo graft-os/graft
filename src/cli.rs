@@ -1,0 +1,424 @@
+use clap::{Parser as ClapParser, Subcommand};
+use graft::lang::types::{default_arch, default_release_for_provider, AbiDomain};
+use graft::runtime::IsolationBackend;
+use std::path::{Path, PathBuf};
+
+#[derive(ClapParser)]
+#[command(
+    name = "graft",
+    version,
+    about = "Next-gen functional package manager: typed functional DSL + Debian-first siphoning + read-only CAS + zero-patch FHS"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand)]
+pub enum StoreAction {
+    /// Re-hash every CAS object and report blobs whose content no longer matches its hash
+    Verify {
+        /// Delete corrupted blobs and every package/env that uses them (re-fetched on next use)
+        #[arg(long)]
+        repair: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Commands {
+    /// Type-check a .graft file (catches ABI domain mismatches statically!)
+    Check { file: PathBuf },
+    /// Type-check and evaluate a .graft file, printing bindings and Unison-style AST hashes
+    Eval {
+        file: PathBuf,
+        /// Show canonical AST content hashes (insensitive to comments/formatting/local names)
+        #[arg(long)]
+        hashes: bool,
+    },
+    /// Resolve upstream distro dependencies, fetch into CAS, and write graft.lock
+    Lock {
+        file: PathBuf,
+        /// Target binding name (defaults to `default` or first Env/Shell/Build)
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Output lockfile path
+        #[arg(short, long, default_value = "graft.lock")]
+        output: PathBuf,
+        /// Force refresh of cached upstream registry indices
+        #[arg(long)]
+        refresh: bool,
+        /// Include Debian `Recommends` soft dependencies during resolution
+        #[arg(long)]
+        recommends: bool,
+        /// Verify that the existing lockfile matches the `.graft` file without modifying it
+        #[arg(long)]
+        check: bool,
+    },
+    /// Enter an interactive development shell (like `nix develop`) for a Shell, Build, Env, or registry package
+    Develop {
+        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target`, `.#dev`, or `debian#jq,curl`)
+        installable: Option<String>,
+        /// Target binding name (defaults to `default` or first Shell/Build/Env)
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Force isolation backend (bwrap, unshare, loader)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Replay strictly from graft.lock without contacting upstream indices
+        #[arg(long)]
+        locked: bool,
+        /// Force refresh of cached upstream registry indices and update graft.lock
+        #[arg(long)]
+        refresh: bool,
+        /// Override interactive shell binary inside the environment (e.g. bash, zsh, sh)
+        #[arg(long)]
+        shell: Option<String>,
+        /// Execute a command inside the development shell instead of starting an interactive shell (like `nix develop -c`)
+        #[arg(
+            short = 'c',
+            long = "command",
+            num_args = 1..,
+            allow_hyphen_values = true
+        )]
+        command: Vec<String>,
+    },
+    /// Run a Build/App/Pkg directly (like `nix run`), or run a command inside a Shell/Env (`-- <cmd>`)
+    Run {
+        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target`, `.#app`, or `debian#jq`)
+        installable: Option<String>,
+        /// Target binding name (defaults to `default` or first runnable binding)
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Explicit binary/program name to execute from a Build, App, or Pkg
+        #[arg(short = 'p', long)]
+        program: Option<String>,
+        /// Force isolation backend (bwrap, unshare, loader)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Replay strictly from graft.lock without contacting upstream indices
+        #[arg(long)]
+        locked: bool,
+        /// Force refresh of cached upstream registry indices
+        #[arg(long)]
+        refresh: bool,
+        /// Arguments forwarded to the target program (or command + args when running inside a Shell/Env)
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Enter an interactive shell inside the zero-patch FHS environment (alias for `graft develop`)
+    Shell {
+        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target` or `debian#jq`)
+        installable: Option<String>,
+        /// Target binding name (defaults to `default` or first Shell/Build/Env)
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Force isolation backend (bwrap, unshare, loader)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Replay strictly from graft.lock without contacting upstream indices
+        #[arg(long)]
+        locked: bool,
+    },
+    /// Execute a declarative `build { ... }` recipe with siphoned toolchain and CA output hashing
+    Build {
+        file: PathBuf,
+        /// Target Build binding name (defaults to `default` or first Build)
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Force isolation backend (bwrap, unshare, loader)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Replay strictly from graft.lock without contacting upstream indices
+        #[arg(long)]
+        locked: bool,
+        /// Force refresh of cached upstream registry indices
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Install a Build, App, Pkg, or registry package (e.g. `debian#jq`, `file.graft#target`) into `~/.graft/profile/bin`
+    Install {
+        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target` or `debian#jq`)
+        installable: Option<String>,
+        /// Target binding name (defaults to `default`)
+        #[arg(short, long)]
+        target: Option<String>,
+    },
+    /// Remove an installed package from `~/.graft/profile` (atomic new generation)
+    Remove {
+        /// Package name to remove (as shown by `graft profile list`)
+        name: String,
+    },
+    /// Search upstream distro registries (defaults to Debian Trixie)
+    Search {
+        /// Substring query matched against package names and descriptions
+        query: String,
+        /// Registry specifier (`debian`, `debian:sid`, `arch`, `alpine`, or `provider:release:arch`)
+        #[arg(short, long, default_value = "debian")]
+        registry: String,
+        /// Maximum number of results to display
+        #[arg(short = 'n', long, default_value_t = 25)]
+        limit: usize,
+        /// Force refresh of cached upstream registry indices
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Show detailed metadata and transitive closure size for a registry package (e.g. `debian#jq`)
+    Info {
+        /// Registry package reference (e.g. `debian#jq`, `debian:sid#ripgrep`, `arch#fd`)
+        installable: String,
+        /// Force refresh of cached upstream registry indices
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Check local Graft environment health (isolation backend, keyring/gpgv, CAS store, PATH)
+    Doctor,
+    /// Scaffold a Debian Trixie `graft.graft` file in the current directory (auto-detects Rust/Python/Node)
+    Init {
+        /// Overwrite an existing `graft.graft`
+        #[arg(long)]
+        force: bool,
+    },
+    /// Resolve and inspect the transitive dependency closure without downloading packages
+    Tree {
+        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target` or `debian#jq`)
+        installable: Option<String>,
+        /// Target binding name
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Force refresh of cached upstream registry indices
+        #[arg(long)]
+        refresh: bool,
+        /// Include Debian `Recommends` soft dependencies
+        #[arg(long)]
+        recommends: bool,
+    },
+    /// Self-host: install `graft` itself into CAS and `~/.graft/profile/bin/graft`
+    SelfInstall {
+        /// Build a fresh optimized release binary with `cargo build --release` before installing
+        #[arg(long)]
+        release: bool,
+    },
+    /// Manage atomic user profile generations (`~/.graft/profile`)
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
+    /// Declarative Home Manager (`home { username, packages, builds, files, vars }`)
+    Home {
+        #[command(subcommand)]
+        action: HomeAction,
+    },
+    /// Garbage-collect unreferenced packages, envs, builds, and CAS objects
+    Gc {
+        /// Preview what would be deleted without removing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Inspect the local Content-Addressed Store
+    Store {
+        #[command(subcommand)]
+        action: Option<StoreAction>,
+    },
+    /// Internal entrypoint used by `isolate(...)` shim wrappers
+    #[command(name = "__exec-rootfs", hide = true)]
+    ExecRootfs {
+        rootfs: PathBuf,
+        program: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ProfileAction {
+    /// Show installed packages and profile generations
+    List,
+    /// Remove an installed package from the active profile
+    Remove { name: String },
+    /// Show package differences between two profile generations
+    Diff { from: u64, to: u64 },
+    /// Atomically roll back to a previous profile generation
+    Rollback { id: Option<u64> },
+}
+
+#[derive(Subcommand)]
+pub enum HomeAction {
+    /// Build and atomically switch to a declarative `home { ... }` generation
+    Switch {
+        file: PathBuf,
+        /// Target Home binding name (defaults to `default` or first Home)
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Evaluate and build without modifying `$HOME` symlinks
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List declarative home generations
+    Generations,
+    /// Atomically roll back to a previous home generation
+    Rollback { id: Option<u64> },
+    /// Show binary, dotfile, and env var diffs between two home generations
+    Diff { from: u64, to: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallableRef {
+    File {
+        path: PathBuf,
+        target: Option<String>,
+    },
+    Registry {
+        domain: AbiDomain,
+        packages: Vec<String>,
+    },
+}
+
+pub fn default_release_for(provider: &str) -> &'static str {
+    default_release_for_provider(provider)
+}
+
+pub fn default_shell_pkg_for(provider: &str) -> &'static str {
+    match provider {
+        "debian" => "bash",
+        "arch" => "bash",
+        "alpine" => "busybox",
+        _ => "bash",
+    }
+}
+
+pub fn parse_backend(backend: Option<&str>) -> Result<Option<IsolationBackend>, String> {
+    match backend {
+        Some("bwrap") => Ok(Some(IsolationBackend::Bubblewrap)),
+        Some("unshare") => Ok(Some(IsolationBackend::UnshareChroot)),
+        Some("loader") => Ok(Some(IsolationBackend::DirectLoader)),
+        Some(other) => Err(format!("unknown backend '{}'", other)),
+        None => Ok(None),
+    }
+}
+
+pub fn parse_registry_spec(spec: &str) -> Result<AbiDomain, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return Err(format!(
+            "invalid registry specifier '{}' (expected `provider[:release[:arch]]`, e.g. `debian`, `debian:sid`, `arch`)",
+            spec
+        ));
+    }
+    let provider = parts[0];
+    if !matches!(provider, "debian" | "arch" | "alpine") {
+        return Err(format!(
+            "unsupported registry provider '{}' (supported: debian, arch, alpine)",
+            provider
+        ));
+    }
+    let release = parts
+        .get(1)
+        .copied()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_release_for(provider))
+        .to_string();
+    let arch = parts
+        .get(2)
+        .copied()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_arch())
+        .to_string();
+    Ok(AbiDomain {
+        provider: provider.to_string(),
+        release,
+        arch,
+    })
+}
+
+/// Parse Nix-style installable references:
+/// - omitted / `.`            -> `./graft.graft`
+/// - `.#dev`                  -> `./graft.graft` binding `dev`
+/// - `path/to/file.graft#foo` -> `path/to/file.graft` binding `foo`
+/// - `debian#jq`              -> live Debian Trixie package `jq`
+/// - `debian:sid#jq,curl`     -> live Debian Sid packages `jq`, `curl`
+/// - `arch#jq`                -> live Arch package `jq`
+/// - `alpine#jq`              -> live Alpine 3.21 package `jq`
+pub fn parse_installable(
+    raw: Option<&str>,
+    target_flag: Option<&str>,
+) -> Result<InstallableRef, String> {
+    let raw_str = raw.unwrap_or(".");
+    let (lhs, attr_opt) = match raw_str.split_once('#') {
+        Some((l, r)) => (l, Some(r)),
+        None => (raw_str, None),
+    };
+
+    if let Some(attr) = attr_opt {
+        let looks_like_registry = !lhs.is_empty()
+            && !lhs.contains('/')
+            && !lhs.starts_with('.')
+            && !lhs.ends_with(".graft")
+            && !Path::new(lhs).exists();
+
+        if looks_like_registry {
+            let parts: Vec<&str> = lhs.split(':').collect();
+            let provider = parts[0];
+            if matches!(provider, "alpine" | "debian" | "arch") {
+                if target_flag.is_some() {
+                    return Err(
+                        "`--target` cannot be combined with a registry installable like `debian#jq`"
+                            .to_string(),
+                    );
+                }
+                if parts.len() > 3 {
+                    return Err(format!(
+                        "invalid registry specifier '{}' (expected `provider[:release[:arch]]#pkg`)",
+                        lhs
+                    ));
+                }
+                let release = parts
+                    .get(1)
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| default_release_for(provider))
+                    .to_string();
+                let arch = parts
+                    .get(2)
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_arch())
+                    .to_string();
+                let packages: Vec<String> = attr
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if packages.is_empty() {
+                    return Err(format!(
+                        "missing package name after '#' in '{}' (e.g. `{}#jq`)",
+                        raw_str, provider
+                    ));
+                }
+                return Ok(InstallableRef::Registry {
+                    domain: AbiDomain {
+                        provider: provider.to_string(),
+                        release,
+                        arch,
+                    },
+                    packages,
+                });
+            }
+        }
+    }
+
+    let attr_target = attr_opt.filter(|s| !s.is_empty()).map(str::to_string);
+    if attr_target.is_some() && target_flag.is_some() {
+        return Err("cannot specify both `#<target>` and `--target <target>`".to_string());
+    }
+    let target = target_flag.map(str::to_string).or(attr_target);
+
+    let base_path = PathBuf::from(if lhs.is_empty() { "." } else { lhs });
+    let path = if base_path.is_dir() {
+        base_path.join("graft.graft")
+    } else {
+        base_path
+    };
+
+    Ok(InstallableRef::File { path, target })
+}

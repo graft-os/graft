@@ -1,9 +1,15 @@
-use clap::{Parser as ClapParser, Subcommand};
+mod cli;
+mod inspect;
+
+use clap::Parser as ClapParser;
+use cli::{
+    default_shell_pkg_for, parse_backend, parse_installable, Cli, Commands, HomeAction,
+    InstallableRef, ProfileAction, StoreAction,
+};
 use graft::builder;
 use graft::home::HomeManager;
 use graft::lang;
 use graft::lang::eval::{EnvSpec, PkgRef, ShellSpec, Value};
-use graft::lang::types::{default_arch, default_release_for_provider, AbiDomain};
 use graft::profile::{InstallRoots, ProfileManager};
 use graft::registry;
 use graft::registry::solver;
@@ -11,263 +17,11 @@ use graft::runtime;
 use graft::runtime::IsolationBackend;
 use graft::store::lockfile::{LockedEnv, Lockfile};
 use graft::store::Store;
+use inspect::{collect_build_toolchains, run_doctor, run_info, run_init, run_search, run_tree};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-
-#[derive(ClapParser)]
-#[command(
-    name = "graft",
-    version,
-    about = "Next-gen functional package manager: typed functional DSL + multi-distro siphoning + CAS + zero-patch FHS"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Subcommand)]
-enum StoreAction {
-    /// Re-hash every CAS object and report blobs whose content no longer matches its hash
-    Verify {
-        /// Delete corrupted blobs and every package/env that uses them (re-fetched on next use)
-        #[arg(long)]
-        repair: bool,
-    },
-}
-
-#[derive(Subcommand)]
-enum Commands {
-    /// Type-check a .graft file (catches ABI domain mismatches statically!)
-    Check { file: PathBuf },
-    /// Type-check and evaluate a .graft file, printing bindings and Unison-style AST hashes
-    Eval {
-        file: PathBuf,
-        /// Show canonical AST content hashes (insensitive to comments/formatting/local names)
-        #[arg(long)]
-        hashes: bool,
-    },
-    /// Resolve upstream distro dependencies, fetch into CAS, and write graft.lock
-    Lock {
-        file: PathBuf,
-        /// Target binding name (defaults to `default` or first Env/Shell/Build)
-        #[arg(short, long)]
-        target: Option<String>,
-        /// Output lockfile path
-        #[arg(short, long, default_value = "graft.lock")]
-        output: PathBuf,
-        /// Force refresh of cached upstream registry indices
-        #[arg(long)]
-        refresh: bool,
-        /// Include Debian `Recommends` soft dependencies during resolution
-        #[arg(long)]
-        recommends: bool,
-    },
-    /// Enter an interactive development shell (like `nix develop`) for a Shell, Build, Env, or registry package
-    Develop {
-        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target`, `.#dev`, or `debian#jq,curl`)
-        installable: Option<String>,
-        /// Target binding name (defaults to `default` or first Shell/Build/Env)
-        #[arg(short, long)]
-        target: Option<String>,
-        /// Force isolation backend (bwrap, unshare, loader)
-        #[arg(long)]
-        backend: Option<String>,
-        /// Replay strictly from graft.lock without contacting upstream indices
-        #[arg(long)]
-        locked: bool,
-        /// Force refresh of cached upstream registry indices and update graft.lock
-        #[arg(long)]
-        refresh: bool,
-        /// Override interactive shell binary inside the environment (e.g. bash, zsh, sh)
-        #[arg(long)]
-        shell: Option<String>,
-        /// Execute a command inside the development shell instead of starting an interactive shell (like `nix develop -c`)
-        #[arg(
-            short = 'c',
-            long = "command",
-            num_args = 1..,
-            allow_hyphen_values = true
-        )]
-        command: Vec<String>,
-    },
-    /// Run a Build/App/Pkg directly (like `nix run`), or run a command inside a Shell/Env (`-- <cmd>`)
-    Run {
-        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target`, `.#app`, or `debian#jq`)
-        installable: Option<String>,
-        /// Target binding name (defaults to `default` or first runnable binding)
-        #[arg(short, long)]
-        target: Option<String>,
-        /// Explicit binary/program name to execute from a Build, App, or Pkg
-        #[arg(short = 'p', long)]
-        program: Option<String>,
-        /// Force isolation backend (bwrap, unshare, loader)
-        #[arg(long)]
-        backend: Option<String>,
-        /// Replay strictly from graft.lock without contacting upstream indices
-        #[arg(long)]
-        locked: bool,
-        /// Force refresh of cached upstream registry indices
-        #[arg(long)]
-        refresh: bool,
-        /// Arguments forwarded to the target program (or command + args when running inside a Shell/Env)
-        #[arg(last = true)]
-        args: Vec<String>,
-    },
-    /// Enter an interactive shell inside the zero-patch FHS environment (alias for `graft develop`)
-    Shell {
-        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target` or `debian#jq`)
-        installable: Option<String>,
-        /// Target binding name (defaults to `default` or first Shell/Build/Env)
-        #[arg(short, long)]
-        target: Option<String>,
-        /// Force isolation backend (bwrap, unshare, loader)
-        #[arg(long)]
-        backend: Option<String>,
-        /// Replay strictly from graft.lock without contacting upstream indices
-        #[arg(long)]
-        locked: bool,
-    },
-    /// Execute a declarative `build { ... }` recipe with siphoned toolchain and CA output hashing
-    Build {
-        file: PathBuf,
-        /// Target Build binding name (defaults to `default` or first Build)
-        #[arg(short, long)]
-        target: Option<String>,
-        /// Force isolation backend (bwrap, unshare, loader)
-        #[arg(long)]
-        backend: Option<String>,
-        /// Replay strictly from graft.lock without contacting upstream indices
-        #[arg(long)]
-        locked: bool,
-        /// Force refresh of cached upstream registry indices
-        #[arg(long)]
-        refresh: bool,
-    },
-    /// Install a Build, App, Pkg, or registry package (e.g. `debian#jq`, `file.graft#target`) into `~/.graft/profile/bin`
-    Install {
-        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target` or `debian#jq`)
-        installable: Option<String>,
-        /// Target binding name (defaults to `default`)
-        #[arg(short, long)]
-        target: Option<String>,
-    },
-    /// Remove an installed package from `~/.graft/profile` (atomic new generation)
-    Remove {
-        /// Package name to remove (as shown by `graft profile list`)
-        name: String,
-    },
-    /// Search upstream distro registries (defaults to Debian Trixie)
-    Search {
-        /// Substring query matched against package names and descriptions
-        query: String,
-        /// Registry specifier (`debian`, `debian:sid`, `arch`, `alpine`, or `provider:release:arch`)
-        #[arg(short, long, default_value = "debian")]
-        registry: String,
-        /// Maximum number of results to display
-        #[arg(short = 'n', long, default_value_t = 25)]
-        limit: usize,
-        /// Force refresh of cached upstream registry indices
-        #[arg(long)]
-        refresh: bool,
-    },
-    /// Show detailed metadata and transitive closure size for a registry package (e.g. `debian#jq`)
-    Info {
-        /// Registry package reference (e.g. `debian#jq`, `debian:sid#ripgrep`, `arch#fd`)
-        installable: String,
-        /// Force refresh of cached upstream registry indices
-        #[arg(long)]
-        refresh: bool,
-    },
-    /// Check local Graft environment health (isolation backend, keyring/gpgv, CAS store, PATH)
-    Doctor,
-    /// Scaffold a Debian Trixie `graft.graft` file in the current directory (auto-detects Rust/Python/Node)
-    Init {
-        /// Overwrite an existing `graft.graft`
-        #[arg(long)]
-        force: bool,
-    },
-    /// Resolve and inspect the transitive dependency closure without downloading packages
-    Tree {
-        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target` or `debian#jq`)
-        installable: Option<String>,
-        /// Target binding name
-        #[arg(short, long)]
-        target: Option<String>,
-        /// Force refresh of cached upstream registry indices
-        #[arg(long)]
-        refresh: bool,
-        /// Include Debian `Recommends` soft dependencies
-        #[arg(long)]
-        recommends: bool,
-    },
-    /// Self-host: install `graft` itself into CAS and `~/.graft/profile/bin/graft`
-    SelfInstall {
-        /// Build a fresh optimized release binary with `cargo build --release` before installing
-        #[arg(long)]
-        release: bool,
-    },
-    /// Manage atomic user profile generations (`~/.graft/profile`)
-    Profile {
-        #[command(subcommand)]
-        action: ProfileAction,
-    },
-    /// Declarative Home Manager (`home { username, packages, builds, files, vars }`)
-    Home {
-        #[command(subcommand)]
-        action: HomeAction,
-    },
-    /// Garbage-collect unreferenced packages, envs, builds, and CAS objects
-    Gc {
-        /// Preview what would be deleted without removing anything
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Inspect the local Content-Addressed Store
-    Store {
-        #[command(subcommand)]
-        action: Option<StoreAction>,
-    },
-    /// Internal entrypoint used by `isolate(...)` shim wrappers
-    #[command(name = "__exec-rootfs", hide = true)]
-    ExecRootfs {
-        rootfs: PathBuf,
-        program: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum ProfileAction {
-    /// Show installed packages and profile generations
-    List,
-    /// Remove an installed package from the active profile
-    Remove { name: String },
-    /// Atomically roll back to a previous profile generation
-    Rollback { id: Option<u64> },
-}
-
-#[derive(Subcommand)]
-enum HomeAction {
-    /// Build and atomically switch to a declarative `home { ... }` generation
-    Switch {
-        file: PathBuf,
-        /// Target Home binding name (defaults to `default` or first Home)
-        #[arg(short, long)]
-        target: Option<String>,
-        /// Evaluate and build without modifying `$HOME` symlinks
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// List declarative home generations
-    Generations,
-    /// Atomically roll back to a previous home generation
-    Rollback { id: Option<u64> },
-    /// Show binary, dotfile, and env var diffs between two home generations
-    Diff { from: u64, to: u64 },
-}
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -328,8 +82,36 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             output,
             refresh,
             recommends,
+            check,
         } => {
             let (name, val) = eval_target(&file, target.as_deref(), false)?;
+            if check {
+                let existing = Lockfile::load(&output).map_err(|e| {
+                    format!(
+                        "lockfile check failed: {} (run `graft lock {} -o {}`)",
+                        e,
+                        file.display(),
+                        output.display()
+                    )
+                })?;
+                if lockfile_matches_value(&existing, &val) {
+                    println!(
+                        "OK: {} matches {} ({} environment(s)).",
+                        output.display(),
+                        file.display(),
+                        existing.environments.len()
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                } else {
+                    return Err(format!(
+                        "lockfile {} is out of date with {} (run `graft lock {} -o {}`)",
+                        output.display(),
+                        file.display(),
+                        file.display(),
+                        output.display()
+                    ));
+                }
+            }
             let store = Store::open(Store::default_root())?;
             let lockfile =
                 resolve_and_lock_value_opts(&name, &val, &store, refresh, recommends)?;
@@ -672,107 +454,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             limit,
             refresh,
         } => {
-            let domain = parse_registry_spec(&reg_spec)?;
-            let store = Store::open(Store::default_root())?;
-            let index = registry::load_registry_index(&domain, &store.root, refresh)?;
-            let q = query.to_lowercase();
-            let mut matches: Vec<(u8, &registry::PackageMeta)> = Vec::new();
-            for name in index.packages.keys() {
-                let Some(meta) = index.get_latest(name) else {
-                    continue;
-                };
-                let nl = name.to_lowercase();
-                let dl = meta.description.to_lowercase();
-                let rank = if nl == q {
-                    0
-                } else if nl.starts_with(&q) {
-                    1
-                } else if nl.contains(&q) {
-                    2
-                } else if dl.contains(&q) {
-                    3
-                } else {
-                    continue;
-                };
-                matches.push((rank, meta));
-            }
-            matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
-            let total = matches.len();
-            if total == 0 {
-                println!("No packages matching '{}' in {}", query, domain);
-            } else {
-                println!(
-                    "Found {} match(es) in {} (showing up to {}):",
-                    total,
-                    domain,
-                    limit.min(total)
-                );
-                for (_, m) in matches.into_iter().take(limit) {
-                    let desc = m.description.lines().next().unwrap_or("");
-                    println!("  {:<28} {:<22} {}", m.name, m.version, desc);
-                }
-            }
+            run_search(&query, &reg_spec, limit, refresh)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Info {
             installable,
             refresh,
         } => {
-            let parsed = parse_installable(Some(&installable), None)?;
-            let InstallableRef::Registry { domain, packages } = parsed else {
-                return Err(format!(
-                    "expected a registry package reference like `debian#jq`, got '{}'",
-                    installable
-                ));
-            };
-            let store = Store::open(Store::default_root())?;
-            let index = registry::load_registry_index(&domain, &store.root, refresh)?;
-            for pkg_name in &packages {
-                let resolved_name = if index.packages.contains_key(pkg_name) {
-                    pkg_name.clone()
-                } else {
-                    pkg_name.replace('_', "-")
-                };
-                let meta = index.get_latest(&resolved_name).ok_or_else(|| {
-                    format!("package '{}' not found in {}", pkg_name, domain)
-                })?;
-                println!("Package      : {} ({})", meta.name, domain);
-                println!("Version      : {}", meta.version);
-                println!("Architecture : {}", meta.arch);
-                println!("Download     : {:.2} KB", meta.size as f64 / 1024.0);
-                if meta.installed_size > 0 {
-                    println!("Installed    : {:.2} KB", meta.installed_size as f64 / 1024.0);
-                }
-                if !meta.description.is_empty() {
-                    println!("Description  : {}", meta.description);
-                }
-                if !meta.depends.is_empty() {
-                    println!("Depends      : {}", meta.depends.join(", "));
-                }
-                if !meta.recommends.is_empty() {
-                    println!("Recommends   : {}", meta.recommends.join(", "));
-                }
-                if !meta.provides.is_empty() {
-                    println!("Provides     : {}", meta.provides.join(", "));
-                }
-                if !meta.conflicts.is_empty() {
-                    println!("Conflicts    : {}", meta.conflicts.join(", "));
-                }
-                if !meta.upstream_checksum.is_empty() {
-                    println!("Checksum     : {}", meta.upstream_checksum);
-                }
-                match solver::resolve(&index, std::slice::from_ref(&meta.name)) {
-                    Ok(g) => {
-                        let total_bytes: u64 = g.packages.iter().map(|p| p.size).sum();
-                        println!(
-                            "Closure      : {} package(s), {:.2} MB download",
-                            g.packages.len(),
-                            total_bytes as f64 / (1024.0 * 1024.0)
-                        );
-                    }
-                    Err(e) => println!("Closure      : ERROR ({})", e),
-                }
-            }
+            run_info(&installable, refresh)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Doctor => {
@@ -849,6 +538,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                         "REMOVED '{}' -> profile generation #{} (removed bins: {:?})",
                         name, gen, bins
                     );
+                }
+                ProfileAction::Diff { from, to } => {
+                    print!("{}", profile.render_diff(from, to)?);
                 }
                 ProfileAction::Rollback { id } => {
                     let gen = profile.rollback(id)?;
@@ -1036,453 +728,6 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
     }
-}
-
-fn parse_registry_spec(spec: &str) -> Result<AbiDomain, String> {
-    let parts: Vec<&str> = spec.split(':').collect();
-    if parts.is_empty() || parts.len() > 3 {
-        return Err(format!(
-            "invalid registry specifier '{}' (expected `provider[:release[:arch]]`, e.g. `debian`, `debian:sid`, `arch`)",
-            spec
-        ));
-    }
-    let provider = parts[0];
-    if !matches!(provider, "debian" | "arch" | "alpine") {
-        return Err(format!(
-            "unsupported registry provider '{}' (supported: debian, arch, alpine)",
-            provider
-        ));
-    }
-    let release = parts
-        .get(1)
-        .copied()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default_release_for(provider))
-        .to_string();
-    let arch = parts
-        .get(2)
-        .copied()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_arch())
-        .to_string();
-    Ok(AbiDomain {
-        provider: provider.to_string(),
-        release,
-        arch,
-    })
-}
-
-fn run_doctor() -> Result<(), String> {
-    let backend = runtime::detect_backend();
-    let bwrap = runtime::find_host_binary("bwrap");
-    let unshare = runtime::find_host_binary("unshare");
-    let gpgv = runtime::find_host_binary("gpgv");
-    let keyring = std::env::var("GRAFT_DEBIAN_KEYRING")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| {
-            [
-                "/usr/share/keyrings/debian-archive-keyring.gpg",
-                "/usr/share/keyrings/debian-archive-keyring.pgp",
-            ]
-            .iter()
-            .map(PathBuf::from)
-            .find(|p| p.exists())
-        });
-
-    let store = Store::open(Store::default_root())?;
-    let stats = store.stats();
-    let profile = ProfileManager::open(&store)?;
-    let hm = HomeManager::open(&store)?;
-    let profile_bin = profile.active_bin_dir();
-    let on_path = std::env::var("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d == profile_bin))
-        .unwrap_or(false);
-
-    println!("Graft Doctor");
-    println!("  Host arch          : {}", default_arch());
-    println!("  Active backend     : {}", backend.label());
-    println!(
-        "  bwrap              : {}",
-        if bwrap.is_absolute() && bwrap.exists() {
-            bwrap.display().to_string()
-        } else {
-            "not found (optional when unshare works)".into()
-        }
-    );
-    println!(
-        "  unshare            : {}",
-        if unshare.is_absolute() && unshare.exists() {
-            unshare.display().to_string()
-        } else {
-            "not found".into()
-        }
-    );
-    println!(
-        "  gpgv               : {}",
-        if gpgv.is_absolute() && gpgv.exists() {
-            gpgv.display().to_string()
-        } else {
-            "not found (Debian InRelease uses TLS only)".into()
-        }
-    );
-    println!(
-        "  Debian keyring     : {}",
-        keyring
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "not found (set GRAFT_DEBIAN_KEYRING to enable OpenPGP verify)".into())
-    );
-    println!(
-        "  CAS store          : {} ({} pkg(s), {} env(s), {} build(s), {} blob(s), {:.2} MB)",
-        store.root.display(),
-        stats.package_count,
-        stats.env_count,
-        stats.build_count,
-        stats.object_count,
-        stats.objects_bytes as f64 / (1024.0 * 1024.0)
-    );
-    println!(
-        "  Active profile     : {} (on PATH: {})",
-        profile
-            .current_generation()
-            .map(|g| format!("generation #{}", g))
-            .unwrap_or_else(|| "none".into()),
-        if on_path { "yes" } else { "no" }
-    );
-    println!(
-        "  Active home        : {}",
-        hm.current_generation()
-            .map(|g| format!("generation #{}", g))
-            .unwrap_or_else(|| "none".into())
-    );
-    if !on_path {
-        println!(
-            "  Tip                : export PATH=\"{}:$PATH\"",
-            profile_bin.display()
-        );
-    }
-    Ok(())
-}
-
-fn generate_init_template(dir: &Path) -> (&'static str, String) {
-    let arch = default_arch();
-    if dir.join("Cargo.toml").exists() {
-        (
-            "Rust",
-            format!(
-                "-- Graft project configuration (Debian 13 \"trixie\" Rust toolchain)\n\
-                 import debian from registry.debian {{ release = \"trixie\", arch = \"{arch}\" }}\n\n\
-                 let default = shell {{\n\
-                   env = compose debian.{{ bash, coreutils, rustc, cargo, gcc, libc6-dev, pkg-config, ca-certificates }},\n\
-                   vars = {{\n\
-                     RUST_BACKTRACE = \"1\",\n\
-                   }},\n\
-                 }}\n"
-            ),
-        )
-    } else if dir.join("pyproject.toml").exists() || dir.join("requirements.txt").exists() {
-        (
-            "Python",
-            format!(
-                "-- Graft project configuration (Debian 13 \"trixie\" Python environment)\n\
-                 import debian from registry.debian {{ release = \"trixie\", arch = \"{arch}\" }}\n\n\
-                 let default = shell {{\n\
-                   env = compose debian.{{ bash, coreutils, python3, python3-venv, ca-certificates, git }},\n\
-                 }}\n"
-            ),
-        )
-    } else if dir.join("package.json").exists() {
-        (
-            "Node.js",
-            format!(
-                "-- Graft project configuration (Debian 13 \"trixie\" Node.js environment)\n\
-                 import debian from registry.debian {{ release = \"trixie\", arch = \"{arch}\" }}\n\n\
-                 let default = shell {{\n\
-                   env = compose debian.{{ bash, coreutils, nodejs, npm, ca-certificates, git }},\n\
-                 }}\n"
-            ),
-        )
-    } else {
-        (
-            "Generic",
-            format!(
-                "-- Graft project configuration (Debian 13 \"trixie\" dev shell)\n\
-                 import debian from registry.debian {{ release = \"trixie\", arch = \"{arch}\" }}\n\n\
-                 let default = shell {{\n\
-                   env = compose debian.{{ bash, coreutils, git, curl, ca-certificates, jq }},\n\
-                   vars = {{\n\
-                     GREETING = \"Welcome to Graft!\",\n\
-                   }},\n\
-                 }}\n"
-            ),
-        )
-    }
-}
-
-fn run_init(force: bool) -> Result<(), String> {
-    let cwd = std::env::current_dir().map_err(|e| format!("getcwd: {}", e))?;
-    let out = cwd.join("graft.graft");
-    if out.exists() && !force {
-        return Err(format!(
-            "{} already exists (pass `--force` to overwrite)",
-            out.display()
-        ));
-    }
-    let (kind, content) = generate_init_template(&cwd);
-    fs::write(&out, content).map_err(|e| format!("write {}: {}", out.display(), e))?;
-    println!("Created {} ({} Debian Trixie template).", out.display(), kind);
-    println!("  Next: graft check && graft develop");
-    Ok(())
-}
-
-fn collect_build_toolchains(
-    b: &graft::lang::eval::BuildSpec,
-    key: &str,
-    out: &mut Vec<(String, EnvSpec)>,
-) {
-    if let Some(ref tc) = b.toolchain {
-        out.push((key.to_string(), tc.clone()));
-    }
-    for (idx, dep) in b.inputs.iter().enumerate() {
-        let dep_key = format!("input-{}-{}", idx, dep.name);
-        collect_build_toolchains(dep, &dep_key, out);
-    }
-}
-
-fn run_tree(
-    installable: Option<&str>,
-    target: Option<&str>,
-    refresh: bool,
-    recommends: bool,
-) -> Result<(), String> {
-    let parsed = parse_installable(installable, target)?;
-    let store = Store::open(Store::default_root())?;
-    let mut envs: Vec<(String, EnvSpec)> = Vec::new();
-
-    match parsed {
-        InstallableRef::Registry { domain, packages } => {
-            envs.push((
-                "primary".to_string(),
-                EnvSpec {
-                    domain: domain.clone(),
-                    packages: packages
-                        .into_iter()
-                        .map(|name| PkgRef {
-                            domain: domain.clone(),
-                            name,
-                            version_req: None,
-                        })
-                        .collect(),
-                },
-            ));
-        }
-        InstallableRef::File { path, target } => {
-            let (_, val) = eval_target_with_priority(&path, target.as_deref(), TargetMode::Develop)?;
-            match val {
-                Value::Env(e) => envs.push(("primary".into(), e)),
-                Value::App(a) => envs.push(("primary".into(), a.env)),
-                Value::Pkg(p) => envs.push((
-                    "primary".into(),
-                    EnvSpec {
-                        domain: p.domain.clone(),
-                        packages: vec![p],
-                    },
-                )),
-                Value::Build(b) => {
-                    collect_build_toolchains(&b, "toolchain", &mut envs);
-                }
-                Value::Shell(sh) => {
-                    if let Some(e) = sh.env {
-                        envs.push(("primary".into(), e));
-                    }
-                    for (i, t) in sh.tools.into_iter().enumerate() {
-                        let k = format!("tool-{}-{}", i, t.primary_pkg.as_deref().unwrap_or("app"));
-                        envs.push((k, t.env));
-                    }
-                }
-                Value::Home(h) => {
-                    if let Some(e) = h.env {
-                        envs.push(("home.env".into(), e));
-                    }
-                    for (i, p) in h.packages.into_iter().enumerate() {
-                        let k = format!("home.pkg-{}-{}", i, p.primary_pkg.as_deref().unwrap_or("app"));
-                        envs.push((k, p.env));
-                    }
-                }
-                other => {
-                    return Err(format!("cannot inspect dependency tree of {}", other));
-                }
-            }
-        }
-    }
-
-    let mut index_cache: BTreeMap<String, registry::RegistryIndex> = BTreeMap::new();
-    for (label, env) in envs {
-        let dkey = env.domain.to_string();
-        if !index_cache.contains_key(&dkey) {
-            let idx = registry::load_registry_index(&env.domain, &store.root, refresh)?;
-            index_cache.insert(dkey.clone(), idx);
-        }
-        let idx = &index_cache[&dkey];
-        let reqs: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
-        let resolved = solver::resolve_with_options(
-            idx,
-            &reqs,
-            &solver::ResolveOptions {
-                include_recommends: recommends,
-            },
-        )?;
-        let dl_bytes: u64 = resolved.packages.iter().map(|p| p.size).sum();
-        let inst_bytes: u64 = resolved.packages.iter().map(|p| p.installed_size).sum();
-        println!(
-            "[{}] {} — {} package(s), {:.2} MB download, {:.2} MB installed",
-            label,
-            dkey,
-            resolved.packages.len(),
-            dl_bytes as f64 / (1024.0 * 1024.0),
-            inst_bytes as f64 / (1024.0 * 1024.0)
-        );
-        for pkg in &resolved.packages {
-            let mark = if resolved.roots.contains(&pkg.name) {
-                "*"
-            } else {
-                " "
-            };
-            println!(
-                "  {} {:<30} {:<24} {:>7.1} KB",
-                mark,
-                pkg.name,
-                pkg.version,
-                pkg.size as f64 / 1024.0
-            );
-        }
-    }
-    Ok(())
-}
-
-fn parse_backend(backend: Option<&str>) -> Result<Option<IsolationBackend>, String> {
-    match backend {
-        Some("bwrap") => Ok(Some(IsolationBackend::Bubblewrap)),
-        Some("unshare") => Ok(Some(IsolationBackend::UnshareChroot)),
-        Some("loader") => Ok(Some(IsolationBackend::DirectLoader)),
-        Some(other) => Err(format!("unknown backend '{}'", other)),
-        None => Ok(None),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum InstallableRef {
-    File {
-        path: PathBuf,
-        target: Option<String>,
-    },
-    Registry {
-        domain: AbiDomain,
-        packages: Vec<String>,
-    },
-}
-
-fn default_release_for(provider: &str) -> &'static str {
-    default_release_for_provider(provider)
-}
-
-fn default_shell_pkg_for(provider: &str) -> &'static str {
-    match provider {
-        "debian" => "bash",
-        "arch" => "bash",
-        "alpine" => "busybox",
-        _ => "bash",
-    }
-}
-
-/// Parse Nix-style installable references:
-/// - omitted / `.`            -> `./graft.graft`
-/// - `.#dev`                  -> `./graft.graft` binding `dev`
-/// - `path/to/file.graft#foo` -> `path/to/file.graft` binding `foo`
-/// - `debian#jq`              -> live Debian Trixie package `jq`
-/// - `debian:sid#jq,curl`     -> live Debian Sid packages `jq`, `curl`
-/// - `arch#jq`                -> live Arch package `jq`
-/// - `alpine#jq`              -> live Alpine 3.21 package `jq`
-fn parse_installable(raw: Option<&str>, target_flag: Option<&str>) -> Result<InstallableRef, String> {
-    let raw_str = raw.unwrap_or(".");
-    let (lhs, attr_opt) = match raw_str.split_once('#') {
-        Some((l, r)) => (l, Some(r)),
-        None => (raw_str, None),
-    };
-
-    if let Some(attr) = attr_opt {
-        let looks_like_registry = !lhs.is_empty()
-            && !lhs.contains('/')
-            && !lhs.starts_with('.')
-            && !lhs.ends_with(".graft")
-            && !Path::new(lhs).exists();
-
-        if looks_like_registry {
-            let parts: Vec<&str> = lhs.split(':').collect();
-            let provider = parts[0];
-            if matches!(provider, "alpine" | "debian" | "arch") {
-                if target_flag.is_some() {
-                    return Err(
-                        "`--target` cannot be combined with a registry installable like `alpine#jq`"
-                            .to_string(),
-                    );
-                }
-                if parts.len() > 3 {
-                    return Err(format!(
-                        "invalid registry specifier '{}' (expected `provider[:release[:arch]]#pkg`)",
-                        lhs
-                    ));
-                }
-                let release = parts
-                    .get(1)
-                    .copied()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| default_release_for(provider))
-                    .to_string();
-                let arch = parts
-                    .get(2)
-                    .copied()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(default_arch())
-                    .to_string();
-                let packages: Vec<String> = attr
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                if packages.is_empty() {
-                    return Err(format!(
-                        "missing package name after '#' in '{}' (e.g. `{}#jq`)",
-                        raw_str, provider
-                    ));
-                }
-                return Ok(InstallableRef::Registry {
-                    domain: AbiDomain {
-                        provider: provider.to_string(),
-                        release,
-                        arch,
-                    },
-                    packages,
-                });
-            }
-        }
-    }
-
-    let attr_target = attr_opt.filter(|s| !s.is_empty()).map(str::to_string);
-    if attr_target.is_some() && target_flag.is_some() {
-        return Err("cannot specify both `#<target>` and `--target <target>`".to_string());
-    }
-    let target = target_flag.map(str::to_string).or(attr_target);
-
-    let base_path = PathBuf::from(if lhs.is_empty() { "." } else { lhs });
-    let path = if base_path.is_dir() {
-        base_path.join("graft.graft")
-    } else {
-        base_path
-    };
-
-    Ok(InstallableRef::File { path, target })
 }
 
 /// `graft develop` (and `graft shell`): Nix-style development shell supporting:
@@ -1928,6 +1173,9 @@ fn materialize_env_and_shims(
 
     let mut isolated_apps = Vec::new();
     for (k, env) in &lockfile.environments {
+        if k == primary_key {
+            continue;
+        }
         if k.starts_with("tool-") {
             let (h, rf) = store.materialize_fhs_env(&env.domain, &env.packages)?;
             let allow = collect_root_bins(store, env);
@@ -2077,7 +1325,7 @@ fn read_source(file: &Path) -> Result<String, String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TargetMode {
+pub(crate) enum TargetMode {
     Develop,
     Run,
     Build,
@@ -2099,7 +1347,7 @@ fn eval_target(
     )
 }
 
-fn eval_target_with_priority(
+pub(crate) fn eval_target_with_priority(
     file: &Path,
     target: Option<&str>,
     mode: TargetMode,
@@ -2287,17 +1535,21 @@ fn lockfile_matches_value(lock: &Lockfile, val: &Value) -> bool {
                     .map(|le| env_matches_locked(&env, le))
                     .unwrap_or(false)
         }
-        Value::Build(b) => match &b.toolchain {
-            Some(tc) => {
-                lock.environments.len() == 1
-                    && lock
-                        .environments
-                        .get("toolchain")
+        Value::Build(b) => {
+            let mut tcs = Vec::new();
+            collect_build_toolchains(b, "toolchain", &mut tcs);
+            let mut expected: BTreeMap<String, EnvSpec> = BTreeMap::new();
+            for (k, tc) in tcs {
+                expected.insert(k, tc);
+            }
+            lock.environments.len() == expected.len()
+                && expected.iter().all(|(k, tc)| {
+                    lock.environments
+                        .get(k)
                         .map(|le| env_matches_locked(tc, le))
                         .unwrap_or(false)
-            }
-            None => lock.environments.is_empty(),
-        },
+                })
+        }
         Value::Shell(sh) => {
             let mut expected_count = 0usize;
             if let Some(ref env) = sh.env {
@@ -2391,7 +1643,9 @@ fn resolve_and_fetch_env_opts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use graft::lang::types::{AbiDomain, Type};
+    use crate::cli::parse_registry_spec;
+    use crate::inspect::generate_init_template;
+    use graft::lang::types::{default_arch, AbiDomain, Type};
 
     #[test]
     fn test_system_spec_and_string_record_keys() {
@@ -3038,8 +2292,58 @@ oniguruma
         assert!(lockfile_matches_value(&lf, val));
 
         // Changing a package invalidates the match
-        lf.environments.get_mut("primary").unwrap().roots.push("curl".into());
+        lf.environments
+            .get_mut("primary")
+            .unwrap()
+            .roots
+            .push("curl".into());
         assert!(!lockfile_matches_value(&lf, val));
+
+        // Build DAG lockfile matching checks recursive input toolchains too
+        let (_, dag_eval) = lang::check_and_eval(
+            r#"
+                import debian from registry.debian { release = "trixie", arch = "x86_64" }
+                let gen = build {
+                    name = "gen",
+                    toolchain = compose debian.{ bash },
+                    run = cmd "mkdir -p $OUT/bin",
+                }
+                let app = build {
+                    name = "app",
+                    toolchain = compose debian.{ bash, coreutils },
+                    inputs = [ gen ],
+                    run = cmd "mkdir -p $OUT/bin",
+                }
+            "#,
+        )
+        .unwrap();
+        let dag_val = dag_eval.bindings.get("app").unwrap();
+        let mut dag_lf = Lockfile::new();
+        dag_lf.environments.insert(
+            "toolchain".into(),
+            LockedEnv {
+                domain: "debian:trixie:x86_64".into(),
+                provider: "debian".into(),
+                release: "trixie".into(),
+                arch: "x86_64".into(),
+                roots: vec!["bash".into(), "coreutils".into()],
+                packages: vec![],
+            },
+        );
+        // Missing upstream input toolchain -> must NOT match!
+        assert!(!lockfile_matches_value(&dag_lf, dag_val));
+        dag_lf.environments.insert(
+            "input-0-gen".into(),
+            LockedEnv {
+                domain: "debian:trixie:x86_64".into(),
+                provider: "debian".into(),
+                release: "trixie".into(),
+                arch: "x86_64".into(),
+                roots: vec!["bash".into()],
+                packages: vec![],
+            },
+        );
+        assert!(lockfile_matches_value(&dag_lf, dag_val));
     }
 
     #[test]
@@ -3060,6 +2364,8 @@ oniguruma
         assert!(Cli::try_parse_from(["graft", "doctor"]).is_ok());
         assert!(Cli::try_parse_from(["graft", "init", "--force"]).is_ok());
         assert!(Cli::try_parse_from(["graft", "tree", "debian#jq"]).is_ok());
+        assert!(Cli::try_parse_from(["graft", "lock", "graft.graft", "--check"]).is_ok());
+        assert!(Cli::try_parse_from(["graft", "profile", "diff", "1", "2"]).is_ok());
 
         let tmp = std::env::temp_dir().join(format!("graft-init-tpl-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);

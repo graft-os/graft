@@ -307,6 +307,51 @@ impl ProfileManager {
         out
     }
 
+    pub fn load_manifest(&self, id: u64) -> Result<ProfileManifest, String> {
+        let mpath = self.root.join(id.to_string()).join("manifest.json");
+        let data = fs::read_to_string(&mpath)
+            .map_err(|e| format!("failed reading profile generation #{}: {}", id, e))?;
+        serde_json::from_str(&data)
+            .map_err(|e| format!("failed parsing profile generation #{}: {}", id, e))
+    }
+
+    pub fn render_diff(&self, from: u64, to: u64) -> Result<String, String> {
+        let a = self.load_manifest(from)?;
+        let b = self.load_manifest(to)?;
+        let mut out = format!("Profile Generation Diff: #{} -> #{}\n", a.generation, b.generation);
+        let mut changed = false;
+
+        for (name, eb) in &b.installed {
+            match a.installed.get(name) {
+                None => {
+                    out.push_str(&format!("  + {} (bins: {:?})\n", name, eb.bins));
+                    changed = true;
+                }
+                Some(ea) if ea.source_hash != eb.source_hash || ea.bins != eb.bins => {
+                    out.push_str(&format!(
+                        "  ~ {} ({} -> {}, bins: {:?})\n",
+                        name,
+                        &ea.source_hash[..ea.source_hash.len().min(12)],
+                        &eb.source_hash[..eb.source_hash.len().min(12)],
+                        eb.bins
+                    ));
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        for (name, ea) in &a.installed {
+            if !b.installed.contains_key(name) {
+                out.push_str(&format!("  - {} (bins: {:?})\n", name, ea.bins));
+                changed = true;
+            }
+        }
+        if !changed {
+            out.push_str("  (no differences)\n");
+        }
+        Ok(out)
+    }
+
     pub fn rollback(&self, target: Option<u64>) -> Result<u64, String> {
         let gens = self.list_generations();
         let cur = self.current_generation().unwrap_or(0);
@@ -395,11 +440,14 @@ mod tests {
         assert!(store.root.join("builds/livebuild123/out/bin/mytool").exists());
         assert!(!store.root.join("builds/stalebuild999").exists());
 
-        // Remove package atomically and verify rollback restores it
+        // Remove package atomically and verify diff + rollback restores it
         let (gen_rm, removed_bins) = pm.remove_package("mytool").unwrap();
         assert_eq!(gen_rm, 2);
         assert_eq!(removed_bins, vec!["mytool"]);
         assert!(!pm.active_bin_dir().join("mytool").exists());
+
+        let diff = pm.render_diff(1, 2).unwrap();
+        assert!(diff.contains("- mytool"), "{}", diff);
 
         let rolled = pm.rollback(None).unwrap();
         assert_eq!(rolled, 1);

@@ -153,3 +153,111 @@ fn cli_init_doctor_store_profile_home_and_gc_work_offline() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_lock_check_and_profile_diff_work_offline() {
+    let tmp = temp_dir("lock-profile");
+    let store = tmp.join("store");
+    let proj = tmp.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    let graft_file = proj.join("graft.graft");
+    fs::write(
+        &graft_file,
+        r#"
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
+let default = shell {
+    env = compose debian.{ bash, jq },
+}
+"#,
+    )
+    .unwrap();
+    let lock_file = proj.join("graft.lock");
+
+    // Missing lockfile -> `graft lock --check` fails cleanly
+    let miss = Command::new(graft_bin())
+        .args(["lock", "graft.graft", "--check", "-o", "graft.lock"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(!miss.status.success());
+
+    // Matching lockfile -> `graft lock --check` passes offline
+    let matching_lock = r#"{
+  "version": 1,
+  "environments": {
+    "primary": {
+      "domain": "debian:trixie:x86_64",
+      "provider": "debian",
+      "release": "trixie",
+      "arch": "x86_64",
+      "roots": ["bash", "jq"],
+      "packages": []
+    }
+  }
+}"#;
+    fs::write(&lock_file, matching_lock).unwrap();
+    let ok = Command::new(graft_bin())
+        .args(["lock", "graft.graft", "--check", "-o", "graft.lock"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "lock --check should pass: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("OK:"));
+
+    // Outdated lockfile -> `graft lock --check` fails cleanly
+    fs::write(
+        &graft_file,
+        r#"
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
+let default = shell {
+    env = compose debian.{ bash, jq, curl },
+}
+"#,
+    )
+    .unwrap();
+    let stale = Command::new(graft_bin())
+        .args(["lock", "graft.graft", "--check", "-o", "graft.lock"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("out of date"));
+
+    // Profile self-install + remove + diff works offline
+    let si = Command::new(graft_bin())
+        .arg("self-install")
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(si.status.success(), "{}", String::from_utf8_lossy(&si.stderr));
+
+    let rm = Command::new(graft_bin())
+        .args(["remove", "graft"])
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(rm.status.success(), "{}", String::from_utf8_lossy(&rm.stderr));
+
+    let diff = Command::new(graft_bin())
+        .args(["profile", "diff", "1", "2"])
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        diff.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let diff_out = String::from_utf8_lossy(&diff.stdout);
+    assert!(diff_out.contains("- graft"), "{}", diff_out);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
