@@ -165,6 +165,12 @@ pub enum Commands {
         /// Target binding name (defaults to `default`)
         #[arg(short, long)]
         target: Option<String>,
+        /// Replay strictly from graft.lock without contacting upstream indices
+        #[arg(long)]
+        locked: bool,
+        /// Force refresh of cached upstream registry indices
+        #[arg(long)]
+        refresh: bool,
     },
     /// Upgrade one or all installed profile packages (re-fetches upstream indices / rebuilds from origin)
     Upgrade {
@@ -318,6 +324,9 @@ pub enum HomeAction {
         /// Evaluate and build without modifying `$HOME` symlinks
         #[arg(long)]
         dry_run: bool,
+        /// Replay strictly from graft.lock without contacting upstream indices
+        #[arg(long)]
+        locked: bool,
     },
     /// List declarative home generations
     Generations {

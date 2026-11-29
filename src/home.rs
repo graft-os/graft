@@ -2,7 +2,7 @@ use crate::builder;
 use crate::lang::eval::{EnvSpec, HomeSpec};
 use crate::registry::{self, solver};
 use crate::runtime;
-use crate::store::lockfile::LockedEnv;
+use crate::store::lockfile::{LockedEnv, Lockfile};
 use crate::store::{sha256_hex, Store, StoreLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,6 +101,18 @@ impl HomeManager {
         base_dir: &Path,
         dry_run: bool,
     ) -> Result<HomeSwitchResult, String> {
+        self.switch_with_lock(spec, store, base_dir, None, dry_run)
+    }
+
+    /// Like `switch`, while optionally replaying environments strictly from `lock` (`--locked`).
+    pub fn switch_with_lock(
+        &self,
+        spec: &HomeSpec,
+        store: &Store,
+        base_dir: &Path,
+        lock: Option<&Lockfile>,
+        dry_run: bool,
+    ) -> Result<HomeSwitchResult, String> {
         let _lock = if !dry_run {
             Some(StoreLock::acquire(self.root.join(".home.lock"))?)
         } else {
@@ -134,7 +146,14 @@ impl HomeManager {
 
         // 1. Optional shared base environment (`home.env`) — expose only requested root packages
         if let Some(ref env_spec) = spec.env {
-            let locked = resolve_and_fetch(env_spec, store)?;
+            let locked = if let Some(lf) = lock {
+                lf.environments
+                    .get("home.env")
+                    .cloned()
+                    .ok_or("missing 'home.env' in graft.lock (re-run `graft lock`)")?
+            } else {
+                resolve_and_fetch(env_spec, store)?
+            };
             for lp in &locked.packages {
                 locked_pkg_shas.insert(lp.sha256.clone());
             }
@@ -149,7 +168,24 @@ impl HomeManager {
         // 2. Isolated packages (`home.packages`) — expose only requested root packages
         let primary_domain = spec.env.as_ref().map(|e| e.domain.to_string());
         for (idx, app) in spec.packages.iter().enumerate() {
-            let locked = resolve_and_fetch(&app.env, store)?;
+            let lock_key = format!(
+                "home.pkg-{}-{}",
+                idx,
+                app.primary_pkg.as_deref().unwrap_or("app")
+            );
+            let locked = if let Some(lf) = lock {
+                lf.environments
+                    .get(&lock_key)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "missing '{}' in graft.lock (re-run `graft lock`)",
+                            lock_key
+                        )
+                    })?
+            } else {
+                resolve_and_fetch(&app.env, store)?
+            };
             if primary_domain.as_deref() != Some(locked.domain.as_str()) {
                 let gpu_pkgs =
                     solver::detect_gpu_abi_packages(locked.packages.iter().map(|p| &p.name));
@@ -179,18 +215,31 @@ impl HomeManager {
         }
 
         // 3. Custom builds (`home.builds`)
-        for bspec in &spec.builds {
-            let tc = bspec
-                .toolchain
-                .as_ref()
-                .ok_or_else(|| format!("home build '{}' requires `toolchain`", bspec.name))?;
-            let tc_locked = resolve_and_fetch(tc, store)?;
+        for (bidx, bspec) in spec.builds.iter().enumerate() {
+            let lock_key = format!("home.build-{}-{}", bidx, bspec.name);
+            let tc_locked = if let Some(lf) = lock {
+                lf.environments
+                    .get(&lock_key)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "missing '{}' in graft.lock (re-run `graft lock`)",
+                            lock_key
+                        )
+                    })?
+            } else {
+                let tc = bspec
+                    .toolchain
+                    .as_ref()
+                    .ok_or_else(|| format!("home build '{}' requires `toolchain`", bspec.name))?;
+                resolve_and_fetch(tc, store)?
+            };
             for lp in &tc_locked.packages {
                 locked_pkg_shas.insert(lp.sha256.clone());
             }
             let (tc_hash, tc_rootfs) =
                 store.materialize_fhs_env(&tc_locked.domain, &tc_locked.packages)?;
-            let res = builder::run_build(bspec, &tc_locked, base_dir, store, None)?;
+            let res = builder::run_build_with_lock(bspec, &tc_locked, lock, base_dir, store, None)?;
             let out_bin = res.output_dir.join("bin");
             if out_bin.exists() {
                 let build_shims = store

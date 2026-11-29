@@ -125,7 +125,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             recommends,
             check,
         } => {
-            let (name, val) = eval_target(&file, target.as_deref(), false)?;
+            let (name, val) = eval_target_with_priority(&file, target.as_deref(), TargetMode::Lock)?;
             if check {
                 let existing = Lockfile::load(&output).map_err(|e| {
                     format!(
@@ -312,13 +312,16 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Commands::Install {
             installable,
             target,
+            locked,
+            refresh,
         } => {
             let store = Store::open(Store::default_root())?;
             let profile = ProfileManager::open(&store)?;
             install_installable(
                 installable.as_deref(),
                 target.as_deref(),
-                false,
+                locked,
+                refresh,
                 false,
                 &store,
                 &profile,
@@ -497,6 +500,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     file,
                     target,
                     dry_run,
+                    locked,
                 } => {
                     let src = read_source(&file)?;
                     let filename = file.display().to_string();
@@ -523,7 +527,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                         other => return Err(format!("expected Home, found {}", other)),
                     };
                     let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
-                    let res = hm.switch(&spec, &store, base_dir, dry_run)?;
+                    let lock_opt = if locked {
+                        Some(Lockfile::load(&base_dir.join("graft.lock"))?)
+                    } else {
+                        None
+                    };
+                    let res = hm.switch_with_lock(&spec, &store, base_dir, lock_opt.as_ref(), dry_run)?;
                     println!(
                         "{} Home Generation #{} ({})",
                         if res.dry_run { "DRY-RUN" } else { "SWITCHED ->" },
@@ -817,14 +826,16 @@ fn run_upgrade(name: Option<&str>, store: &Store, profile: &ProfileManager) -> R
             }
             _ => true,
         };
-        install_installable(Some(&origin), None, should_refresh, true, store, profile)?;
+        install_installable(Some(&origin), None, false, should_refresh, true, store, profile)?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_installable(
     installable: Option<&str>,
     target: Option<&str>,
+    locked_mode: bool,
     refresh: bool,
     skip_if_unchanged: bool,
     store: &Store,
@@ -835,6 +846,9 @@ fn install_installable(
 
     match parsed {
         InstallableRef::Registry { domain, packages } => {
+            if locked_mode {
+                return Err("`--locked` requires a local .graft file with a graft.lock".to_string());
+            }
             let mut changed = false;
             for pkg_name in packages {
                 let env = EnvSpec {
@@ -921,17 +935,38 @@ fn install_installable(
                     })?
             };
 
+            let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
+            let lock_opt = if locked_mode {
+                Some(Lockfile::load(&base_dir.join("graft.lock"))?)
+            } else {
+                None
+            };
+
             match val {
                 Value::Build(spec) => {
-                    let tc = spec
-                        .toolchain
-                        .as_ref()
-                        .ok_or("build.toolchain is required")?;
-                    let tc_locked = resolve_and_fetch_env(tc, store, refresh)?;
+                    let tc_locked = if let Some(ref lf) = lock_opt {
+                        lf.environments
+                            .get("toolchain")
+                            .or_else(|| lf.environments.values().next())
+                            .cloned()
+                            .ok_or("no toolchain environment found in graft.lock")?
+                    } else {
+                        let tc = spec
+                            .toolchain
+                            .as_ref()
+                            .ok_or("build.toolchain is required")?;
+                        resolve_and_fetch_env(tc, store, refresh)?
+                    };
                     let (tc_hash, tc_rootfs) =
                         store.materialize_fhs_env(&tc_locked.domain, &tc_locked.packages)?;
-                    let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
-                    let res = builder::run_build(&spec, &tc_locked, base_dir, store, None)?;
+                    let res = builder::run_build_with_lock(
+                        &spec,
+                        &tc_locked,
+                        lock_opt.as_ref(),
+                        base_dir,
+                        store,
+                        None,
+                    )?;
                     if skip_if_unchanged
                         && existing
                             .installed
@@ -975,7 +1010,15 @@ fn install_installable(
                     println!("  PATH entry: {}", profile.active_bin_dir().display());
                 }
                 Value::App(app) => {
-                    let locked = resolve_and_fetch_env(&app.env, store, refresh)?;
+                    let locked = if let Some(ref lf) = lock_opt {
+                        lf.environments
+                            .get("primary")
+                            .or_else(|| lf.environments.values().next())
+                            .cloned()
+                            .ok_or("no environment found in graft.lock")?
+                    } else {
+                        resolve_and_fetch_env(&app.env, store, refresh)?
+                    };
                     let (hash, rootfs) =
                         store.materialize_fhs_env(&locked.domain, &locked.packages)?;
                     let pkg_label = app.primary_pkg.unwrap_or(binding_name);
@@ -1022,11 +1065,19 @@ fn install_installable(
                     println!("  PATH entry: {}", profile.active_bin_dir().display());
                 }
                 Value::Pkg(pkg) => {
-                    let env = EnvSpec {
-                        domain: pkg.domain.clone(),
-                        packages: vec![pkg.clone()],
+                    let locked = if let Some(ref lf) = lock_opt {
+                        lf.environments
+                            .get("primary")
+                            .or_else(|| lf.environments.values().next())
+                            .cloned()
+                            .ok_or("no environment found in graft.lock")?
+                    } else {
+                        let env = EnvSpec {
+                            domain: pkg.domain.clone(),
+                            packages: vec![pkg.clone()],
+                        };
+                        resolve_and_fetch_env(&env, store, refresh)?
                     };
-                    let locked = resolve_and_fetch_env(&env, store, refresh)?;
                     let (hash, rootfs) =
                         store.materialize_fhs_env(&locked.domain, &locked.packages)?;
                     if skip_if_unchanged
@@ -1737,6 +1788,7 @@ pub(crate) enum TargetMode {
     Develop,
     Run,
     Build,
+    Lock,
 }
 
 fn eval_target(
@@ -1784,6 +1836,15 @@ pub(crate) fn eval_target_with_priority(
                 v,
                 Value::Build(_) | Value::App(_) | Value::Pkg(_) | Value::Shell(_) | Value::Env(_)
             ),
+            TargetMode::Lock => matches!(
+                v,
+                Value::Shell(_)
+                    | Value::Build(_)
+                    | Value::Env(_)
+                    | Value::App(_)
+                    | Value::Pkg(_)
+                    | Value::Home(_)
+            ),
         };
         if matches_default {
             return Ok(("default".to_string(), v.clone()));
@@ -1820,6 +1881,21 @@ pub(crate) fn eval_target_with_priority(
             }
             for (k, v) in &output.bindings {
                 if matches!(v, Value::Shell(_) | Value::Env(_)) {
+                    return Ok((k.clone(), v.clone()));
+                }
+            }
+        }
+        TargetMode::Lock => {
+            for (k, v) in &output.bindings {
+                if matches!(
+                    v,
+                    Value::Shell(_)
+                        | Value::Build(_)
+                        | Value::Env(_)
+                        | Value::App(_)
+                        | Value::Pkg(_)
+                        | Value::Home(_)
+                ) {
                     return Ok((k.clone(), v.clone()));
                 }
             }
@@ -1880,9 +1956,32 @@ fn resolve_and_lock_value_opts(
             let locked = resolve_and_fetch_env_opts(&env, store, refresh, recommends)?;
             lock.environments.insert("primary".to_string(), locked);
         }
+        Value::Home(h) => {
+            if let Some(ref env) = h.env {
+                let locked = resolve_and_fetch_env_opts(env, store, refresh, recommends)?;
+                lock.environments.insert("home.env".to_string(), locked);
+            }
+            for (idx, app) in h.packages.iter().enumerate() {
+                let locked = resolve_and_fetch_env_opts(&app.env, store, refresh, recommends)?;
+                let key = format!(
+                    "home.pkg-{}-{}",
+                    idx,
+                    app.primary_pkg.as_deref().unwrap_or("app")
+                );
+                lock.environments.insert(key, locked);
+            }
+            for (bidx, b) in h.builds.iter().enumerate() {
+                let mut tcs = Vec::new();
+                collect_build_toolchains(b, &format!("home.build-{}-{}", bidx, b.name), &mut tcs);
+                for (key, tc) in tcs {
+                    let locked = resolve_and_fetch_env_opts(&tc, store, refresh, recommends)?;
+                    lock.environments.insert(key, locked);
+                }
+            }
+        }
         other => {
             return Err(format!(
-                "cannot lock value of type {} (expected Env, Shell, Build, App, or Pkg)",
+                "cannot lock value of type {} (expected Env, Shell, Build, App, Pkg, or Home)",
                 other
             ))
         }
@@ -1984,6 +2083,34 @@ fn lockfile_matches_value(lock: &Lockfile, val: &Value) -> bool {
                 }
             }
             lock.environments.len() == expected_count
+        }
+        Value::Home(h) => {
+            let mut expected: BTreeMap<String, EnvSpec> = BTreeMap::new();
+            if let Some(ref env) = h.env {
+                expected.insert("home.env".to_string(), env.clone());
+            }
+            for (idx, app) in h.packages.iter().enumerate() {
+                let key = format!(
+                    "home.pkg-{}-{}",
+                    idx,
+                    app.primary_pkg.as_deref().unwrap_or("app")
+                );
+                expected.insert(key, app.env.clone());
+            }
+            for (bidx, b) in h.builds.iter().enumerate() {
+                let mut tcs = Vec::new();
+                collect_build_toolchains(b, &format!("home.build-{}-{}", bidx, b.name), &mut tcs);
+                for (k, tc) in tcs {
+                    expected.insert(k, tc);
+                }
+            }
+            lock.environments.len() == expected.len()
+                && expected.iter().all(|(k, env)| {
+                    lock.environments
+                        .get(k)
+                        .map(|le| env_matches_locked(env, le))
+                        .unwrap_or(false)
+                })
         }
         _ => false,
     }

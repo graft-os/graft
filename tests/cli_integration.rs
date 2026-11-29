@@ -498,6 +498,48 @@ let default = home {{
     assert!(pr2.status.success(), "{}", String::from_utf8_lossy(&pr2.stderr));
     assert!(String::from_utf8_lossy(&pr2.stdout).contains("Pruned 1 home generation(s): [1]"));
 
+    // Lock `home.graft`, verify `--check`, and replay `home switch --locked` 100% offline!
+    let lock_path = tmp.join("graft.lock");
+    let lk = Command::new(graft_bin())
+        .arg("lock")
+        .arg(&cfg)
+        .arg("-o")
+        .arg(&lock_path)
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(lk.status.success(), "{}", String::from_utf8_lossy(&lk.stderr));
+    let lkc = Command::new(graft_bin())
+        .args(["lock", "--check"])
+        .arg(&cfg)
+        .arg("-o")
+        .arg(&lock_path)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(lkc.status.success(), "{}", String::from_utf8_lossy(&lkc.stderr));
+    let sw_locked = Command::new(graft_bin())
+        .args(["home", "switch", "--locked"])
+        .arg(&cfg)
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        sw_locked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sw_locked.stderr)
+    );
+    let hg_json = Command::new(graft_bin())
+        .args(["home", "generations", "--json"])
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(hg_json.status.success());
+    let parsed_hg: serde_json::Value = serde_json::from_slice(&hg_json.stdout).unwrap();
+    assert_eq!(parsed_hg["current_generation"], 3);
+
     // Verify `graft completions` for bash, zsh, fish and error on unknown shell
     for sh in ["bash", "zsh", "fish"] {
         let comp = Command::new(graft_bin())
