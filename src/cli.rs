@@ -22,6 +22,8 @@ pub enum StoreAction {
         #[arg(long)]
         repair: bool,
     },
+    /// Clear cached upstream distro index files under `<store>/indices` (keeps CAS packages/envs)
+    CleanCache,
 }
 
 #[derive(Subcommand)]

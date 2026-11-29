@@ -182,13 +182,23 @@ pub fn run_doctor() -> Result<(), String> {
             })
     );
     println!(
-        "  CAS store          : {} ({} pkg(s), {} env(s), {} build(s), {} blob(s), {:.2} MB)",
+        "  Offline mode       : {}",
+        if registry::is_offline() {
+            "enabled (GRAFT_OFFLINE=1)"
+        } else {
+            "disabled"
+        }
+    );
+    println!(
+        "  CAS store          : {} ({} pkg(s), {} env(s), {} build(s), {} blob(s), {:.2} MB; {} index file(s), {:.2} MB)",
         store.root.display(),
         stats.package_count,
         stats.env_count,
         stats.build_count,
         stats.object_count,
-        stats.objects_bytes as f64 / (1024.0 * 1024.0)
+        stats.objects_bytes as f64 / (1024.0 * 1024.0),
+        stats.index_cache_files,
+        stats.index_cache_bytes as f64 / (1024.0 * 1024.0)
     );
     println!(
         "  Active profile     : {} (on PATH: {})",

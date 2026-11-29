@@ -151,13 +151,15 @@ fn load_debian_suite(
             cache_tag, component, deb_arch, ext
         ));
 
-        let cached_ok = !refresh
-            && fs::read(&cache_file)
-                .map(|b| sha256_hex(&b) == expected)
-                .unwrap_or(false);
-        let raw_bytes = if cached_ok {
+        let cached = if !refresh {
             fs::read(&cache_file)
-                .map_err(|e| format!("failed reading cached Debian index: {}", e))?
+                .ok()
+                .filter(|b| sha256_hex(b) == expected)
+        } else {
+            None
+        };
+        let raw_bytes = if let Some(buf) = cached {
+            buf
         } else {
             eprintln!("  [fetch] {}", url);
             let buf = http_get_bytes(&url)?;
@@ -287,19 +289,20 @@ fn verify_inrelease_signature(bytes: &[u8], cache_path: &Path) -> Result<(), Str
 
 /// Parses RFC822-style Debian `Packages` stanzas into `RegistryIndex`.
 pub fn parse_debian_packages(text: &str, mirror_base: &str, index: &mut RegistryIndex) {
+    let base = mirror_base.trim_end_matches('/');
     for stanza in text.split("\n\n") {
         let stanza = stanza.trim();
         if stanza.is_empty() {
             continue;
         }
-        let mut name = String::new();
-        let mut version = String::new();
-        let mut arch = String::new();
-        let mut description = String::new();
-        let mut filename = String::new();
+        let mut name = "";
+        let mut version = "";
+        let mut arch = "";
+        let mut description = "";
+        let mut filename = "";
         let mut size = 0u64;
         let mut installed_size = 0u64;
-        let mut sha256 = String::new();
+        let mut sha256 = "";
         let mut depends = Vec::new();
         let mut recommends = Vec::new();
         let mut provides = Vec::new();
@@ -307,20 +310,21 @@ pub fn parse_debian_packages(text: &str, mirror_base: &str, index: &mut Registry
         let mut essential = false;
 
         for line in stanza.lines() {
-            if line.starts_with(' ') || line.starts_with('\t') {
+            let first = line.as_bytes().first().copied();
+            if matches!(first, Some(b' ' | b'\t') | None) {
                 continue;
             }
             if let Some((k, v)) = line.split_once(':') {
                 let v = v.trim();
                 match k {
-                    "Package" => name = v.to_string(),
-                    "Version" => version = v.to_string(),
-                    "Architecture" => arch = v.to_string(),
-                    "Description" => description = v.to_string(),
-                    "Filename" => filename = v.to_string(),
+                    "Package" => name = v,
+                    "Version" => version = v,
+                    "Architecture" => arch = v,
+                    "Description" => description = v,
+                    "Filename" => filename = v,
                     "Size" => size = v.parse().unwrap_or(0),
                     "Installed-Size" => installed_size = v.parse::<u64>().unwrap_or(0) * 1024,
-                    "SHA256" => sha256 = v.to_string(),
+                    "SHA256" => sha256 = v,
                     "Depends" | "Pre-Depends" => {
                         parse_debian_relation_list(v, &mut depends);
                     }
@@ -350,16 +354,19 @@ pub fn parse_debian_packages(text: &str, mirror_base: &str, index: &mut Registry
         }
 
         if !name.is_empty() && !version.is_empty() && !filename.is_empty() {
-            let download_url = format!("{}/{}", mirror_base.trim_end_matches('/'), filename);
+            let mut download_url = String::with_capacity(base.len() + 1 + filename.len());
+            download_url.push_str(base);
+            download_url.push('/');
+            download_url.push_str(filename);
             index.insert(PackageMeta {
-                name,
-                version,
-                arch,
-                description,
+                name: name.to_string(),
+                version: version.to_string(),
+                arch: arch.to_string(),
+                description: description.to_string(),
                 license: String::new(),
                 size,
                 installed_size,
-                upstream_checksum: sha256,
+                upstream_checksum: sha256.to_string(),
                 download_url,
                 depends,
                 recommends,

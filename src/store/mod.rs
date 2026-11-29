@@ -61,6 +61,8 @@ pub struct StoreStats {
     pub env_count: usize,
     pub build_count: usize,
     pub objects_bytes: u64,
+    pub index_cache_files: usize,
+    pub index_cache_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -967,13 +969,54 @@ impl Store {
             }
         }
 
+        let mut index_cache_files = 0usize;
+        let mut index_cache_bytes = 0u64;
+        if let Ok(entries) = fs::read_dir(self.root.join("indices")) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        index_cache_files += 1;
+                        index_cache_bytes += meta.len();
+                    }
+                }
+            }
+        }
+
         StoreStats {
             package_count,
             object_count,
             env_count,
             build_count,
             objects_bytes,
+            index_cache_files,
+            index_cache_bytes,
         }
+    }
+
+    /// Removes cached upstream registry index files under `<store>/indices` without touching
+    /// installed CAS blobs, packages, environments, or builds.
+    pub fn clean_index_cache(&self) -> Result<(usize, u64), String> {
+        let dir = self.root.join("indices");
+        let mut removed = 0usize;
+        let mut reclaimed = 0u64;
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = path.symlink_metadata() {
+                    if meta.is_file() || meta.file_type().is_symlink() {
+                        reclaimed += meta.len();
+                        fs::remove_file(&path)
+                            .map_err(|e| format!("remove {}: {}", path.display(), e))?;
+                        removed += 1;
+                    } else if meta.is_dir() {
+                        fs::remove_dir_all(&path)
+                            .map_err(|e| format!("remove dir {}: {}", path.display(), e))?;
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        Ok((removed, reclaimed))
     }
 
     /// Garbage-collects unreferenced `envs/`, `builds/`, `packages/`, and orphaned CAS blobs in `objects/`.

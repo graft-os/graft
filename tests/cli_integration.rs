@@ -259,5 +259,27 @@ let default = shell {
     let diff_out = String::from_utf8_lossy(&diff.stdout);
     assert!(diff_out.contains("- graft"), "{}", diff_out);
 
+    // Offline mode refuses network fetches immediately and `store clean-cache` clears indices only
+    let offline_search = Command::new(graft_bin())
+        .args(["search", "jq"])
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(!offline_search.status.success());
+    let off_err = String::from_utf8_lossy(&offline_search.stderr);
+    assert!(off_err.contains("offline mode"), "{}", off_err);
+
+    fs::create_dir_all(store.join("indices")).unwrap();
+    fs::write(store.join("indices/fake-index.gz"), b"dummy-cache-bytes").unwrap();
+    let clean = Command::new(graft_bin())
+        .args(["store", "clean-cache"])
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
+    assert!(String::from_utf8_lossy(&clean.stdout).contains("Cleared 1 cached index file(s)"));
+    assert!(!store.join("indices/fake-index.gz").exists());
+
     let _ = fs::remove_dir_all(&tmp);
 }

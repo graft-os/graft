@@ -14,14 +14,23 @@ use std::time::Duration;
 
 const DEFAULT_INDEX_TTL_SECS: u64 = 6 * 3600;
 
+/// Returns true when global offline mode is enabled via `GRAFT_OFFLINE=1` (or `true`/`yes`).
+pub fn is_offline() -> bool {
+    std::env::var("GRAFT_OFFLINE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
 /// Returns true if a cached upstream index file exists and is still fresh.
 /// Immutable pinned snapshots (e.g. `trixie@20251101T000000Z` or Arch `YYYY-MM-DD`) never expire;
 /// live mirrors expire after `GRAFT_INDEX_TTL_SECS` (default 6 hours) so stale URLs do not 404.
+/// In offline mode (`GRAFT_OFFLINE=1`), any existing cached file is treated as fresh unless
+/// `force_refresh` was explicitly requested.
 pub fn cache_is_fresh(path: &Path, immutable: bool, force_refresh: bool) -> bool {
     if force_refresh || !path.exists() {
         return false;
     }
-    if immutable {
+    if immutable || is_offline() {
         return true;
     }
     let ttl_secs = std::env::var("GRAFT_INDEX_TTL_SECS")
@@ -40,7 +49,14 @@ pub fn cache_is_fresh(path: &Path, immutable: bool, force_refresh: bool) -> bool
 }
 
 /// HTTP GET with timeouts and bounded retries for transient network / 5xx mirror errors.
+/// Refuses all network requests immediately when `GRAFT_OFFLINE=1`.
 pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
+    if is_offline() {
+        return Err(format!(
+            "offline mode (GRAFT_OFFLINE=1): refused network fetch for {}",
+            url
+        ));
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60))

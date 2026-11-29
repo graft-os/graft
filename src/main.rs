@@ -713,6 +713,18 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 ExitCode::FAILURE
             })
         }
+        Commands::Store {
+            action: Some(StoreAction::CleanCache),
+        } => {
+            let store = Store::open(Store::default_root())?;
+            let (removed, reclaimed) = store.clean_index_cache()?;
+            println!(
+                "Cleared {} cached index file(s) ({:.2} MB reclaimed).",
+                removed,
+                reclaimed as f64 / (1024.0 * 1024.0)
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Store { action: None } => {
             let store = Store::open(Store::default_root())?;
             let stats = store.stats();
@@ -725,6 +737,11 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             );
             println!("  Composed FHS envs : {}", stats.env_count);
             println!("  Cached builds     : {}", stats.build_count);
+            println!(
+                "  Index cache files : {} ({:.2} MB)",
+                stats.index_cache_files,
+                stats.index_cache_bytes as f64 / (1024.0 * 1024.0)
+            );
             Ok(ExitCode::SUCCESS)
         }
         Commands::ExecRootfs {
