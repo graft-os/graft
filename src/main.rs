@@ -167,6 +167,23 @@ enum Commands {
     },
     /// Check local Graft environment health (isolation backend, keyring/gpgv, CAS store, PATH)
     Doctor,
+    /// Scaffold a Debian Trixie `graft.graft` file in the current directory (auto-detects Rust/Python/Node)
+    Init {
+        /// Overwrite an existing `graft.graft`
+        #[arg(long)]
+        force: bool,
+    },
+    /// Resolve and inspect the transitive dependency closure without downloading packages
+    Tree {
+        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target` or `debian#jq`)
+        installable: Option<String>,
+        /// Target binding name
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Force refresh of cached upstream registry indices
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Self-host: install `graft` itself into CAS and `~/.graft/profile/bin/graft`
     SelfInstall {
         /// Build a fresh optimized release binary with `cargo build --release` before installing
@@ -712,6 +729,18 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             run_doctor()?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Init { force } => {
+            run_init(force)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Tree {
+            installable,
+            target,
+            refresh,
+        } => {
+            run_tree(installable.as_deref(), target.as_deref(), refresh)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::SelfInstall { release } => {
             let store = Store::open(Store::default_root())?;
             let profile = ProfileManager::open(&store)?;
@@ -1080,6 +1109,179 @@ fn run_doctor() -> Result<(), String> {
             "  Tip                : export PATH=\"{}:$PATH\"",
             profile_bin.display()
         );
+    }
+    Ok(())
+}
+
+fn generate_init_template(dir: &Path) -> (&'static str, String) {
+    let arch = default_arch();
+    if dir.join("Cargo.toml").exists() {
+        (
+            "Rust",
+            format!(
+                "-- Graft project configuration (Debian 13 \"trixie\" Rust toolchain)\n\
+                 import debian from registry.debian {{ release = \"trixie\", arch = \"{arch}\" }}\n\n\
+                 let default = shell {{\n\
+                   env = compose debian.{{ bash, coreutils, rustc, cargo, gcc, libc6-dev, pkg-config, ca-certificates }},\n\
+                   vars = {{\n\
+                     RUST_BACKTRACE = \"1\",\n\
+                   }},\n\
+                 }}\n"
+            ),
+        )
+    } else if dir.join("pyproject.toml").exists() || dir.join("requirements.txt").exists() {
+        (
+            "Python",
+            format!(
+                "-- Graft project configuration (Debian 13 \"trixie\" Python environment)\n\
+                 import debian from registry.debian {{ release = \"trixie\", arch = \"{arch}\" }}\n\n\
+                 let default = shell {{\n\
+                   env = compose debian.{{ bash, coreutils, python3, python3-venv, ca-certificates, git }},\n\
+                 }}\n"
+            ),
+        )
+    } else if dir.join("package.json").exists() {
+        (
+            "Node.js",
+            format!(
+                "-- Graft project configuration (Debian 13 \"trixie\" Node.js environment)\n\
+                 import debian from registry.debian {{ release = \"trixie\", arch = \"{arch}\" }}\n\n\
+                 let default = shell {{\n\
+                   env = compose debian.{{ bash, coreutils, nodejs, npm, ca-certificates, git }},\n\
+                 }}\n"
+            ),
+        )
+    } else {
+        (
+            "Generic",
+            format!(
+                "-- Graft project configuration (Debian 13 \"trixie\" dev shell)\n\
+                 import debian from registry.debian {{ release = \"trixie\", arch = \"{arch}\" }}\n\n\
+                 let default = shell {{\n\
+                   env = compose debian.{{ bash, coreutils, git, curl, ca-certificates, jq }},\n\
+                   vars = {{\n\
+                     GREETING = \"Welcome to Graft!\",\n\
+                   }},\n\
+                 }}\n"
+            ),
+        )
+    }
+}
+
+fn run_init(force: bool) -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("getcwd: {}", e))?;
+    let out = cwd.join("graft.graft");
+    if out.exists() && !force {
+        return Err(format!(
+            "{} already exists (pass `--force` to overwrite)",
+            out.display()
+        ));
+    }
+    let (kind, content) = generate_init_template(&cwd);
+    fs::write(&out, content).map_err(|e| format!("write {}: {}", out.display(), e))?;
+    println!("Created {} ({} Debian Trixie template).", out.display(), kind);
+    println!("  Next: graft check && graft develop");
+    Ok(())
+}
+
+fn run_tree(installable: Option<&str>, target: Option<&str>, refresh: bool) -> Result<(), String> {
+    let parsed = parse_installable(installable, target)?;
+    let store = Store::open(Store::default_root())?;
+    let mut envs: Vec<(String, EnvSpec)> = Vec::new();
+
+    match parsed {
+        InstallableRef::Registry { domain, packages } => {
+            envs.push((
+                "primary".to_string(),
+                EnvSpec {
+                    domain: domain.clone(),
+                    packages: packages
+                        .into_iter()
+                        .map(|name| PkgRef {
+                            domain: domain.clone(),
+                            name,
+                            version_req: None,
+                        })
+                        .collect(),
+                },
+            ));
+        }
+        InstallableRef::File { path, target } => {
+            let (_, val) = eval_target_with_priority(&path, target.as_deref(), TargetMode::Develop)?;
+            match val {
+                Value::Env(e) => envs.push(("primary".into(), e)),
+                Value::App(a) => envs.push(("primary".into(), a.env)),
+                Value::Pkg(p) => envs.push((
+                    "primary".into(),
+                    EnvSpec {
+                        domain: p.domain.clone(),
+                        packages: vec![p],
+                    },
+                )),
+                Value::Build(b) => {
+                    if let Some(tc) = b.toolchain {
+                        envs.push(("toolchain".into(), tc));
+                    }
+                }
+                Value::Shell(sh) => {
+                    if let Some(e) = sh.env {
+                        envs.push(("primary".into(), e));
+                    }
+                    for (i, t) in sh.tools.into_iter().enumerate() {
+                        let k = format!("tool-{}-{}", i, t.primary_pkg.as_deref().unwrap_or("app"));
+                        envs.push((k, t.env));
+                    }
+                }
+                Value::Home(h) => {
+                    if let Some(e) = h.env {
+                        envs.push(("home.env".into(), e));
+                    }
+                    for (i, p) in h.packages.into_iter().enumerate() {
+                        let k = format!("home.pkg-{}-{}", i, p.primary_pkg.as_deref().unwrap_or("app"));
+                        envs.push((k, p.env));
+                    }
+                }
+                other => {
+                    return Err(format!("cannot inspect dependency tree of {}", other));
+                }
+            }
+        }
+    }
+
+    let mut index_cache: BTreeMap<String, registry::RegistryIndex> = BTreeMap::new();
+    for (label, env) in envs {
+        let dkey = env.domain.to_string();
+        if !index_cache.contains_key(&dkey) {
+            let idx = registry::load_registry_index(&env.domain, &store.root, refresh)?;
+            index_cache.insert(dkey.clone(), idx);
+        }
+        let idx = &index_cache[&dkey];
+        let reqs: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
+        let resolved = solver::resolve(idx, &reqs)?;
+        let dl_bytes: u64 = resolved.packages.iter().map(|p| p.size).sum();
+        let inst_bytes: u64 = resolved.packages.iter().map(|p| p.installed_size).sum();
+        println!(
+            "[{}] {} — {} package(s), {:.2} MB download, {:.2} MB installed",
+            label,
+            dkey,
+            resolved.packages.len(),
+            dl_bytes as f64 / (1024.0 * 1024.0),
+            inst_bytes as f64 / (1024.0 * 1024.0)
+        );
+        for pkg in &resolved.packages {
+            let mark = if resolved.roots.contains(&pkg.name) {
+                "*"
+            } else {
+                " "
+            };
+            println!(
+                "  {} {:<30} {:<24} {:>7.1} KB",
+                mark,
+                pkg.name,
+                pkg.version,
+                pkg.size as f64 / 1024.0
+            );
+        }
     }
     Ok(())
 }
@@ -2749,5 +2951,19 @@ oniguruma
         assert!(Cli::try_parse_from(["graft", "search", "ripgrep", "-r", "debian"]).is_ok());
         assert!(Cli::try_parse_from(["graft", "info", "debian#jq"]).is_ok());
         assert!(Cli::try_parse_from(["graft", "doctor"]).is_ok());
+        assert!(Cli::try_parse_from(["graft", "init", "--force"]).is_ok());
+        assert!(Cli::try_parse_from(["graft", "tree", "debian#jq"]).is_ok());
+
+        let tmp = std::env::temp_dir().join(format!("graft-init-tpl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let (kind, tpl) = generate_init_template(&tmp);
+        assert_eq!(kind, "Generic");
+        assert!(lang::check_only(&tpl).is_ok());
+        fs::write(tmp.join("Cargo.toml"), "").unwrap();
+        let (kind_rs, tpl_rs) = generate_init_template(&tmp);
+        assert_eq!(kind_rs, "Rust");
+        assert!(lang::check_only(&tpl_rs).is_ok());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -127,8 +127,10 @@ cargo run -- run examples/cross_distro.graft -- sh -c 'echo "{\"v\":\"cross-dist
 # 8. Run a declarative sandboxed build with CA output hashing
 cargo run -- build examples/custom_build.graft
 
-# 9. Search, inspect, install, remove & roll back packages in ~/.graft/profile/bin
+# 9. Scaffold, inspect closures, search, install, remove & roll back packages
 cargo run -- doctor
+cargo run -- init                        # auto-detects Rust / Python / Node / generic Debian Trixie template
+cargo run -- tree debian#jq              # inspect full dependency closure & download size without fetching
 cargo run -- search ripgrep
 cargo run -- info debian#jq
 cargo run -- install debian#jq

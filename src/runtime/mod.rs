@@ -541,6 +541,19 @@ pub fn exec_build_output(
             if let Ok(term) = std::env::var("TERM") {
                 cmd.arg("--setenv").arg("TERM").arg(term);
             }
+            if let Ok(ct) = std::env::var("COLORTERM") {
+                cmd.arg("--setenv").arg("COLORTERM").arg(ct);
+            }
+            if !extra_vars.contains_key("LANG") {
+                cmd.arg("--setenv").arg("LANG").arg("C.UTF-8");
+            }
+            if !extra_vars.contains_key("SSL_CERT_FILE")
+                && tc_rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file()
+            {
+                cmd.arg("--setenv")
+                    .arg("SSL_CERT_FILE")
+                    .arg("/etc/ssl/certs/ca-certificates.crt");
+            }
             for (k, v) in extra_vars {
                 cmd.arg("--setenv").arg(k).arg(v);
             }
@@ -714,6 +727,19 @@ pub fn exec_in_rootfs(
             if let Ok(term) = std::env::var("TERM") {
                 cmd.arg("--setenv").arg("TERM").arg(term);
             }
+            if let Ok(ct) = std::env::var("COLORTERM") {
+                cmd.arg("--setenv").arg("COLORTERM").arg(ct);
+            }
+            if !extra_vars.contains_key("LANG") {
+                cmd.arg("--setenv").arg("LANG").arg("C.UTF-8");
+            }
+            if !extra_vars.contains_key("SSL_CERT_FILE")
+                && rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file()
+            {
+                cmd.arg("--setenv")
+                    .arg("SSL_CERT_FILE")
+                    .arg("/etc/ssl/certs/ca-certificates.crt");
+            }
             for (k, v) in extra_vars {
                 cmd.arg("--setenv").arg(k).arg(v);
             }
@@ -850,6 +876,17 @@ fn exec_via_unshare(
         .env("GRAFT_ENV", "1");
     if let Ok(term) = std::env::var("TERM") {
         cmd.env("TERM", term);
+    }
+    if let Ok(ct) = std::env::var("COLORTERM") {
+        cmd.env("COLORTERM", ct);
+    }
+    if !extra_vars.contains_key("LANG") {
+        cmd.env("LANG", "C.UTF-8");
+    }
+    if !extra_vars.contains_key("SSL_CERT_FILE")
+        && rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file()
+    {
+        cmd.env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt");
     }
     for (k, v) in extra_vars {
         cmd.env(k, v);

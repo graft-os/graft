@@ -1187,6 +1187,95 @@ fn ensure_fhs_compat_symlinks(rootfs: &Path) {
             }
         }
     }
+
+    // Standard Debian alternative symlinks (normally created by `update-alternatives` postinst)
+    // so compilers (`cc`/`c++`), `awk`, `vim`/`vi`, and `pager` work out of the box.
+    for (link_name, candidates) in [
+        ("cc", &["gcc", "clang"][..]),
+        ("c++", &["g++", "clang++"][..]),
+        ("awk", &["gawk", "mawk", "nawk"][..]),
+        ("vim", &["vim.basic", "vim.nox", "vim.gtk3", "vim.tiny"][..]),
+        ("vi", &["vim", "vim.basic", "vim.tiny", "nvi"][..]),
+        ("pager", &["less", "more"][..]),
+    ] {
+        let dst = rootfs.join("usr/bin").join(link_name);
+        if dst.symlink_metadata().is_err() && rootfs.join("usr/bin").is_dir() {
+            for cand in candidates {
+                if rootfs.join("usr/bin").join(cand).symlink_metadata().is_ok() {
+                    let _ = symlink(cand, &dst);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Deterministic pure-Rust CA certificate bundle synthesis (replaces Debian `update-ca-certificates`
+    // postinst) so TLS/HTTPS works out of the box for curl, git, cargo, python, node, etc.
+    synthesize_ca_bundle(rootfs);
+}
+
+fn synthesize_ca_bundle(rootfs: &Path) {
+    let ca_src = rootfs.join("usr/share/ca-certificates");
+    if !ca_src.is_dir() {
+        return;
+    }
+    let bundle_path = rootfs.join("etc/ssl/certs/ca-certificates.crt");
+    if bundle_path
+        .symlink_metadata()
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let mut crt_files: Vec<PathBuf> = Vec::new();
+    collect_crt_files(&ca_src, &mut crt_files);
+    if crt_files.is_empty() {
+        return;
+    }
+    crt_files.sort();
+
+    let mut bundle = Vec::new();
+    for crt in crt_files {
+        if let Ok(bytes) = fs::read(&crt) {
+            bundle.extend_from_slice(&bytes);
+            if !bytes.ends_with(b"\n") {
+                bundle.push(b'\n');
+            }
+        }
+    }
+    if bundle.is_empty() {
+        return;
+    }
+    if let Some(parent) = bundle_path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if write_file_unlinked(&bundle_path, &bundle).is_ok() {
+        let _ = fs::set_permissions(&bundle_path, fs::Permissions::from_mode(0o444));
+        let cert_pem = rootfs.join("etc/ssl/cert.pem");
+        if cert_pem.symlink_metadata().is_err() {
+            let _ = symlink("certs/ca-certificates.crt", &cert_pem);
+        }
+    }
+}
+
+fn collect_crt_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = p.symlink_metadata() else { continue };
+        if meta.is_dir() {
+            collect_crt_files(&p, out);
+        } else if meta.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("crt") || e.eq_ignore_ascii_case("pem"))
+                .unwrap_or(false)
+        {
+            out.push(p);
+        }
+    }
 }
 
 fn count_entries(dir: &Path) -> usize {
@@ -1590,6 +1679,44 @@ mod tests {
         let rep = store.verify(false).unwrap();
         assert_eq!(rep.corrupted_objects.len(), 0);
         assert!(rep.objects_checked >= 4 + 8 * 20);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fhs_compat_synthesizes_ca_bundle_and_debian_alternatives() {
+        let base = std::env::temp_dir().join(format!("graft-fhs-compat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("usr/bin")).unwrap();
+        fs::create_dir_all(base.join("usr/share/ca-certificates/mozilla")).unwrap();
+        fs::write(base.join("usr/bin/gcc"), b"elf").unwrap();
+        fs::write(base.join("usr/bin/mawk"), b"elf").unwrap();
+        fs::write(base.join("usr/bin/vim.basic"), b"elf").unwrap();
+        fs::write(
+            base.join("usr/share/ca-certificates/mozilla/a.crt"),
+            b"-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("usr/share/ca-certificates/mozilla/b.crt"),
+            b"-----BEGIN CERTIFICATE-----\nBBB\n-----END CERTIFICATE-----",
+        )
+        .unwrap();
+
+        ensure_fhs_compat_symlinks(&base);
+
+        assert_eq!(fs::read_link(base.join("usr/bin/cc")).unwrap(), Path::new("gcc"));
+        assert_eq!(fs::read_link(base.join("usr/bin/awk")).unwrap(), Path::new("mawk"));
+        assert_eq!(fs::read_link(base.join("usr/bin/vim")).unwrap(), Path::new("vim.basic"));
+        assert_eq!(fs::read_link(base.join("usr/bin/vi")).unwrap(), Path::new("vim"));
+
+        let bundle = fs::read_to_string(base.join("etc/ssl/certs/ca-certificates.crt")).unwrap();
+        assert!(bundle.contains("AAA") && bundle.contains("BBB"));
+        assert!(bundle.ends_with('\n'));
+        assert_eq!(
+            fs::read_link(base.join("etc/ssl/cert.pem")).unwrap(),
+            Path::new("certs/ca-certificates.crt")
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }
