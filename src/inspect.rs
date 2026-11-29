@@ -16,6 +16,7 @@ pub fn run_search(
     reg_spec: &str,
     limit: usize,
     refresh: bool,
+    json: bool,
 ) -> Result<(), String> {
     let domain = parse_registry_spec(reg_spec)?;
     let store = Store::open(Store::default_root())?;
@@ -43,6 +44,32 @@ pub fn run_search(
     }
     matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
     let total = matches.len();
+    if json {
+        let shown: Vec<_> = matches
+            .into_iter()
+            .take(limit)
+            .map(|(_, m)| {
+                serde_json::json!({
+                    "name": m.name,
+                    "version": m.version,
+                    "arch": m.arch,
+                    "size": m.size,
+                    "description": m.description.lines().next().unwrap_or(""),
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({
+            "domain": domain.to_string(),
+            "query": query,
+            "total_matches": total,
+            "results": shown,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&doc).map_err(|e| format!("json serialize: {}", e))?
+        );
+        return Ok(());
+    }
     if total == 0 {
         println!("No packages matching '{}' in {}", query, domain);
     } else {
@@ -355,6 +382,8 @@ pub fn run_tree(
     target: Option<&str>,
     refresh: bool,
     recommends: bool,
+    why: Option<&str>,
+    json: bool,
 ) -> Result<(), String> {
     let parsed = parse_installable(installable, target)?;
     let store = Store::open(Store::default_root())?;
@@ -424,6 +453,7 @@ pub fn run_tree(
     }
 
     let mut index_cache: BTreeMap<String, registry::RegistryIndex> = BTreeMap::new();
+    let mut json_envs = Vec::new();
     for (label, env) in envs {
         let dkey = env.domain.to_string();
         if !index_cache.contains_key(&dkey) {
@@ -441,6 +471,62 @@ pub fn run_tree(
         )?;
         let dl_bytes: u64 = resolved.packages.iter().map(|p| p.size).sum();
         let inst_bytes: u64 = resolved.packages.iter().map(|p| p.installed_size).sum();
+        let gpu_pkgs = solver::detect_gpu_abi_packages(resolved.packages.iter().map(|p| &p.name));
+
+        if let Some(why_pkg) = why {
+            let paths = solver::explain_dependency_paths(&resolved, why_pkg, 8);
+            if json {
+                json_envs.push(serde_json::json!({
+                    "label": label,
+                    "domain": dkey,
+                    "why": why_pkg,
+                    "paths": paths,
+                }));
+            } else if paths.is_empty() {
+                println!(
+                    "[{}] {} — '{}' is not in the resolved closure.",
+                    label, dkey, why_pkg
+                );
+            } else {
+                println!(
+                    "[{}] {} — why '{}' is included ({} shortest chain(s)):",
+                    label,
+                    dkey,
+                    why_pkg,
+                    paths.len()
+                );
+                for chain in paths {
+                    println!("  {}", chain.join(" -> "));
+                }
+            }
+            continue;
+        }
+
+        if json {
+            let pkgs_json: Vec<_> = resolved
+                .packages
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "name": p.name,
+                        "version": p.version,
+                        "size": p.size,
+                        "installed_size": p.installed_size,
+                        "root": resolved.roots.contains(&p.name),
+                    })
+                })
+                .collect();
+            json_envs.push(serde_json::json!({
+                "label": label,
+                "domain": dkey,
+                "download_bytes": dl_bytes,
+                "installed_bytes": inst_bytes,
+                "gpu_abi_packages": gpu_pkgs,
+                "packages": pkgs_json,
+            }));
+            continue;
+        }
+
         println!(
             "[{}] {} — {} package(s), {:.2} MB download, {:.2} MB installed",
             label,
@@ -449,7 +535,6 @@ pub fn run_tree(
             dl_bytes as f64 / (1024.0 * 1024.0),
             inst_bytes as f64 / (1024.0 * 1024.0)
         );
-        let gpu_pkgs = solver::detect_gpu_abi_packages(resolved.packages.iter().map(|p| &p.name));
         if !gpu_pkgs.is_empty() {
             println!(
                 "  [gpu/mesa] pulls driver-coupled graphics libs: {} (prefer primary ABI domain for GPU acceleration)",
@@ -470,6 +555,13 @@ pub fn run_tree(
                 pkg.size as f64 / 1024.0
             );
         }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json_envs)
+                .map_err(|e| format!("json serialize: {}", e))?
+        );
     }
     Ok(())
 }

@@ -329,8 +329,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             registry: reg_spec,
             limit,
             refresh,
+            json,
         } => {
-            run_search(&query, &reg_spec, limit, refresh)?;
+            run_search(&query, &reg_spec, limit, refresh, json)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Info {
@@ -353,8 +354,17 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             target,
             refresh,
             recommends,
+            why,
+            json,
         } => {
-            run_tree(installable.as_deref(), target.as_deref(), refresh, recommends)?;
+            run_tree(
+                installable.as_deref(),
+                target.as_deref(),
+                refresh,
+                recommends,
+                why.as_deref(),
+                json,
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::SelfInstall { release } => {

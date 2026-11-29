@@ -62,6 +62,91 @@ where
     found
 }
 
+/// Explains why `target` appears in a `ResolvedGraph` by finding up to `max_paths` shortest
+/// dependency chains from `graph.roots` to `target` (like `nix why-depends`).
+pub fn explain_dependency_paths(
+    graph: &ResolvedGraph,
+    target: &str,
+    max_paths: usize,
+) -> Vec<Vec<String>> {
+    let selected: BTreeMap<String, PackageMeta> = graph
+        .packages
+        .iter()
+        .map(|p| (p.name.clone(), p.clone()))
+        .collect();
+    let target_name = if selected.contains_key(target) {
+        target.to_string()
+    } else {
+        let alt = target.replace('_', "-");
+        if selected.contains_key(&alt) {
+            alt
+        } else {
+            return Vec::new();
+        }
+    };
+
+    // Build directed dependency adjacency map among selected packages.
+    let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for pkg in &graph.packages {
+        let mut deps = Vec::new();
+        for raw in pkg.depends.iter().chain(pkg.recommends.iter()) {
+            if raw.starts_with('!') {
+                continue;
+            }
+            let alts = parse_alternatives(raw);
+            if let Some(sat) = find_satisfying_selected(&selected, &alts) {
+                if sat != pkg.name && !deps.contains(&sat) {
+                    deps.push(sat);
+                }
+            }
+        }
+        adj.insert(pkg.name.clone(), deps);
+    }
+
+    let mut results: Vec<Vec<String>> = Vec::new();
+    let mut queue: VecDeque<Vec<String>> = VecDeque::new();
+    for root in &graph.roots {
+        queue.push_back(vec![root.clone()]);
+    }
+
+    let mut shortest_len: Option<usize> = None;
+    let mut expanded = 0usize;
+    while let Some(path) = queue.pop_front() {
+        if results.len() >= max_paths || expanded > 10_000 {
+            break;
+        }
+        if let Some(best) = shortest_len {
+            if path.len() > best + 1 {
+                break;
+            }
+        }
+        let Some(last) = path.last() else {
+            continue;
+        };
+        if last == &target_name {
+            if shortest_len.is_none() {
+                shortest_len = Some(path.len());
+            }
+            if !results.contains(&path) {
+                results.push(path);
+            }
+            continue;
+        }
+        expanded += 1;
+        if let Some(nexts) = adj.get(last) {
+            for nxt in nexts {
+                if !path.contains(nxt) {
+                    let mut next_path = path.clone();
+                    next_path.push(nxt.clone());
+                    queue.push_back(next_path);
+                }
+            }
+        }
+    }
+
+    results
+}
+
 /// Resolves transitive dependencies for a set of requested package names in a `RegistryIndex`.
 pub fn resolve(index: &RegistryIndex, requested: &[String]) -> Result<ResolvedGraph, String> {
     resolve_with_options(index, requested, &ResolveOptions::default())
@@ -671,5 +756,24 @@ mod tests {
         assert!(detect_gpu_abi_packages(["glibc", "jq", "oniguruma"]).is_empty());
         let found = detect_gpu_abi_packages(["glibc", "mesa", "libdrm", "vulkan-icd-loader", "jq"]);
         assert_eq!(found, vec!["libdrm", "mesa", "vulkan-icd-loader"]);
+    }
+
+    #[test]
+    fn explains_shortest_dependency_paths() {
+        let idx = index(vec![
+            pkg("app", "1.0", &["liba", "libb"], &[]),
+            pkg("liba", "1.0", &["libssl"], &[]),
+            pkg("libb", "1.0", &["libc"], &[]),
+            pkg("libc", "1.0", &["libssl"], &[]),
+            pkg("libssl", "3.0", &[], &[]),
+        ]);
+        let g = resolve(&idx, &["app".into()]).unwrap();
+        let paths = explain_dependency_paths(&g, "libssl", 5);
+        assert!(
+            paths.contains(&vec!["app".into(), "liba".into(), "libssl".into()]),
+            "{:?}",
+            paths
+        );
+        assert!(explain_dependency_paths(&g, "missing-pkg", 5).is_empty());
     }
 }

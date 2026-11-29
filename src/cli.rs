@@ -180,6 +180,9 @@ pub enum Commands {
         /// Force refresh of cached upstream registry indices
         #[arg(long)]
         refresh: bool,
+        /// Emit search results as machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Show detailed metadata and transitive closure size for a registry package (e.g. `debian#jq`)
     Info {
@@ -214,6 +217,12 @@ pub enum Commands {
         /// Include Debian `Recommends` soft dependencies
         #[arg(long)]
         recommends: bool,
+        /// Explain why a specific package is pulled into the closure (like `nix why-depends`)
+        #[arg(long, value_name = "PKG")]
+        why: Option<String>,
+        /// Emit dependency closure as machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Self-host: install `graft` itself into CAS and `~/.graft/profile/bin/graft`
     SelfInstall {
