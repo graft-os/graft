@@ -190,14 +190,96 @@ pub enum Value {
     System(SystemSpec),
     Home(HomeSpec),
     Closure {
-        params: Vec<String>,
-        body: Expr,
+        params: Rc<Vec<String>>,
+        body: Rc<Expr>,
         env: Env,
     },
     Builtin(String),
 }
 
-pub type Env = BTreeMap<String, Value>;
+/// Evaluation-time size caps, so a runaway `++` doubling fails cleanly instead of OOM.
+const MAX_STRING_BYTES: usize = 64 << 20;
+const MAX_LIST_LEN: usize = 10_000_000;
+
+/// Evaluation environment: a persistent linked list of local bindings (`let`, lambda
+/// parameters, match binders) over a shared map of top-level bindings. Cloning is O(1)
+/// and `insert` pushes a frame without copying anything, so closures can capture and
+/// apply environments cheaply no matter how many (or how large) the globals are.
+#[derive(Clone, Default)]
+pub struct Env {
+    base: Rc<BTreeMap<String, Value>>,
+    frames: Option<Rc<Frame>>,
+}
+
+struct Frame {
+    name: String,
+    value: Value,
+    next: Option<Rc<Frame>>,
+}
+
+impl Env {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Binds `name` in a new innermost frame (shadowing any outer binding).
+    pub fn insert(&mut self, name: String, value: Value) {
+        self.frames = Some(Rc::new(Frame {
+            name,
+            value,
+            next: self.frames.take(),
+        }));
+    }
+
+    /// Binds a top-level name in the shared base map (copy-on-write if captured).
+    pub fn insert_global(&mut self, name: String, value: Value) {
+        debug_assert!(self.frames.is_none(), "globals must not have local frames");
+        Rc::make_mut(&mut self.base).insert(name, value);
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        let mut cur = self.frames.as_deref();
+        while let Some(f) = cur {
+            if f.name == name {
+                return Some(&f.value);
+            }
+            cur = f.next.as_deref();
+        }
+        self.base.get(name)
+    }
+
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+}
+
+impl Drop for Env {
+    // Unlink long frame chains iteratively so dropping them cannot overflow the stack.
+    fn drop(&mut self) {
+        let mut cur = self.frames.take();
+        while let Some(rc) = cur {
+            match Rc::try_unwrap(rc) {
+                Ok(mut frame) => cur = frame.next.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl fmt::Debug for Env {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut locals = Vec::new();
+        let mut cur = self.frames.as_deref();
+        while let Some(fr) = cur {
+            locals.push(fr.name.as_str());
+            cur = fr.next.as_deref();
+        }
+        f.debug_struct("Env")
+            .field("locals", &locals)
+            .field("globals", &self.base.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
 
 /// A record whose fields are already-evaluated values (built by `fromEntries`/`mapValues`).
 fn record_from_values(values: BTreeMap<String, Value>) -> Value {
@@ -443,7 +525,7 @@ impl Evaluator {
     }
 
     pub fn with_base_dir(base_dir: Option<PathBuf>) -> Self {
-        let mut globals = BTreeMap::new();
+        let mut globals = Env::new();
         for name in [
             "compose",
             "isolate",
@@ -483,7 +565,7 @@ impl Evaluator {
             "head",
             "tail",
         ] {
-            globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+            globals.insert_global(name.to_string(), Value::Builtin(name.to_string()));
         }
         Self {
             globals,
@@ -508,7 +590,7 @@ impl Evaluator {
                     let cfg_val = self.eval_expr(config, &self.globals, None, None)?;
                     let domain = self.build_domain(provider, &cfg_val, *span)?;
                     let val = Value::Registry(domain);
-                    self.globals.insert(alias.clone(), val.clone());
+                    self.globals.insert_global(alias.clone(), val.clone());
                     bindings.insert(alias.clone(), val);
                 }
                 Item::ImportFile { alias, path, span } => {
@@ -535,13 +617,13 @@ impl Evaluator {
                     sub_eval.loading.push(canon);
                     let sub_out = sub_eval.eval_program(&sub_prog)?;
                     let val = Value::Module(sub_out.bindings);
-                    self.globals.insert(alias.clone(), val.clone());
+                    self.globals.insert_global(alias.clone(), val.clone());
                     bindings.insert(alias.clone(), val);
                 }
                 Item::Let { name, value, .. } => {
                     let hash = value.canonical_hash();
                     let val = self.eval_expr(value, &self.globals, None, None)?;
-                    self.globals.insert(name.clone(), val.clone());
+                    self.globals.insert_global(name.clone(), val.clone());
                     bindings.insert(name.clone(), val);
                     ast_hashes.insert(name.clone(), hash);
                 }
@@ -881,8 +963,8 @@ impl Evaluator {
                 }
             }
             ExprKind::Lambda { params, body } => Ok(Value::Closure {
-                params: params.iter().map(|(n, _)| n.clone()).collect(),
-                body: (**body).clone(),
+                params: Rc::new(params.iter().map(|(n, _)| n.clone()).collect()),
+                body: Rc::new((**body).clone()),
                 env: env.clone(),
             }),
             ExprKind::Let {
@@ -1040,8 +1122,24 @@ impl Evaluator {
                     })
                 }
             }
-            (BinaryOp::Concat, Value::Str(a), Value::Str(b)) => Ok(Value::Str(a + &b)),
+            (BinaryOp::Concat, Value::Str(a), Value::Str(b)) => {
+                if a.len() + b.len() > MAX_STRING_BYTES {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        format!("string concatenation exceeds {} MiB", MAX_STRING_BYTES >> 20),
+                        span,
+                    ));
+                }
+                Ok(Value::Str(a + &b))
+            }
             (BinaryOp::Concat, Value::List(mut a), Value::List(b)) => {
+                if a.len() + b.len() > MAX_LIST_LEN {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        format!("list concatenation exceeds {} elements", MAX_LIST_LEN),
+                        span,
+                    ));
+                }
                 a.extend(b);
                 Ok(Value::List(a))
             }
@@ -1352,8 +1450,8 @@ impl Evaluator {
                     ));
                 }
                 let mut call_env = env;
-                for (p, a) in params.into_iter().zip(args) {
-                    call_env.insert(p, a);
+                for (p, a) in params.iter().zip(args) {
+                    call_env.insert(p.clone(), a);
                 }
                 self.eval_expr(&body, &call_env, None, None)
             }
@@ -2933,5 +3031,28 @@ mod tests {
         assert!(bad.message.contains("fromEntries expects"), "{}", bad.message);
         let bad = check_only(r#"let d = mapValues(\k, v -> v ++ "x", { a = 1 })"#).unwrap_err();
         assert!(bad.message.contains("cannot concatenate"), "{}", bad.message);
+    }
+
+    #[test]
+    fn closures_capture_lexically_and_large_globals_are_not_copied_per_call() {
+        let src = r#"
+            let x = 1
+            let f = \y -> x + y
+            let x = 10
+            let r = f(1)
+            let shadow = let x = 100 in (\y -> x + y)(1)
+            let big = range(0, 20000)
+            let n = big |> map(\v -> v + x) |> filter(\v -> v % 2 == 0) |> len
+            let deep = range(0, 50000) |> foldl(\acc, v -> let w = v in acc + w, 0)
+        "#;
+        let (_, out) = check_and_eval(src).expect("should eval");
+        let j = |k: &str| out.bindings[k].to_json().unwrap();
+        assert_eq!(j("r"), serde_json::json!(2), "closure keeps the x it captured");
+        assert_eq!(j("shadow"), serde_json::json!(101));
+        assert_eq!(j("n"), serde_json::json!(10000));
+        assert_eq!(j("deep"), serde_json::json!(1249975000));
+
+        let err = check_and_eval(r#"let s = foldl(\acc, x -> acc ++ acc, "ab", range(0, 40))"#).unwrap_err();
+        assert!(err.message.contains("string concatenation exceeds"), "{}", err.message);
     }
 }
