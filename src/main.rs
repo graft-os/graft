@@ -784,8 +784,15 @@ fn run_upgrade(name: Option<&str>, store: &Store, profile: &ProfileManager) -> R
         list
     };
 
+    let mut refreshed_domains = std::collections::BTreeSet::new();
     for (_, origin) in targets {
-        install_installable(Some(&origin), None, true, true, store, profile)?;
+        let should_refresh = match parse_installable(Some(&origin), None) {
+            Ok(InstallableRef::Registry { domain, .. }) => {
+                refreshed_domains.insert(domain.to_string())
+            }
+            _ => true,
+        };
+        install_installable(Some(&origin), None, should_refresh, true, store, profile)?;
     }
     Ok(())
 }

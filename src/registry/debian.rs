@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static WARNED_UNVERIFIED_INRELEASE: AtomicBool = AtomicBool::new(false);
 
 const DEBIAN_MIRROR: &str = "https://deb.debian.org/debian";
 const DEBIAN_SECURITY_MIRROR: &str = "https://security.debian.org/debian-security";
@@ -141,6 +144,7 @@ fn load_debian_suite(
         return Err(format!("{} has no SHA256 section", inrelease_url));
     }
 
+    let mut tasks = Vec::new();
     for component in ["main", "contrib", "non-free", "non-free-firmware"] {
         // Prefer `.gz` (fast pure-Rust decode), fall back to `.xz` (used by Debian security/updates
         // suites) or uncompressed `Packages`.
@@ -167,50 +171,77 @@ fn load_debian_suite(
             "debian-{}-{}-{}-Packages.{}",
             cache_tag, component, deb_arch, ext
         ));
+        tasks.push((component, ext, url, cache_file, expected));
+    }
 
-        let cached = if !refresh {
-            fs::read(&cache_file)
-                .ok()
-                .filter(|b| sha256_hex(b) == expected)
-        } else {
-            None
-        };
-        let raw_bytes = if let Some(buf) = cached {
-            buf
-        } else {
-            eprintln!("  [fetch] {}", url);
-            let buf = http_get_bytes(&url)?;
-            let got = sha256_hex(&buf);
-            if got != expected {
-                return Err(format!(
-                    "Packages index hash mismatch for {}: InRelease says {}, got {}",
-                    url, expected, got
-                ));
-            }
-            let _ = write_cache_atomic(&cache_file, &buf);
-            buf
-        };
+    // Fetch, SHA256-verify, and decompress components in parallel, then parse deterministically.
+    let decoded_texts: Vec<String> = std::thread::scope(|s| {
+        let handles: Vec<_> = tasks
+            .into_iter()
+            .map(|(component, ext, url, cache_file, expected)| {
+                s.spawn(move || -> Result<String, String> {
+                    // `expected` is the SHA256 from the active (or freshly fetched) `InRelease`,
+                    // so if our cached Packages file already matches that exact cryptographic hash,
+                    // re-downloading it under `--refresh` / `graft upgrade` would fetch identical bytes.
+                    let cached = fs::read(&cache_file)
+                        .ok()
+                        .filter(|b| sha256_hex(b) == expected);
+                    let raw_bytes = if let Some(buf) = cached {
+                        buf
+                    } else {
+                        eprintln!("  [fetch] {}", url);
+                        let buf = http_get_bytes(&url)?;
+                        let got = sha256_hex(&buf);
+                        if got != expected {
+                            return Err(format!(
+                                "Packages index hash mismatch for {}: InRelease says {}, got {}",
+                                url, expected, got
+                            ));
+                        }
+                        let _ = write_cache_atomic(&cache_file, &buf);
+                        buf
+                    };
 
-        let text = match ext {
-            "gz" => {
-                let mut decoder = GzDecoder::new(&raw_bytes[..]);
-                let mut s = String::new();
-                decoder.read_to_string(&mut s).map_err(|e| {
-                    format!("gzip decode error in Debian {} Packages.gz: {}", component, e)
-                })?;
-                s
-            }
-            "xz" => {
-                let mut out = Vec::new();
-                let mut cur = std::io::Cursor::new(&raw_bytes[..]);
-                lzma_rs::xz_decompress(&mut cur, &mut out).map_err(|e| {
-                    format!("xz decode error in Debian {} Packages.xz: {}", component, e)
-                })?;
-                String::from_utf8_lossy(&out).into_owned()
-            }
-            _ => String::from_utf8_lossy(&raw_bytes).into_owned(),
-        };
+                    match ext {
+                        "gz" => {
+                            let mut decoder = GzDecoder::new(&raw_bytes[..]);
+                            let mut s = String::new();
+                            decoder.read_to_string(&mut s).map_err(|e| {
+                                format!(
+                                    "gzip decode error in Debian {} Packages.gz: {}",
+                                    component, e
+                                )
+                            })?;
+                            Ok(s)
+                        }
+                        "xz" => {
+                            let mut out = Vec::new();
+                            let mut cur = std::io::Cursor::new(&raw_bytes[..]);
+                            lzma_rs::xz_decompress(&mut cur, &mut out).map_err(|e| {
+                                format!(
+                                    "xz decode error in Debian {} Packages.xz: {}",
+                                    component, e
+                                )
+                            })?;
+                            Ok(String::from_utf8_lossy(&out).into_owned())
+                        }
+                        _ => Ok(String::from_utf8_lossy(&raw_bytes).into_owned()),
+                    }
+                })
+            })
+            .collect();
 
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            let text = h
+                .join()
+                .map_err(|_| "Debian index worker thread panicked".to_string())??;
+            out.push(text);
+        }
+        Ok::<Vec<String>, String>(out)
+    })?;
+
+    for text in decoded_texts {
         parse_debian_packages(&text, mirror, index);
     }
 
@@ -221,7 +252,11 @@ fn write_cache_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir cache dir: {}", e))?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let tid = format!("{:?}", std::thread::current().id())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), tid));
     fs::write(&tmp, bytes).map_err(|e| format!("failed caching {}: {}", path.display(), e))?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -278,7 +313,9 @@ fn verify_inrelease_signature(bytes: &[u8], cache_path: &Path) -> Result<(), Str
         if require {
             return Err(format!("{} (GRAFT_REQUIRE_SIGNATURES=1)", msg));
         }
-        eprintln!("  [warn] {}", msg);
+        if !WARNED_UNVERIFIED_INRELEASE.swap(true, Ordering::Relaxed) {
+            eprintln!("  [warn] {}", msg);
+        }
         return Ok(());
     };
     let tmp = cache_path.with_extension("unverified");
