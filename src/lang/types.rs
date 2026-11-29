@@ -104,6 +104,9 @@ pub struct TypeChecker {
     /// types of unannotated parameters (catches `f "s"` for `f = \a -> a + 1` statically).
     lambdas: BTreeMap<String, std::rc::Rc<LambdaDef>>,
     specialize_depth: usize,
+    /// (lambda definition address, argument types) -> specialized result type. The entry owns
+    /// the definition so its address can never be reused by another lambda.
+    specialize_cache: std::collections::HashMap<(usize, String), (std::rc::Rc<LambdaDef>, Type)>,
     base_dir: Option<PathBuf>,
     loading: Vec<PathBuf>,
 }
@@ -199,6 +202,7 @@ impl TypeChecker {
             env,
             lambdas: BTreeMap::new(),
             specialize_depth: 0,
+            specialize_cache: std::collections::HashMap::new(),
             base_dir,
             loading: Vec::new(),
         }
@@ -275,6 +279,16 @@ impl TypeChecker {
         {
             return Ok(None);
         }
+        // A named lambda's scope is fixed at definition, so the result only depends on the
+        // argument types: memoize to keep mutually calling helpers from blowing up.
+        let key = (
+            std::rc::Rc::as_ptr(&def) as usize,
+            arg_tys.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
+        );
+        if let Some((_, t)) = self.specialize_cache.get(&key) {
+            return Ok(Some(t.clone()));
+        }
+        let keep_alive = def.clone();
         let saved_env = std::mem::replace(&mut self.env, def.env.clone());
         let saved_lambdas = std::mem::replace(&mut self.lambdas, def.lambdas.clone());
         self.specialize_depth += 1;
@@ -298,7 +312,10 @@ impl TypeChecker {
         self.env = saved_env;
         self.lambdas = saved_lambdas;
         match ret {
-            Ok(t) => Ok(Some(t)),
+            Ok(t) => {
+                self.specialize_cache.insert(key, (keep_alive, t.clone()));
+                Ok(Some(t))
+            }
             Err(d) => {
                 let sig = arg_tys
                     .iter()
@@ -1918,6 +1935,24 @@ mod specialization_tests {
         // Well-typed calls still pass and get a precise result type.
         let types = check_only("let wrap = \\x -> [x]\nlet a = wrap 1\n").unwrap();
         assert_eq!(types["a"].to_string(), "List<Int>");
+    }
+
+    #[test]
+    fn specialization_is_memoized_for_fan_out_call_graphs() {
+        // Without memoization this is 4^30 body checks.
+        let mut src = String::from("let f0 = \\x -> x + 1\n");
+        for i in 1..30 {
+            src.push_str(&format!(
+                "let f{i} = \\x -> f{p}(x) + f{p}(x) + f{p}(x) + f{p}(x)\n",
+                i = i,
+                p = i - 1
+            ));
+        }
+        src.push_str("let r = f29(1)\n");
+        let started = std::time::Instant::now();
+        let types = check_only(&src).unwrap();
+        assert_eq!(types["r"].to_string(), "Int");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
