@@ -14,7 +14,7 @@ Nix proved that purely functional, declarative environments are the right founda
 3. **Slow monorepo evaluation** without native binary reuse from stable upstream distributions.
 
 **Graft** takes a different approach:
-- **Modern statically typed functional DSL.** Structural types, lazy self-referential open records (`self` / `super`), one unified deep-merge operator (`&`), local module imports, `match` pattern matching, first-class `cmd "..."` templates, and Unison-style canonical AST hashing.
+- **Modern statically typed functional DSL.** Structural types, lazy self-referential open records (`self` / `super`), one unified deep-merge operator (`&`), local module imports, `match` pattern matching, dedented multiline `"""..."""` strings, first-class `cmd "..."` templates, string/list builtins (`map`, `filter`, `contains`, `split`, `join`, `replace`, `trim`), and Unison-style canonical AST hashing.
 - **Debian-first binary siphoning (no recompiling the world).** Pull prebuilt binaries from **Debian 13 (`trixie`)** (with automatic `-updates` & `-security` support, plus optional **Arch Linux** and **Alpine Linux** providers) into a kernel-enforced read-only, file-level deduplicated CAS store pinned by `graft.lock`.
 - **Compile-time ABI Domain Safety (`Pkg<Domain>`).** Mixing incompatible ecosystems (e.g., Debian `glibc` + Arch `glibc` or Alpine `musl`) in the same FHS environment (`compose [...]`) is rejected **at type-check time**. Wrapping foreign CLI tools with `isolate(...)` produces a domain-erased `App` shim so CLI tools run side-by-side with **zero `patchelf`** (for GPU/Mesa/GUI apps, stay within your primary ABI domain or build with your primary toolchain).
 
@@ -114,9 +114,10 @@ cargo run -- run debian#jq -- --version
 cargo run -- run examples/run_app.graft -- Alice
 cargo run -- run examples/run_app.graft#jq -- --version
 
-# 6. `nix develop`-style dev shells (with `hook` / `shellHook`, `-c`, or build toolchains!)
+# 6. `nix develop`-style dev shells (with `hook` / `shellHook`, `-c`, `-e KEY=VAL`, or build toolchains + inputs!)
 cargo run -- develop examples/devshell.graft
-cargo run -- develop examples/devshell.graft -c sh -c 'echo "$GREETING (hook=$GRAFT_HOOK_READY)"'
+cargo run -- develop examples/devshell.graft -e CUSTOM=1 -c sh -c 'echo "$GREETING (hook=$GRAFT_HOOK_READY custom=$CUSTOM)"'
+cargo run -- develop examples/build_dag.graft -c sh -c 'echo "$INPUT_CODEGEN" && gen-banner'
 cargo run -- develop examples/run_app.graft#dev
 cargo run -- develop                     # auto-discovers ./graft.graft and loads its build toolchain!
 cargo run -- develop debian#jq,curl      # ad-hoc interactive Debian Trixie dev shell
@@ -129,7 +130,7 @@ cargo run -- build examples/custom_build.graft
 cargo run -- build examples/build_dag.graft
 cargo run -- run examples/build_dag.graft
 
-# 9. Scaffold, inspect closures, search, install, remove & roll back packages
+# 9. Scaffold, inspect closures, search, install, remove, diff & roll back packages
 cargo run -- doctor
 cargo run -- init                        # auto-detects Rust / Python / Node / generic Debian Trixie template
 cargo run -- tree debian#jq              # inspect full dependency closure & download size without fetching
@@ -138,18 +139,21 @@ cargo run -- info debian#jq
 cargo run -- install debian#jq
 cargo run -- profile list
 cargo run -- remove jq
+cargo run -- profile diff 1 2
 cargo run -- profile rollback
 cargo run -- self-install
 # Or build & install graft from its self-hosting recipe:
 # graft install graft.graft
 
-# 10. Lock & replay offline
+# 10. Lock, CI-check & replay offline (supports full Build DAGs too!)
 cargo run -- lock examples/devshell.graft -o graft.lock
-cargo run -- run examples/devshell.graft --locked -- jq --version
+cargo run -- lock examples/devshell.graft --check -o graft.lock
+GRAFT_OFFLINE=1 cargo run -- run examples/devshell.graft --locked -- jq --version
 
-# 11. Inspect CAS deduplication stats & verify integrity
+# 11. Inspect CAS deduplication stats, verify integrity & clean cached indices
 cargo run -- store
 cargo run -- store verify
+cargo run -- store clean-cache
 ```
 
 ---
@@ -157,7 +161,8 @@ cargo run -- store verify
 ## Integrity, Reproducibility & Hermeticity
 
 - **Kernel-Immutable CAS**: all files in `objects/` are stored read-only (`0444`/`0555`), so hardlinked rootfs trees can never be mutated in place. `graft store verify [--repair]` re-hashes all blobs and evicts anything corrupted.
-- **Verified Debian indices**: Debian `InRelease` → `Packages.gz` SHA256 chains are always verified across `trixie`, `trixie-updates`, and `trixie-security`; OpenPGP signatures are verified with `gpgv` when `GRAFT_DEBIAN_KEYRING` (or the system Debian keyring) is available (`GRAFT_REQUIRE_SIGNATURES=1` makes it mandatory).
+- **Verified Debian indices**: Debian `InRelease` → `Packages.gz`/`Packages.xz` SHA256 chains are always verified across `trixie`, `trixie-updates`, and `trixie-security`; OpenPGP signatures are verified with `gpgv` when `GRAFT_DEBIAN_KEYRING` (or the system Debian keyring) is available (`GRAFT_REQUIRE_SIGNATURES=1` makes it mandatory).
+- **Offline & Mirror Controls**: set `GRAFT_OFFLINE=1` to forbid all network calls and use local caches/locks exclusively; override mirrors via `GRAFT_DEBIAN_MIRROR`, `GRAFT_DEBIAN_SECURITY_MIRROR`, `GRAFT_ARCH_MIRROR`, or `GRAFT_ALPINE_MIRROR` (and index cache TTL via `GRAFT_INDEX_TTL_SECS`).
 - **Pinned snapshots**: `registry.debian { release = "trixie@20251101T000000Z" }` resolves against `snapshot.debian.org`, so `graft.lock` URLs never disappear after point releases.
 - **Constraint-aware backtracking solver**: dpkg version ordering, version intersection/re-selection, OR-dependency backtracking on transitive conflicts, versioned `Provides`, bidirectional concrete & virtual `Conflicts`/`Breaks`, and optional `Recommends`.
 - **Hermetic sandboxes**: builds disable network by default (`network = true` opts in with `/etc/resolv.conf` bound and a separate cache namespace); both `bwrap` and `unshare` mount the rootfs read-only with isolated `tmpfs` `/tmp` & `/dev` and bind `$PWD` at `/work`.

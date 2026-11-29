@@ -8,6 +8,14 @@ use tar::Archive;
 
 const ALPINE_MIRROR: &str = "https://dl-cdn.alpinelinux.org/alpine";
 
+fn default_alpine_mirror() -> String {
+    std::env::var("GRAFT_ALPINE_MIRROR")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ALPINE_MIRROR.to_string())
+}
+
 /// Loads both `main` and `community` Alpine repositories for the given release/arch.
 pub fn load_alpine_index(
     domain: &AbiDomain,
@@ -15,6 +23,7 @@ pub fn load_alpine_index(
     refresh: bool,
 ) -> Result<RegistryIndex, String> {
     let mut index = RegistryIndex::new(domain.clone());
+    let mirror = default_alpine_mirror();
     let release_tag = if domain.release.starts_with('v') || domain.release == "edge" {
         domain.release.clone()
     } else {
@@ -24,7 +33,7 @@ pub fn load_alpine_index(
     for repo in ["main", "community"] {
         let index_url = format!(
             "{}/{}/{}/{}/APKINDEX.tar.gz",
-            ALPINE_MIRROR, release_tag, repo, domain.arch
+            mirror, release_tag, repo, domain.arch
         );
         let cache_file = cache_dir
             .join("indices")
@@ -48,10 +57,7 @@ pub fn load_alpine_index(
         };
 
         let apkindex_text = extract_apkindex_text(&bytes)?;
-        let base_url = format!(
-            "{}/{}/{}/{}",
-            ALPINE_MIRROR, release_tag, repo, domain.arch
-        );
+        let base_url = format!("{}/{}/{}/{}", mirror, release_tag, repo, domain.arch);
         parse_apkindex(&apkindex_text, &base_url, &mut index);
     }
 
@@ -115,6 +121,7 @@ pub fn parse_apkindex(text: &str, repo_base_url: &str, index: &mut RegistryIndex
         let mut installed_size = 0u64;
         let mut checksum = String::new();
         let mut depends = Vec::new();
+        let mut conflicts = Vec::new();
         let mut provides = Vec::new();
         let mut provider_priority = 0u32;
 
@@ -130,11 +137,15 @@ pub fn parse_apkindex(text: &str, repo_base_url: &str, index: &mut RegistryIndex
                     "T" => description = v.to_string(),
                     "L" => license = v.to_string(),
                     "D" => {
-                        depends = v
-                            .split_whitespace()
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string())
-                            .collect();
+                        for tok in v.split_whitespace().filter(|s| !s.is_empty()) {
+                            if let Some(c) = tok.strip_prefix('!') {
+                                if !c.is_empty() {
+                                    conflicts.push(c.to_string());
+                                }
+                            } else {
+                                depends.push(tok.to_string());
+                            }
+                        }
                     }
                     "p" => {
                         provides = v
@@ -165,9 +176,42 @@ pub fn parse_apkindex(text: &str, repo_base_url: &str, index: &mut RegistryIndex
                 recommends: Vec::new(),
                 provides,
                 provider_priority,
-                conflicts: Vec::new(),
+                conflicts,
                 essential: false,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::solver;
+
+    #[test]
+    fn parse_apkindex_routes_bang_entries_to_conflicts() {
+        let raw = "\
+P:dash-binsh
+V:0.5.12-r0
+A:x86_64
+D:!busybox-binsh
+
+P:busybox-binsh
+V:1.36.1-r0
+A:x86_64
+D:!dash-binsh
+";
+        let mut idx = RegistryIndex::new(AbiDomain {
+            provider: "alpine".into(),
+            release: "3.21".into(),
+            arch: "x86_64".into(),
+        });
+        parse_apkindex(raw, "https://example.com", &mut idx);
+        let dash = idx.get_latest("dash-binsh").unwrap();
+        assert!(dash.depends.is_empty());
+        assert_eq!(dash.conflicts, vec!["busybox-binsh"]);
+        let err = solver::resolve(&idx, &["dash-binsh".into(), "busybox-binsh".into()])
+            .unwrap_err();
+        assert!(err.contains("conflict"), "{}", err);
     }
 }

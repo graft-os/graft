@@ -11,6 +11,22 @@ const DEBIAN_MIRROR: &str = "https://deb.debian.org/debian";
 const DEBIAN_SECURITY_MIRROR: &str = "https://security.debian.org/debian-security";
 const DEBIAN_SNAPSHOT: &str = "https://snapshot.debian.org/archive/debian";
 
+fn default_debian_mirror() -> String {
+    std::env::var("GRAFT_DEBIAN_MIRROR")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEBIAN_MIRROR.to_string())
+}
+
+fn default_debian_security_mirror() -> String {
+    std::env::var("GRAFT_DEBIAN_SECURITY_MIRROR")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEBIAN_SECURITY_MIRROR.to_string())
+}
+
 /// Splits a `release` like `trixie` or `trixie@20251101T000000Z` into (suite, mirror base).
 /// The `@<timestamp>` form pins the whole index to an immutable snapshot.debian.org view,
 /// so lockfile URLs keep working after Debian point releases remove old `.deb`s.
@@ -19,7 +35,7 @@ pub fn suite_and_mirror(release: &str) -> (String, String) {
         Some((suite, ts)) if !ts.is_empty() => {
             (suite.to_string(), format!("{}/{}", DEBIAN_SNAPSHOT, ts))
         }
-        _ => (release.to_string(), DEBIAN_MIRROR.to_string()),
+        _ => (release.to_string(), default_debian_mirror()),
     }
 }
 
@@ -78,8 +94,9 @@ pub fn load_debian_index(
 
         let sec_suite = format!("{}-security", suite);
         let sec_tag = format!("{}-security", safe_release);
+        let sec_mirror = default_debian_security_mirror();
         if let Err(e) = load_debian_suite(
-            DEBIAN_SECURITY_MIRROR,
+            &sec_mirror,
             &sec_suite,
             &sec_tag,
             deb_arch,

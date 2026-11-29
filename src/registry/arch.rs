@@ -9,6 +9,28 @@ use tar::Archive;
 
 const ARCH_MIRROR: &str = "https://geo.mirror.pkgbuild.com";
 
+fn default_arch_mirror() -> String {
+    std::env::var("GRAFT_ARCH_MIRROR")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ARCH_MIRROR.to_string())
+}
+
+fn parse_ala_date(release: &str) -> Option<(&str, &str, &str)> {
+    let parts: Vec<&str> = release.split('-').collect();
+    if parts.len() == 3
+        && parts[0].len() == 4
+        && parts[1].len() == 2
+        && parts[2].len() == 2
+        && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()))
+    {
+        Some((parts[0], parts[1], parts[2]))
+    } else {
+        None
+    }
+}
+
 /// Fetches (or loads cached) Arch Linux `core.db` and `extra.db` repositories.
 pub fn load_arch_index(
     domain: &AbiDomain,
@@ -16,20 +38,13 @@ pub fn load_arch_index(
     refresh: bool,
 ) -> Result<RegistryIndex, String> {
     let mut index = RegistryIndex::new(domain.clone());
-    let is_archive = domain.release.contains('-') && domain.release.len() == 10;
-    let base_mirror = if is_archive {
+    let ala_date = parse_ala_date(&domain.release);
+    let is_archive = ala_date.is_some();
+    let base_mirror = if let Some((y, m, d)) = ala_date {
         // Snapshot date format YYYY-MM-DD -> Arch Linux Archive (ALA)
-        let parts: Vec<&str> = domain.release.split('-').collect();
-        if parts.len() == 3 {
-            format!(
-                "https://archive.archlinux.org/repos/{}/{}/{}",
-                parts[0], parts[1], parts[2]
-            )
-        } else {
-            ARCH_MIRROR.to_string()
-        }
+        format!("https://archive.archlinux.org/repos/{}/{}/{}", y, m, d)
     } else {
-        ARCH_MIRROR.to_string()
+        default_arch_mirror()
     };
 
     let repos: &[&str] = if domain.arch == "x86_64" {
