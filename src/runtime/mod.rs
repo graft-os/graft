@@ -1,3 +1,6 @@
+pub mod launch;
+pub mod sandbox;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -117,30 +120,6 @@ fn sh_quote(s: &str) -> String {
 /// that sandboxes using those shims must expose at `/nix/store/<p>`.
 pub const NIX_STORE_MANIFEST: &str = ".graft-nix-store";
 
-/// Shim for an executable inside a Nix closure (`real_rel` = `nix/store/<p>/bin/<x>`).
-/// Nix binaries hardcode `/nix/store` paths (interpreter, RUNPATH, wrapper scripts), so instead
-/// of the ld-linux trick they run where `/nix/store/<p>` exists: directly inside graft sandboxes
-/// (which overlay the closure, see `NIX_STORE_MANIFEST`) or on a host that already has the
-/// identical path; otherwise in a bwrap whose root is the isolated env, sharing $HOME, $PWD,
-/// /tmp, /etc and /run with the caller.
-fn nix_shim_script(env_dir_name: &str, host_quoted: &str, real_rel: &str) -> String {
-    format!(
-        "#!/bin/sh\n\
-         P={target}\n\
-         if [ -x \"$P\" ]; then exec \"$P\" \"$@\"; fi\n\
-         R={env_path}\n\
-         [ -d \"$R\" ] || R={host}\n\
-         D=\"$PWD\"\n\
-         exec bwrap --ro-bind \"$R\" / --dev /dev --proc /proc --bind /tmp /tmp \
-         --ro-bind-try /etc /etc --ro-bind-try /run /run --ro-bind-try /sys /sys \
-         --bind-try \"$HOME\" \"$HOME\" --bind-try \"$D\" \"$D\" --chdir \"$D\" --die-with-parent \
-         \"$P\" \"$@\"\n",
-        target = sh_quote(&format!("/{}", real_rel)),
-        env_path = sh_quote(&format!("/graft-envs/{}/rootfs", env_dir_name)),
-        host = host_quoted,
-    )
-}
-
 /// Generate executable shim wrappers for `isolate(...)` tools so cross-distro CLI binaries
 /// can sit side-by-side in a single `$PATH` while each executes via its own FHS libraries.
 pub fn materialize_shims(
@@ -156,7 +135,8 @@ pub fn materialize_shims(
 
 /// Like `materialize_shims`, but restricts exposed executables per app to `allow_bins` when
 /// provided (preventing dependency binaries such as `ldd`, `iconv`, `getent` from polluting PATH).
-/// Handles dynamic ELFs, static ELFs, symlinks inside rootfs, and `#!` scripts cleanly.
+/// Handles dynamic ELFs, static ELFs, symlinks inside rootfs, and `#!` scripts cleanly via
+/// `runtime::launch`.
 pub fn materialize_shims_filtered(
     shim_dir: &Path,
     isolated_apps: &[(String, PathBuf, Option<Vec<String>>)],
@@ -187,127 +167,36 @@ pub fn materialize_shims_filtered(
                 nix_paths.entry(name).or_insert_with(|| e.path());
             }
         }
-        let loader_rel = find_loader_rel(rootfs);
-        let lib_rels: Vec<&str> = [
-            "usr/lib/x86_64-linux-gnu",
-            "lib/x86_64-linux-gnu",
-            "usr/lib/aarch64-linux-gnu",
-            "lib/aarch64-linux-gnu",
-            "usr/lib64",
-            "lib64",
-            "usr/lib",
-            "lib",
-        ]
-        .into_iter()
-        .filter(|r| {
-            rootfs
-                .join(r)
-                .symlink_metadata()
-                .map(|m| m.is_dir())
-                .unwrap_or(false)
-        })
-        .collect();
-
         let env_dir_name = rootfs
             .parent()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| env_hash.clone());
-        let host_quoted = sh_quote(&rootfs.display().to_string());
-        let lib_path_expr = lib_rels
-            .iter()
-            .map(|r| format!("$R/{}", r))
-            .collect::<Vec<_>>()
-            .join(":");
+        let candidates = vec![
+            format!("/graft-envs/{}/rootfs", env_dir_name),
+            rootfs.display().to_string(),
+        ];
 
-        for bin_sub in ["usr/bin", "bin"] {
-            let dir = rootfs.join(bin_sub);
-            let Ok(entries) = fs::read_dir(&dir) else {
+        for (name, spec) in launch::build_app_launch_specs(
+            rootfs,
+            &candidates,
+            allow_bins.as_deref(),
+            false,
+        ) {
+            if seen_names.contains(&name) {
                 continue;
-            };
-            let mut sorted: Vec<_> = entries.flatten().collect();
-            sorted.sort_by_key(|e| e.file_name());
-
-            for entry in sorted {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if seen_names.contains(&name) {
-                    continue;
-                }
-                if let Some(allow) = allow_bins {
-                    if !allow.iter().any(|a| a == &name) {
-                        continue;
-                    }
-                }
-                let real = resolve_symlink_inside_rootfs(rootfs, &entry.path());
-                let Ok(real_meta) = real.symlink_metadata() else {
-                    continue;
-                };
-                if !real_meta.is_file() {
-                    continue;
-                }
-                let Ok(real_rel_path) = real.strip_prefix(rootfs) else {
-                    continue;
-                };
-                let real_rel = real_rel_path.to_string_lossy().to_string();
-                let Ok(bytes) = fs::read(&real) else {
-                    continue;
-                };
-
-                let env_setup = build_shim_env_setup(rootfs, &name);
-                let is_elf = bytes.len() >= 4 && &bytes[..4] == b"\x7fELF";
-                let script_opt = if real_rel.starts_with("nix/store/") {
-                    Some(nix_shim_script(&env_dir_name, &host_quoted, &real_rel))
-                } else if is_elf && elf_has_interp(&bytes) {
-                    let Some(ref ld) = loader_rel else {
-                        continue;
-                    };
-                    Some(format!(
-                        "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\n{env_setup}exec \"$R/{ld}\" --argv0 {argv0} --library-path \"{libs}\" \"$R/{rel}\" \"$@\"\n",
-                        env_path = sh_quote(&format!("/graft-envs/{}/rootfs", env_dir_name)),
-                        host = host_quoted,
-                        env_setup = env_setup,
-                        ld = ld,
-                        argv0 = sh_quote(&name),
-                        libs = lib_path_expr,
-                        rel = real_rel,
-                    ))
-                } else if is_elf {
-                    // Static ELF binary: execute directly without passing to ld-linux!
-                    Some(format!(
-                        "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\n{env_setup}exec \"$R/{rel}\" \"$@\"\n",
-                        env_path = sh_quote(&format!("/graft-envs/{}/rootfs", env_dir_name)),
-                        host = host_quoted,
-                        env_setup = env_setup,
-                        rel = real_rel,
-                    ))
-                } else if bytes.starts_with(b"#!") {
-                    build_script_shim(
-                        rootfs,
-                        &bytes,
-                        &env_dir_name,
-                        &host_quoted,
-                        &env_setup,
-                        loader_rel.as_deref(),
-                        &lib_path_expr,
-                        &real_rel,
-                    )
-                } else {
-                    None
-                };
-
-                if let Some(script) = script_opt {
-                    let shim_path = tmp_dir.join(&name);
-                    fs::write(&shim_path, script)
-                        .map_err(|e| format!("write shim {}: {}", name, e))?;
-                    let _ = fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755));
-                    seen_names.insert(name.clone());
-                    exposed.push(format!(
-                        "{} (isolated:{})",
-                        name,
-                        &env_hash[..8.min(env_hash.len())]
-                    ));
-                }
             }
+            let script = launch::render_sh_shim(&spec);
+            let shim_path = tmp_dir.join(&name);
+            fs::write(&shim_path, script)
+                .map_err(|e| format!("write shim {}: {}", name, e))?;
+            let _ = fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755));
+            seen_names.insert(name.clone());
+            exposed.push(format!(
+                "{} (isolated:{})",
+                name,
+                &env_hash[..8.min(env_hash.len())]
+            ));
         }
     }
 
@@ -465,26 +354,20 @@ pub fn materialize_build_shims(
 /// seamlessly on any Linux host without mutating ELF binaries.
 fn build_shim_env_setup(rootfs: &Path, bin_name: &str) -> String {
     let mut out = String::new();
-    if rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file() {
-        out.push_str(
-            "[ -n \"${SSL_CERT_FILE:-}\" ] || [ ! -f \"$R/etc/ssl/certs/ca-certificates.crt\" ] || export SSL_CERT_FILE=\"$R/etc/ssl/certs/ca-certificates.crt\"\n",
-        );
-    }
-    if rootfs.join("usr/share/terminfo").is_dir() {
-        out.push_str(
-            "[ -n \"${TERMINFO_DIRS:-}\" ] || export TERMINFO_DIRS=\"$R/usr/share/terminfo:/usr/share/terminfo\"\n",
-        );
-    }
-    if bin_name.starts_with("git") && rootfs.join("usr/lib/git-core").is_dir() {
-        out.push_str("[ -n \"${GIT_EXEC_PATH:-}\" ] || export GIT_EXEC_PATH=\"$R/usr/lib/git-core\"\n");
-        if rootfs.join("usr/share/git-core/templates").is_dir() {
-            out.push_str(
-                "[ -n \"${GIT_TEMPLATE_DIR:-}\" ] || export GIT_TEMPLATE_DIR=\"$R/usr/share/git-core/templates\"\n",
-            );
+    for (k, v) in launch::collect_loader_env_defaults(rootfs, bin_name) {
+        if k == "SSL_CERT_FILE" {
+            out.push_str(&format!(
+                "[ -n \"${{{k}:-}}\" ] || [ ! -f \"{v}\" ] || export {k}=\"{v}\"\n",
+                k = k,
+                v = v
+            ));
+        } else {
+            out.push_str(&format!(
+                "[ -n \"${{{k}:-}}\" ] || export {k}=\"{v}\"\n",
+                k = k,
+                v = v
+            ));
         }
-    }
-    if bin_name.starts_with("python") && has_python_stdlib(rootfs) {
-        out.push_str("[ -n \"${PYTHONHOME:-}\" ] || export PYTHONHOME=\"$R/usr\"\n");
     }
     out
 }
@@ -565,67 +448,6 @@ fn parse_shebang(bytes: &[u8]) -> Option<(String, Option<String>)> {
         Some((real_interp, parts.next().map(str::to_string)))
     } else {
         Some((interp, arg))
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_script_shim(
-    rootfs: &Path,
-    bytes: &[u8],
-    env_dir_name: &str,
-    host_quoted: &str,
-    env_setup: &str,
-    loader_rel: Option<&str>,
-    lib_path_expr: &str,
-    script_rel: &str,
-) -> Option<String> {
-    let (interp_raw, interp_arg) = parse_shebang(bytes)?;
-    let interp_path = resolve_bin_in_rootfs(rootfs, &interp_raw)?;
-    let interp_rel = interp_path.strip_prefix(rootfs).ok()?.to_string_lossy().to_string();
-    let interp_name = Path::new(&interp_raw)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("sh");
-    let interp_bytes = fs::read(&interp_path).ok()?;
-    let interp_is_dyn =
-        interp_bytes.len() >= 4 && &interp_bytes[..4] == b"\x7fELF" && elf_has_interp(&interp_bytes);
-    let extra_arg = interp_arg
-        .map(|a| format!(" {}", sh_quote(&a)))
-        .unwrap_or_default();
-    let env_path = sh_quote(&format!("/graft-envs/{}/rootfs", env_dir_name));
-    let mut full_setup = env_setup.to_string();
-    let interp_setup = build_shim_env_setup(rootfs, interp_name);
-    for line in interp_setup.lines() {
-        if !full_setup.contains(line) {
-            full_setup.push_str(line);
-            full_setup.push('\n');
-        }
-    }
-
-    if interp_is_dyn {
-        let ld = loader_rel?;
-        Some(format!(
-            "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\n{env_setup}exec \"$R/{ld}\" --argv0 {argv0} --library-path \"{libs}\" \"$R/{irel}\"{earg} \"$R/{srel}\" \"$@\"\n",
-            env_path = env_path,
-            host = host_quoted,
-            env_setup = full_setup,
-            ld = ld,
-            argv0 = sh_quote(interp_name),
-            libs = lib_path_expr,
-            irel = interp_rel,
-            earg = extra_arg,
-            srel = script_rel,
-        ))
-    } else {
-        Some(format!(
-            "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\n{env_setup}exec \"$R/{irel}\"{earg} \"$R/{srel}\" \"$@\"\n",
-            env_path = env_path,
-            host = host_quoted,
-            env_setup = full_setup,
-            irel = interp_rel,
-            earg = extra_arg,
-            srel = script_rel,
-        ))
     }
 }
 

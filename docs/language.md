@@ -30,7 +30,7 @@ Run `graft check file.graft` to type-check, `graft eval file.graft` to evaluate,
 | `fn(A, B) -> C` | `\x, y -> x + y`, `fn(x: Int) -> x * 2` |
 | `Pkg<Domain>` | `debian.jq`, `debian."libstdc++6"` |
 | `Env<Domain>` | `compose [debian.bash, debian.jq]`, `compose debian.{ bash, jq }` |
-| `App` | `isolate arch.neovim` (domain-erased shim; mixes freely) |
+| `App` | `isolate arch.neovim` (CLI loader shim) or `sandbox arch.firefox` (FHS namespace app) |
 | `Shell`, `Build`, `System`, `Home` | `shell { ... }`, `build { ... }`, `system { ... }`, `home { ... }` |
 
 Annotations are optional: `let port: Int = 8080`, `fn(name: String, n: Int) -> ...`.

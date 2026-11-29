@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/graft-exec"]
+resolver = "2"
+
 [package]
 name = "graft"
 version = "0.2.0"

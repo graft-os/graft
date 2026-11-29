@@ -40,11 +40,116 @@ pub struct EnvSpec {
     pub packages: Vec<PkgRef>,
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Options for a canonical-FHS mount-namespace app (`sandbox(...)`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SandboxOptions {
+    /// Enable GPU (`/dev/dri`, Mesa/Vulkan closure augmentation, NVIDIA host passthrough).
+    /// Defaults to `true`.
+    #[serde(default = "default_true_bool")]
+    pub gpu: bool,
+    /// Explicitly opt in to spawning the user's host shell via `graft-hostd` (for terminals).
+    #[serde(default)]
+    pub host_shell: bool,
+    /// Terminal command-injection arguments when `host_shell = true`
+    /// (e.g. `["--command={}"]` or `["-e", "{}"]`; `{}` is replaced with the host-bridge command).
+    #[serde(default)]
+    pub host_shell_args: Vec<String>,
+}
+
+impl Default for SandboxOptions {
+    fn default() -> Self {
+        Self {
+            gpu: true,
+            host_shell: false,
+            host_shell_args: Vec::new(),
+        }
+    }
+}
+
+/// Execution mode for an `App` value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AppMode {
+    /// Lightweight `ld-linux --library-path` CLI shim (`isolate(...)`).
+    #[default]
+    Isolate,
+    /// Canonical-FHS `bwrap` mount-namespace GUI/GPU/terminal app (`sandbox(...)`).
+    Sandbox(SandboxOptions),
+}
+
+impl AppMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            AppMode::Isolate => "isolate",
+            AppMode::Sandbox(_) => "sandbox",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppSpec {
     pub env: EnvSpec,
     /// Optional binary name filter; if None, expose all binaries from the top-level package(s)
     pub primary_pkg: Option<String>,
+    /// Execution mode (`Isolate` vs `Sandbox`), included in canonical hash.
+    pub mode: AppMode,
+}
+
+impl AppSpec {
+    pub fn is_sandbox(&self) -> bool {
+        matches!(self.mode, AppMode::Sandbox(_))
+    }
+
+    pub fn sandbox_options(&self) -> Option<&SandboxOptions> {
+        match &self.mode {
+            AppMode::Sandbox(opts) => Some(opts),
+            AppMode::Isolate => None,
+        }
+    }
+
+    /// Canonical SHA-256 hash covering execution mode, sandbox options, ABI domain, and packages.
+    pub fn canonical_hash(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"graft-app-v1\n");
+        h.update(self.mode.label().as_bytes());
+        h.update(b"\n");
+        if let AppMode::Sandbox(opts) = &self.mode {
+            h.update(if opts.gpu { b"gpu=1\n" } else { b"gpu=0\n" });
+            h.update(if opts.host_shell { b"hs=1\n" } else { b"hs=0\n" });
+            for a in &opts.host_shell_args {
+                h.update(b"hsa=");
+                h.update(a.as_bytes());
+                h.update(b"\n");
+            }
+        }
+        h.update(self.env.domain.to_string().as_bytes());
+        h.update(b"\n");
+        if let Some(ref p) = self.primary_pkg {
+            h.update(b"primary=");
+            h.update(p.as_bytes());
+            h.update(b"\n");
+        }
+        let mut pkgs: Vec<String> = self
+            .env
+            .packages
+            .iter()
+            .map(|p| match &p.version_req {
+                Some(v) => format!("{}@{}", p.name, v),
+                None => p.name.clone(),
+            })
+            .collect();
+        pkgs.sort();
+        for p in pkgs {
+            h.update(p.as_bytes());
+            h.update(b"\n");
+        }
+        hex::encode(h.finalize())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +260,9 @@ pub struct SystemSpec {
     pub services: BTreeMap<String, ServiceSpec>,
     pub enable_units: Vec<String>,
     pub user_units: Vec<String>,
+    /// Declarative desktop input method (e.g. `"fcitx5"`, `"ibus"`), used to augment
+    /// sandboxed GUI closures with matching domain IM frontends.
+    pub input_method: Option<String>,
 }
 
 /// First-class declarative user environment (replaces Home Manager!)
@@ -167,6 +275,8 @@ pub struct HomeSpec {
     pub builds: Vec<BuildSpec>,
     pub files: BTreeMap<String, String>,
     pub vars: BTreeMap<String, String>,
+    /// Declarative desktop input method (e.g. `"fcitx5"`, `"ibus"`).
+    pub input_method: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -344,7 +454,7 @@ impl fmt::Display for Value {
             }
             Value::App(a) => {
                 let names: Vec<&str> = a.env.packages.iter().map(|p| p.name.as_str()).collect();
-                write!(f, "App<{}>([{}])", a.env.domain, names.join(", "))
+                write!(f, "App<{}:{}>([{}])", a.mode.label(), a.env.domain, names.join(", "))
             }
             Value::Shell(s) => {
                 let env_str = s
@@ -442,6 +552,8 @@ impl Value {
             })),
             Value::App(a) => Ok(json!({
                 "type": "App",
+                "mode": a.mode,
+                "canonical_hash": a.canonical_hash(),
                 "domain": a.env.domain.to_string(),
                 "primary_pkg": a.primary_pkg,
                 "packages": a.env.packages.iter().map(|p| &p.name).collect::<Vec<_>>(),
@@ -531,6 +643,7 @@ impl Evaluator {
         for name in [
             "compose",
             "isolate",
+            "sandbox",
             "shell",
             "build",
             "pkgbuild",
@@ -1427,6 +1540,19 @@ impl Evaluator {
                 if let Some(Value::List(tools)) = map.get("tools") {
                     for t in tools {
                         if let Value::App(a) = t {
+                            if a.is_sandbox() {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::ValidationError,
+                                    format!(
+                                        "shell.tools cannot contain sandbox(...) app '{}': devshells run inside a headless namespace without /dev/dri or Wayland",
+                                        a.primary_pkg.as_deref().unwrap_or("app")
+                                    ),
+                                    span,
+                                )
+                                .with_help(
+                                    "Use `isolate(...)` for CLI dev tools in `shell.tools`, or declare GUI apps with `sandbox(...)` in `system.apps` / `home.packages`",
+                                ));
+                            }
                             sh.tools.push(a.clone());
                         }
                     }
@@ -1628,6 +1754,9 @@ impl Evaluator {
                         }
                     }
                 }
+                if let Some(v) = map.get("input_method") {
+                    sys.input_method = Some(value_to_plain_string(v));
+                }
                 Ok(Value::System(sys))
             }
             (BinaryOp::Merge, Value::Home(mut home), Value::Record(rec)) => {
@@ -1637,6 +1766,9 @@ impl Evaluator {
                 }
                 if let Some(v) = map.get("home_dir") {
                     home.home_dir = value_to_plain_string(v);
+                }
+                if let Some(v) = map.get("input_method") {
+                    home.input_method = Some(value_to_plain_string(v));
                 }
                 if let Some(Value::Env(e)) = map.get("env") {
                     home.env = Some(e.clone());
@@ -1651,6 +1783,7 @@ impl Evaluator {
                                     packages: vec![pkg.clone()],
                                 },
                                 primary_pkg: Some(pkg.name.clone()),
+                                mode: AppMode::Isolate,
                             }),
                             _ => {}
                         }
@@ -1784,11 +1917,13 @@ impl Evaluator {
                             packages: vec![p],
                         },
                         primary_pkg: Some(pname),
+                        mode: AppMode::Isolate,
                     }))
                 }
                 Some(Value::Env(e)) => Ok(Value::App(AppSpec {
                     env: e,
                     primary_pkg: None,
+                    mode: AppMode::Isolate,
                 })),
                 _ => Err(Diagnostic::new(
                     DiagnosticKind::EvalError,
@@ -1796,6 +1931,134 @@ impl Evaluator {
                     span,
                 )),
             },
+            "sandbox" => {
+                let parse_opts = |rec: &BTreeMap<String, Value>| -> Result<SandboxOptions, Diagnostic> {
+                    let mut opts = SandboxOptions::default();
+                    if let Some(v) = rec.get("gpu") {
+                        match v {
+                            Value::Bool(b) => opts.gpu = *b,
+                            other => {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::EvalError,
+                                    format!("sandbox.gpu must be Bool, got {}", other),
+                                    span,
+                                ))
+                            }
+                        }
+                    }
+                    if let Some(v) = rec.get("host_shell") {
+                        match v {
+                            Value::Bool(b) => opts.host_shell = *b,
+                            other => {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::EvalError,
+                                    format!("sandbox.host_shell must be Bool, got {}", other),
+                                    span,
+                                ))
+                            }
+                        }
+                    }
+                    if let Some(v) = rec.get("host_shell_args") {
+                        match v {
+                            Value::List(items) => {
+                                opts.host_shell_args =
+                                    items.iter().map(value_to_plain_string).collect();
+                            }
+                            other => {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::EvalError,
+                                    format!(
+                                        "sandbox.host_shell_args must be List<String>, got {}",
+                                        other
+                                    ),
+                                    span,
+                                ))
+                            }
+                        }
+                    }
+                    if opts.host_shell && opts.host_shell_args.is_empty() {
+                        // Default POSIX-style `-e {}` when user opts into `host_shell = true`
+                        // without specifying custom flags; terminal presets override via
+                        // `host_shell_args` (e.g. `["--command={}"]` for ghostty).
+                        opts.host_shell_args = vec!["-e".to_string(), "{}".to_string()];
+                    }
+                    Ok(opts)
+                };
+                let mut iter = args.into_iter();
+                let first = iter.next();
+                let second = iter.next();
+                match (first, second) {
+                    (Some(Value::Pkg(p)), None) => {
+                        let pname = p.name.clone();
+                        let dom = p.domain.clone();
+                        Ok(Value::App(AppSpec {
+                            env: EnvSpec {
+                                domain: dom,
+                                packages: vec![p],
+                            },
+                            primary_pkg: Some(pname),
+                            mode: AppMode::Sandbox(SandboxOptions::default()),
+                        }))
+                    }
+                    (Some(Value::Env(e)), None) => Ok(Value::App(AppSpec {
+                        env: e,
+                        primary_pkg: None,
+                        mode: AppMode::Sandbox(SandboxOptions::default()),
+                    })),
+                    (Some(Value::Record(r)), None) => {
+                        let rec = self.force_record_to_map(&r)?;
+                        let opts = parse_opts(&rec)?;
+                        match rec.get("pkg").or_else(|| rec.get("env")) {
+                            Some(Value::Pkg(p)) => Ok(Value::App(AppSpec {
+                                env: EnvSpec {
+                                    domain: p.domain.clone(),
+                                    packages: vec![p.clone()],
+                                },
+                                primary_pkg: Some(p.name.clone()),
+                                mode: AppMode::Sandbox(opts),
+                            })),
+                            Some(Value::Env(e)) => Ok(Value::App(AppSpec {
+                                env: e.clone(),
+                                primary_pkg: None,
+                                mode: AppMode::Sandbox(opts),
+                            })),
+                            _ => Err(Diagnostic::new(
+                                DiagnosticKind::EvalError,
+                                "sandbox record must contain `pkg` (Pkg) or `env` (Env)",
+                                span,
+                            )),
+                        }
+                    }
+                    (Some(Value::Pkg(p)), Some(Value::Record(r))) => {
+                        let rec = self.force_record_to_map(&r)?;
+                        let opts = parse_opts(&rec)?;
+                        let pname = p.name.clone();
+                        let dom = p.domain.clone();
+                        Ok(Value::App(AppSpec {
+                            env: EnvSpec {
+                                domain: dom,
+                                packages: vec![p],
+                            },
+                            primary_pkg: Some(pname),
+                            mode: AppMode::Sandbox(opts),
+                        }))
+                    }
+                    (Some(Value::Env(e)), Some(Value::Record(r))) => {
+                        let rec = self.force_record_to_map(&r)?;
+                        let opts = parse_opts(&rec)?;
+                        Ok(Value::App(AppSpec {
+                            env: e,
+                            primary_pkg: None,
+                            mode: AppMode::Sandbox(opts),
+                        }))
+                    }
+                    _ => Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "sandbox expects Pkg, Env, (Pkg|Env, opts), or { pkg|env, ... }",
+                        span,
+                    )),
+                }
+            }
             "shell" => {
                 let rec = match args.into_iter().next() {
                     Some(Value::Record(r)) => self.force_record_to_map(&r)?,
@@ -1822,7 +2085,22 @@ impl Evaluator {
                 if let Some(Value::List(items)) = rec.get("tools") {
                     for it in items {
                         match it {
-                            Value::App(a) => tools.push(a.clone()),
+                            Value::App(a) => {
+                                if a.is_sandbox() {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::ValidationError,
+                                        format!(
+                                            "shell.tools cannot contain sandbox(...) app '{}': devshells run inside a headless namespace without /dev/dri or Wayland",
+                                            a.primary_pkg.as_deref().unwrap_or("app")
+                                        ),
+                                        span,
+                                    )
+                                    .with_help(
+                                        "Use `isolate(...)` for CLI dev tools in `shell.tools`, or declare GUI apps with `sandbox(...)` in `system.apps` / `home.packages`",
+                                    ));
+                                }
+                                tools.push(a.clone());
+                            }
                             other => {
                                 return Err(Diagnostic::new(
                                     DiagnosticKind::EvalError,
@@ -2106,6 +2384,7 @@ impl Evaluator {
                         user_units.push(value_to_plain_string(it));
                     }
                 }
+                let input_method = rec.get("input_method").map(value_to_plain_string);
                 Ok(Value::System(SystemSpec {
                     hostname,
                     init,
@@ -2126,6 +2405,7 @@ impl Evaluator {
                     services,
                     enable_units,
                     user_units,
+                    input_method,
                 }))
             }
             "home" => {
@@ -2169,6 +2449,7 @@ impl Evaluator {
                                     packages: vec![p.clone()],
                                 },
                                 primary_pkg: Some(p.name.clone()),
+                                mode: AppMode::Isolate,
                             }),
                             other => {
                                 return Err(Diagnostic::new(
@@ -2207,6 +2488,7 @@ impl Evaluator {
                         vars.insert(k, value_to_plain_string(&v));
                     }
                 }
+                let input_method = rec.get("input_method").map(value_to_plain_string);
                 Ok(Value::Home(HomeSpec {
                     username,
                     home_dir,
@@ -2215,6 +2497,7 @@ impl Evaluator {
                     builds,
                     files,
                     vars,
+                    input_method,
                 }))
             }
             "map" => {
@@ -3312,5 +3595,47 @@ mod tests {
 
         let err = check_and_eval(r#"let s = foldl(\acc, x -> acc ++ acc, "ab", range(0, 40))"#).unwrap_err();
         assert!(err.message.contains("string concatenation exceeds"), "{}", err.message);
+    }
+
+    #[test]
+    fn sandbox_builtin_modes_hashes_and_shell_tools_rejection() {
+        let src = r#"
+            import arch from registry.arch { release = "latest", arch = "x86_64" }
+            let cli = isolate arch.uv
+            let gui = sandbox arch.firefox
+            let term = sandbox(arch.ghostty, { host_shell = true, host_shell_args = ["--command={}"] })
+            let rec = sandbox { pkg = arch.vlc, gpu = true }
+            let apps = [cli, gui, term, rec]
+        "#;
+        let (types, out) = check_and_eval(src).expect("sandbox forms should typecheck and eval");
+        assert_eq!(types["apps"].to_string(), "List<App>");
+        let Value::App(cli) = &out.bindings["cli"] else { panic!("expected App") };
+        let Value::App(gui) = &out.bindings["gui"] else { panic!("expected App") };
+        let Value::App(term) = &out.bindings["term"] else { panic!("expected App") };
+        assert!(!cli.is_sandbox());
+        assert!(gui.is_sandbox());
+        assert!(term.is_sandbox());
+        assert_eq!(
+            term.sandbox_options().unwrap().host_shell_args,
+            vec!["--command={}"]
+        );
+
+        let src2 = r#"
+            import arch from registry.arch { release = "latest", arch = "x86_64" }
+            let a = isolate arch.firefox
+            let b = sandbox arch.firefox
+        "#;
+        let (_, out2) = check_and_eval(src2).unwrap();
+        let Value::App(a) = &out2.bindings["a"] else { panic!() };
+        let Value::App(b) = &out2.bindings["b"] else { panic!() };
+        assert_ne!(a.canonical_hash(), b.canonical_hash());
+
+        let bad_shell = r#"
+            import arch from registry.arch { release = "latest", arch = "x86_64" }
+            let default = shell { tools = [ sandbox arch.firefox ] }
+        "#;
+        let err = check_and_eval(bad_shell).unwrap_err();
+        assert_eq!(err.kind, DiagnosticKind::ValidationError);
+        assert!(err.message.contains("shell.tools cannot contain sandbox"), "{}", err.message);
     }
 }

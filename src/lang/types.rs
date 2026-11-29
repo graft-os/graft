@@ -218,6 +218,7 @@ impl TypeChecker {
         // Built-in functions (special-cased in check_call for polymorphism)
         env.insert("compose".to_string(), Type::Any);
         env.insert("isolate".to_string(), Type::Any);
+        env.insert("sandbox".to_string(), Type::Any);
         env.insert("shell".to_string(), Type::Any);
         env.insert("build".to_string(), Type::Any);
         env.insert("pkgbuild".to_string(), Type::Any);
@@ -1376,6 +1377,126 @@ impl TypeChecker {
                         )),
                     };
                 }
+                "sandbox" => {
+                    let check_sandbox_opts = |fields: &BTreeMap<String, Type>, opt_span: Span| -> Result<(), Diagnostic> {
+                        if let Some(gpu_ty) = fields.get("gpu") {
+                            if !matches!(gpu_ty, Type::Bool | Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!("sandbox.gpu must be Bool, found {}", gpu_ty),
+                                    opt_span,
+                                ));
+                            }
+                        }
+                        if let Some(hs_ty) = fields.get("host_shell") {
+                            if !matches!(hs_ty, Type::Bool | Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!("sandbox.host_shell must be Bool, found {}", hs_ty),
+                                    opt_span,
+                                ));
+                            }
+                        }
+                        if let Some(args_ty) = fields.get("host_shell_args") {
+                            match args_ty {
+                                Type::List(inner) if matches!(**inner, Type::Str | Type::Any) => {}
+                                Type::Any => {}
+                                other => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::TypeError,
+                                        format!(
+                                            "sandbox.host_shell_args must be List<String>, found {}",
+                                            other
+                                        ),
+                                        opt_span,
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(())
+                    };
+                    match args.len() {
+                        1 => {
+                            let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+                            match arg_ty {
+                                Type::Pkg(_) | Type::Env(_) | Type::Any => return Ok(Type::App),
+                                Type::Record { fields, .. } => {
+                                    let target_ty = fields.get("pkg").or_else(|| fields.get("env"));
+                                    match target_ty {
+                                        Some(Type::Pkg(_) | Type::Env(_) | Type::Any) => {}
+                                        Some(other) => {
+                                            return Err(Diagnostic::new(
+                                                DiagnosticKind::TypeError,
+                                                format!(
+                                                    "sandbox record `pkg`/`env` must be Pkg<Domain> or Env<Domain>, found {}",
+                                                    other
+                                                ),
+                                                args[0].span,
+                                            ));
+                                        }
+                                        None => {
+                                            return Err(Diagnostic::new(
+                                                DiagnosticKind::TypeError,
+                                                "sandbox record must specify `pkg` or `env`",
+                                                args[0].span,
+                                            ));
+                                        }
+                                    }
+                                    check_sandbox_opts(&fields, args[0].span)?;
+                                    return Ok(Type::App);
+                                }
+                                other => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::TypeError,
+                                        format!(
+                                            "sandbox expects Pkg<Domain>, Env<Domain>, or {{ pkg, ... }}, found {}",
+                                            other
+                                        ),
+                                        args[0].span,
+                                    ));
+                                }
+                            }
+                        }
+                        2 => {
+                            let target_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+                            if !matches!(target_ty, Type::Pkg(_) | Type::Env(_) | Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!(
+                                        "sandbox first argument must be Pkg<Domain> or Env<Domain>, found {}",
+                                        target_ty
+                                    ),
+                                    args[0].span,
+                                ));
+                            }
+                            let opts_ty = self.check_expr(&args[1], self_ty, super_ty)?;
+                            match opts_ty {
+                                Type::Record { fields, .. } => {
+                                    check_sandbox_opts(&fields, args[1].span)?;
+                                    return Ok(Type::App);
+                                }
+                                Type::Any => return Ok(Type::App),
+                                other => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::TypeError,
+                                        format!(
+                                            "sandbox options must be a record {{ gpu?, host_shell?, host_shell_args? }}, found {}",
+                                            other
+                                        ),
+                                        args[1].span,
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                "sandbox expects 1 or 2 arguments: sandbox(pkg), sandbox(pkg, opts), or sandbox { pkg, ... }",
+                                span,
+                            ));
+                        }
+                    }
+                }
                 "shell" => {
                     if args.len() != 1 {
                         return Err(Diagnostic::new(
@@ -1643,6 +1764,15 @@ impl TypeChecker {
                                 ));
                             }
                         }
+                        if let Some(im_ty) = fields.get("input_method") {
+                            if !matches!(im_ty, Type::Str | Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!("system.input_method must be String, found {}", im_ty),
+                                    args[0].span,
+                                ));
+                            }
+                        }
                         return Ok(Type::System);
                     } else {
                         return Err(Diagnostic::new(
@@ -1697,6 +1827,15 @@ impl TypeChecker {
                                         args[0].span,
                                     ));
                                 }
+                            }
+                        }
+                        if let Some(im_ty) = fields.get("input_method") {
+                            if !matches!(im_ty, Type::Str | Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!("home.input_method must be String, found {}", im_ty),
+                                    args[0].span,
+                                ));
                             }
                         }
                         return Ok(Type::Home);

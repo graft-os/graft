@@ -73,6 +73,7 @@ pub fn build_dep_inputs(
                     arch: tc.domain.arch.clone(),
                     roots: resolved.roots,
                     packages: pkgs,
+                    variant: None,
                 }
             }
         } else {

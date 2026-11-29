@@ -17,6 +17,11 @@ pub struct LockedEnv {
     pub arch: String,
     pub roots: Vec<String>,
     pub packages: Vec<LockedPackage>,
+    /// How the closure was derived beyond `roots` (`None` for plain resolution). `sandbox(...)`
+    /// apps record their closure augmentation (GPU drivers, input-method frontends) here so a
+    /// lock resolved for another mode or input method is not silently replayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +218,7 @@ mod tests {
                 arch: "x86_64".into(),
                 roots: vec!["jq".into()],
                 packages: vec![mk("jq", "1.7-1"), mk("oldlib", "1.0")],
+                variant: None,
             },
         );
         let mut new_lf = Lockfile::new();
@@ -225,6 +231,7 @@ mod tests {
                 arch: "x86_64".into(),
                 roots: vec!["jq".into()],
                 packages: vec![mk("jq", "1.7-2"), mk("newlib", "2.0")],
+                variant: None,
             },
         );
         let diff = old_lf.render_diff(&new_lf);

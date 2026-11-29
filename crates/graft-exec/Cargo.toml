@@ -1,0 +1,8 @@
+[package]
+name = "graft-exec"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Zero-dependency FHS namespace launcher and SCM_RIGHTS host-shell bridge for Graft sandbox(...) apps"
+
+[dependencies]

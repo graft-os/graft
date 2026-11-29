@@ -62,6 +62,144 @@ where
     found
 }
 
+/// Detects packages in a resolved closure that depend on GPU/Mesa/Vulkan drivers OR desktop
+/// GUI toolkits/display stacks (GTK3/4, Qt5/6, Wayland, X11). Running such packages across
+/// graphics ABI domains via `isolate(...)` (`ld-linux` shims) leaks host plugin paths and
+/// breaks `/proc/self/exe` + child environments; use `sandbox(...)` instead.
+pub fn detect_gui_or_gpu_packages<I, S>(pkg_names: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut found = Vec::new();
+    for raw in pkg_names {
+        let name = raw.as_ref();
+        let is_gui = matches!(
+            name,
+            "gtk3"
+                | "gtk4"
+                | "gtk+3.0"
+                | "gtk4.0"
+                | "libadwaita"
+                | "qt5-base"
+                | "qt6-base"
+                | "qt5-qtbase"
+                | "qt6-qtbase"
+                | "wayland"
+                | "libwayland-client"
+                | "libwayland-client0"
+                | "libx11"
+                | "libx11-6"
+        ) || name.starts_with("libgtk-3-")
+            || name.starts_with("libgtk-4-")
+            || name.starts_with("libadwaita-")
+            || name.starts_with("libqt5gui")
+            || name.starts_with("libqt6gui")
+            || name.starts_with("libqt5widgets")
+            || name.starts_with("libqt6widgets");
+        if (is_gui || !detect_gpu_abi_packages([name]).is_empty())
+            && !found.iter().any(|x| x == name)
+        {
+            found.push(name.to_string());
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Parses an `/etc/os-release` file into a Graft ABI domain string (e.g. `debian:trixie:x86_64`,
+/// `arch:latest:x86_64`, `ubuntu:noble:x86_64`, `nixos:25.05:x86_64`) representing the host's
+/// graphics/ABI domain.
+pub fn parse_host_graphics_domain(os_release: &str, arch: &str) -> Option<String> {
+    let mut id = None::<String>;
+    let mut codename = None::<String>;
+    let mut version_id = None::<String>;
+    let mut pretty = None::<String>;
+    for line in os_release.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            match k.trim() {
+                "ID" => id = Some(v),
+                "VERSION_CODENAME" | "UBUNTU_CODENAME" => {
+                    if codename.is_none() && !v.is_empty() {
+                        codename = Some(v);
+                    }
+                }
+                "VERSION_ID" => version_id = Some(v),
+                "PRETTY_NAME" => pretty = Some(v),
+                _ => {}
+            }
+        }
+    }
+    let id_str = id.as_deref()?;
+    if id_str == "graftos" {
+        // GraftOS writes `PRETTY_NAME="GraftOS (Rootstock: debian:trixie:x86_64)"`
+        if let Some(p) = pretty.as_deref() {
+            if let Some(start) = p.find("Rootstock:") {
+                let rest = p[start + "Rootstock:".len()..].trim();
+                let dom = rest.trim_end_matches(')').trim();
+                if !dom.is_empty() {
+                    return Some(dom.to_string());
+                }
+            }
+        }
+    }
+    match id_str {
+        "debian" | "ubuntu" => {
+            let rel = codename.or(version_id).unwrap_or_else(|| "latest".into());
+            Some(format!("{}:{}:{}", id_str, rel, arch))
+        }
+        "arch" | "cachyos" => Some(format!("{}:latest:{}", id_str, arch)),
+        "alpine" => {
+            let rel = version_id
+                .as_deref()
+                .map(|v| {
+                    let mut parts = v.split('.');
+                    match (parts.next(), parts.next()) {
+                        (Some(maj), Some(min)) => format!("v{}.{}", maj, min),
+                        _ => format!("v{}", v),
+                    }
+                })
+                .unwrap_or_else(|| "v3.21".into());
+            Some(format!("alpine:{}:{}", rel, arch))
+        }
+        other => {
+            let rel = codename.or(version_id).unwrap_or_else(|| "unknown".into());
+            Some(format!("{}:{}:{}", other, rel, arch))
+        }
+    }
+}
+
+/// Detects the live host's graphics ABI domain from `/etc/os-release` (overridable via
+/// `GRAFT_HOST_GRAPHICS_DOMAIN` for testing).
+pub fn detect_host_graphics_domain() -> Option<String> {
+    if let Ok(v) = std::env::var("GRAFT_HOST_GRAPHICS_DOMAIN") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let text = std::fs::read_to_string("/etc/os-release").ok()?;
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        other => other,
+    };
+    parse_host_graphics_domain(&text, arch)
+}
+
+/// Returns `true` if `app_domain` matches the host's graphics ABI domain.
+pub fn domain_matches_host_graphics(app_domain: &str, host_domain: Option<&str>) -> bool {
+    match host_domain {
+        Some(h) => h.eq_ignore_ascii_case(app_domain),
+        None => false,
+    }
+}
+
 /// Explains why `target` appears in a `ResolvedGraph` by finding up to `max_paths` shortest
 /// dependency chains from `graph.roots` to `target` (like `nix why-depends`).
 pub fn explain_dependency_paths(
@@ -763,6 +901,32 @@ mod tests {
         assert!(detect_gpu_abi_packages(["glibc", "jq", "oniguruma"]).is_empty());
         let found = detect_gpu_abi_packages(["glibc", "mesa", "libdrm", "vulkan-icd-loader", "jq"]);
         assert_eq!(found, vec!["libdrm", "mesa", "vulkan-icd-loader"]);
+    }
+
+    #[test]
+    fn detects_gui_toolkits_and_parses_host_graphics_domain() {
+        assert!(detect_gui_or_gpu_packages(["glibc", "ripgrep", "neovim", "curl"]).is_empty());
+        let found = detect_gui_or_gpu_packages(["glibc", "gtk4", "qt6-base", "libwayland-client", "jq"]);
+        assert_eq!(found, vec!["gtk4", "libwayland-client", "qt6-base"]);
+
+        assert_eq!(
+            parse_host_graphics_domain("ID=debian\nVERSION_CODENAME=trixie\n", "x86_64").as_deref(),
+            Some("debian:trixie:x86_64")
+        );
+        assert_eq!(
+            parse_host_graphics_domain(
+                "ID=graftos\nPRETTY_NAME=\"GraftOS (Rootstock: debian:trixie:x86_64)\"\n",
+                "x86_64"
+            )
+            .as_deref(),
+            Some("debian:trixie:x86_64")
+        );
+        assert_eq!(
+            parse_host_graphics_domain("ID=nixos\nVERSION_ID=\"25.05\"\n", "x86_64").as_deref(),
+            Some("nixos:25.05:x86_64")
+        );
+        assert!(!domain_matches_host_graphics("arch:latest:x86_64", Some("nixos:25.05:x86_64")));
+        assert!(domain_matches_host_graphics("debian:trixie:x86_64", Some("debian:trixie:x86_64")));
     }
 
     #[test]

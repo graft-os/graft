@@ -1175,27 +1175,80 @@ fn install_installable(
                             .cloned()
                             .ok_or("no environment found in graft.lock")?
                     } else {
-                        resolve_and_fetch_env(&app.env, store, refresh)?
+                        let empty_vars = BTreeMap::new();
+                        resolve_and_fetch_app_opts(&app, None, &empty_vars, store, refresh, false)?
                     };
-                    let (hash, rootfs) =
+                    let (base_hash, base_rootfs) =
                         store.materialize_fhs_env(&locked.domain, &locked.packages)?;
-                    let pkg_label = app.primary_pkg.unwrap_or(binding_name);
-                    if skip_if_unchanged
-                        && existing
-                            .installed
-                            .get(&pkg_label)
-                            .map(|e| e.source_hash == hash)
-                            .unwrap_or(false)
-                    {
-                        println!("UP-TO-DATE '{}' [{}]", pkg_label, &hash[..12.min(hash.len())]);
-                        return Ok(());
-                    }
-                    let allow = store.collect_root_bins(&locked, &rootfs);
-                    let shim_dir = store.root.join("envs").join(&hash).join("profile-shims");
-                    runtime::materialize_shims_filtered(
-                        &shim_dir,
-                        &[(hash.clone(), rootfs, allow)],
-                    )?;
+                    let pkg_label = app.primary_pkg.clone().unwrap_or(binding_name);
+                    let allow = store.collect_root_bins(&locked, &base_rootfs);
+                    let (hash, shim_dir) = if let Some(sopts) = app.sandbox_options() {
+                        let exec_dst = store.root.join("bin/graft-exec");
+                        if let Some(src_exec) = runtime::sandbox::find_graft_exec_binary(None) {
+                            runtime::sandbox::install_exec_binary(&src_exec, &exec_dst)?;
+                        } else if !exec_dst.is_file() {
+                            return Err(
+                                "`graft-exec` binary is required to install `sandbox(...)` apps; build it with `cargo build --release -p graft-exec`."
+                                    .to_string(),
+                            );
+                        }
+                        let (act_hash, act_rootfs) =
+                            runtime::sandbox::materialize_activated_sandbox_rootfs(
+                                &store.root,
+                                &base_hash,
+                                &base_rootfs,
+                            )?;
+                        if skip_if_unchanged
+                            && existing
+                                .installed
+                                .get(&pkg_label)
+                                .map(|e| e.source_hash == act_hash)
+                                .unwrap_or(false)
+                        {
+                            println!(
+                                "UP-TO-DATE '{}' [{}]",
+                                pkg_label,
+                                &act_hash[..12.min(act_hash.len())]
+                            );
+                            return Ok(());
+                        }
+                        let sdir = store.root.join("envs").join(&act_hash).join("profile-shims");
+                        let spec_dir =
+                            store.root.join("envs").join(&act_hash).join("profile-specs");
+                        runtime::sandbox::write_sandbox_shims(
+                            &sdir,
+                            &spec_dir,
+                            &spec_dir.display().to_string(),
+                            &act_rootfs,
+                            &[act_rootfs.display().to_string()],
+                            &[exec_dst.display().to_string(), "graft-exec".to_string()],
+                            allow.as_deref(),
+                            sopts,
+                            &[],
+                        )?;
+                        (act_hash, sdir)
+                    } else {
+                        if skip_if_unchanged
+                            && existing
+                                .installed
+                                .get(&pkg_label)
+                                .map(|e| e.source_hash == base_hash)
+                                .unwrap_or(false)
+                        {
+                            println!(
+                                "UP-TO-DATE '{}' [{}]",
+                                pkg_label,
+                                &base_hash[..12.min(base_hash.len())]
+                            );
+                            return Ok(());
+                        }
+                        let sdir = store.root.join("envs").join(&base_hash).join("profile-shims");
+                        runtime::materialize_shims_filtered(
+                            &sdir,
+                            &[(base_hash.clone(), base_rootfs, allow)],
+                        )?;
+                        (base_hash, sdir)
+                    };
                     let (gen, bins) = profile.install_from_bin_dir_with_roots(
                         &pkg_label,
                         &hash,
@@ -1630,13 +1683,55 @@ fn run_installable(
                             .cloned()
                             .ok_or("no environment found in graft.lock")?
                     } else {
-                        resolve_and_fetch_env(&app.env, &store, refresh)?
+                        let empty_vars = BTreeMap::new();
+                        resolve_and_fetch_app_opts(&app, None, &empty_vars, &store, refresh, false)?
                     };
-                    let (_, rootfs) =
+                    let (base_hash, rootfs) =
                         store.materialize_fhs_env(&locked_env.domain, &locked_env.packages)?;
                     let preferred = app.primary_pkg.as_deref().or(Some(name.as_str()));
                     let bin_name =
                         resolve_run_binary(&store, &locked_env, &rootfs, program, preferred)?;
+                    if let Some(sopts) = app.sandbox_options() {
+                        let exec_bin =
+                            runtime::sandbox::find_graft_exec_binary(None).ok_or_else(|| {
+                                "`graft-exec` binary is required to run `sandbox(...)` apps; build it with `cargo build --release -p graft-exec`."
+                                    .to_string()
+                            })?;
+                        let (act_hash, act_rootfs) =
+                            runtime::sandbox::materialize_activated_sandbox_rootfs(
+                                &store.root,
+                                &base_hash,
+                                &rootfs,
+                            )?;
+                        let spec_dir = store.root.join("envs").join(&act_hash).join("run-specs");
+                        let shim_dir = store.root.join("envs").join(&act_hash).join("run-shims");
+                        runtime::sandbox::write_sandbox_shims(
+                            &shim_dir,
+                            &spec_dir,
+                            &spec_dir.display().to_string(),
+                            &act_rootfs,
+                            &[act_rootfs.display().to_string()],
+                            &[exec_bin.display().to_string(), "graft-exec".to_string()],
+                            Some(std::slice::from_ref(&bin_name)),
+                            sopts,
+                            &[],
+                        )?;
+                        let spec_file = spec_dir.join(format!("{}.json", bin_name));
+                        eprintln!(
+                            "==> Running sandboxed app '{}' -> `{}` (graft-exec namespace)",
+                            preferred.unwrap_or(&name),
+                            bin_name,
+                        );
+                        let status = std::process::Command::new(&exec_bin)
+                            .arg("--spec")
+                            .arg(&spec_file)
+                            .arg("--")
+                            .args(args)
+                            .envs(&cli_vars)
+                            .status()
+                            .map_err(|e| format!("failed spawning graft-exec: {}", e))?;
+                        return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
+                    }
                     eprintln!(
                         "==> Running isolated app '{}' -> `{}` (backend: {})",
                         preferred.unwrap_or(&name),
@@ -2081,7 +2176,8 @@ fn resolve_and_lock_value_opts(
             lock.environments.insert("primary".to_string(), locked);
         }
         Value::App(app) => {
-            let locked = resolve_and_fetch_env_opts(&app.env, store, refresh, recommends)?;
+            let empty_vars = BTreeMap::new();
+            let locked = resolve_and_fetch_app_opts(app, None, &empty_vars, store, refresh, recommends)?;
             lock.environments.insert("primary".to_string(), locked);
         }
         Value::Shell(shell) => {
@@ -2121,7 +2217,14 @@ fn resolve_and_lock_value_opts(
                 lock.environments.insert("home.env".to_string(), locked);
             }
             for (idx, app) in h.packages.iter().enumerate() {
-                let locked = resolve_and_fetch_env_opts(&app.env, store, refresh, recommends)?;
+                let locked = resolve_and_fetch_app_opts(
+                    app,
+                    h.input_method.as_deref(),
+                    &h.vars,
+                    store,
+                    refresh,
+                    recommends,
+                )?;
                 let key = format!(
                     "home.pkg-{}-{}",
                     idx,
@@ -2182,11 +2285,12 @@ fn lockfile_matches_value(lock: &Lockfile, val: &Value) -> bool {
                     .unwrap_or(false)
         }
         Value::App(app) => {
+            let variant = runtime::sandbox::expected_lock_variant(app, None, &BTreeMap::new());
             lock.environments.len() == 1
                 && lock
                     .environments
                     .get("primary")
-                    .map(|le| env_matches_locked(&app.env, le))
+                    .map(|le| env_matches_locked(&app.env, le) && le.variant == variant)
                     .unwrap_or(false)
         }
         Value::Pkg(pkg) => {
@@ -2245,6 +2349,7 @@ fn lockfile_matches_value(lock: &Lockfile, val: &Value) -> bool {
         }
         Value::Home(h) => {
             let mut expected: BTreeMap<String, EnvSpec> = BTreeMap::new();
+            let mut variants: BTreeMap<String, Option<String>> = BTreeMap::new();
             if let Some(ref env) = h.env {
                 expected.insert("home.env".to_string(), env.clone());
             }
@@ -2253,6 +2358,10 @@ fn lockfile_matches_value(lock: &Lockfile, val: &Value) -> bool {
                     "home.pkg-{}-{}",
                     idx,
                     app.primary_pkg.as_deref().unwrap_or("app")
+                );
+                variants.insert(
+                    key.clone(),
+                    runtime::sandbox::expected_lock_variant(app, h.input_method.as_deref(), &h.vars),
                 );
                 expected.insert(key, app.env.clone());
             }
@@ -2267,7 +2376,10 @@ fn lockfile_matches_value(lock: &Lockfile, val: &Value) -> bool {
                 && expected.iter().all(|(k, env)| {
                     lock.environments
                         .get(k)
-                        .map(|le| env_matches_locked(env, le))
+                        .map(|le| {
+                            env_matches_locked(env, le)
+                                && le.variant == variants.get(k).cloned().flatten()
+                        })
                         .unwrap_or(false)
                 })
         }
@@ -2331,6 +2443,42 @@ fn resolve_and_fetch_env_opts(
         arch: env.domain.arch.clone(),
         roots: resolved.roots,
         packages: locked_pkgs,
+        variant: None,
+    })
+}
+
+fn resolve_and_fetch_app_opts(
+    app: &graft::lang::eval::AppSpec,
+    input_method: Option<&str>,
+    vars: &BTreeMap<String, String>,
+    store: &Store,
+    refresh: bool,
+    recommends: bool,
+) -> Result<LockedEnv, String> {
+    let Some(sopts) = app.sandbox_options() else {
+        return resolve_and_fetch_env_opts(&app.env, store, refresh, recommends);
+    };
+    let index = registry::load_registry_index(&app.env.domain, &store.root, refresh)?;
+    let orig_roots: Vec<String> = app.env.packages.iter().map(|p| p.name.clone()).collect();
+    let augmented =
+        runtime::sandbox::augment_sandbox_env(&app.env, sopts, input_method, vars, &index);
+    let requested: Vec<String> = augmented.packages.iter().map(|p| p.name.clone()).collect();
+    let resolved = solver::resolve_with_options(
+        &index,
+        &requested,
+        &solver::ResolveOptions {
+            include_recommends: recommends,
+        },
+    )?;
+    let locked_pkgs = store.fetch_and_store_packages(&resolved.packages, 6)?;
+    Ok(LockedEnv {
+        domain: app.env.domain.to_string(),
+        provider: app.env.domain.provider.clone(),
+        release: app.env.domain.release.clone(),
+        arch: app.env.domain.arch.clone(),
+        roots: orig_roots,
+        packages: locked_pkgs,
+        variant: Some(runtime::sandbox::sandbox_lock_variant(sopts, input_method, vars)),
     })
 }
 
@@ -3111,6 +3259,7 @@ oniguruma
                 arch: "x86_64".into(),
                 roots: vec!["jq".into(), "bash".into()],
                 packages: vec![],
+                variant: None,
             },
         );
         assert!(lockfile_matches_value(&lf, val));
@@ -3152,6 +3301,7 @@ oniguruma
                 arch: "x86_64".into(),
                 roots: vec!["bash".into(), "coreutils".into()],
                 packages: vec![],
+                variant: None,
             },
         );
         // Missing upstream input toolchain -> must NOT match!
@@ -3165,6 +3315,7 @@ oniguruma
                 arch: "x86_64".into(),
                 roots: vec!["bash".into()],
                 packages: vec![],
+                variant: None,
             },
         );
         assert!(lockfile_matches_value(&dag_lf, dag_val));

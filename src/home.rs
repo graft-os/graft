@@ -144,7 +144,9 @@ impl HomeManager {
         let mut locked_pkg_shas: BTreeSet<String> = BTreeSet::new();
         let mut bins_set: BTreeSet<String> = BTreeSet::new();
 
-        // 1. Optional shared base environment (`home.env`) — expose only requested root packages
+        let host_graphics_domain = solver::detect_host_graphics_domain();
+
+        // 1. Optional shared base environment (`home.env`) — CLI/dev tools only across domains
         if let Some(ref env_spec) = spec.env {
             let locked = if let Some(lf) = lock {
                 lf.environments
@@ -154,6 +156,19 @@ impl HomeManager {
             } else {
                 resolve_and_fetch(env_spec, store)?
             };
+            if !solver::domain_matches_host_graphics(&locked.domain, host_graphics_domain.as_deref()) {
+                let gui_pkgs =
+                    solver::detect_gui_or_gpu_packages(locked.packages.iter().map(|p| &p.name));
+                if !gui_pkgs.is_empty() {
+                    return Err(format!(
+                        "home.env ({}) does not match host graphics domain ({}) and pulls GUI/GPU libraries ({}).\n\
+                         Keep `home.env` for CLI/dev tools, and move GUI/GPU apps into `home.packages = [ sandbox ... ]`.",
+                        locked.domain,
+                        host_graphics_domain.as_deref().unwrap_or("unknown"),
+                        gui_pkgs.join(", ")
+                    ));
+                }
+            }
             for lp in &locked.packages {
                 locked_pkg_shas.insert(lp.sha256.clone());
             }
@@ -165,8 +180,29 @@ impl HomeManager {
             env_hash_opt = Some(hash);
         }
 
-        // 2. Isolated packages (`home.packages`) — expose only requested root packages
-        let primary_domain = spec.env.as_ref().map(|e| e.domain.to_string());
+        // 2. Isolated & sandboxed packages (`home.packages`) — expose only requested root packages
+        let any_sandbox = spec.packages.iter().any(|a| a.is_sandbox());
+        let any_host_shell = spec
+            .packages
+            .iter()
+            .any(|a| a.sandbox_options().is_some_and(|o| o.host_shell));
+        let home_exec_bin = store.root.join("bin/graft-exec");
+        if any_sandbox && !dry_run {
+            if let Some(src_exec) = runtime::sandbox::find_graft_exec_binary(None) {
+                runtime::sandbox::install_exec_binary(&src_exec, &home_exec_bin)?;
+            } else if !home_exec_bin.is_file() {
+                return Err(format!(
+                    "`graft-exec` binary is required for `sandbox(...)` apps in `home.packages`, \
+                     but was not found next to `graft`, in {}, or on $PATH.\n\
+                     Build it with `cargo build --release -p graft-exec`.",
+                    home_exec_bin.display()
+                ));
+            }
+        }
+        // Exports point at the generation-independent `current` link, so rollbacks keep them valid.
+        let current_bin_prefix = self.current_link().join("bin").display().to_string();
+        let mut sandbox_exports: Vec<(PathBuf, Vec<String>)> = Vec::new();
+
         for (idx, app) in spec.packages.iter().enumerate() {
             let lock_key = format!(
                 "home.pkg-{}-{}",
@@ -183,35 +219,83 @@ impl HomeManager {
                             lock_key
                         )
                     })?
+            } else if let Some(sopts) = app.sandbox_options() {
+                resolve_and_fetch_sandbox(
+                    &app.env,
+                    sopts,
+                    spec.input_method.as_deref(),
+                    &spec.vars,
+                    store,
+                )?
             } else {
                 resolve_and_fetch(&app.env, store)?
             };
-            if primary_domain.as_deref() != Some(locked.domain.as_str()) {
-                let gpu_pkgs =
-                    solver::detect_gpu_abi_packages(locked.packages.iter().map(|p| &p.name));
-                if !gpu_pkgs.is_empty() {
-                    eprintln!(
-                        "  [warn] isolated home package '{}' ({}) pulls GPU/Mesa libs ({}); \
-                         prefer native primary-distro packages for GPU-accelerated GUI apps.",
-                        app.primary_pkg.as_deref().unwrap_or("app"),
+            if !app.is_sandbox()
+                && !solver::domain_matches_host_graphics(
+                    &locked.domain,
+                    host_graphics_domain.as_deref(),
+                )
+            {
+                let gui_pkgs =
+                    solver::detect_gui_or_gpu_packages(locked.packages.iter().map(|p| &p.name));
+                if !gui_pkgs.is_empty() {
+                    let pname = app.primary_pkg.as_deref().unwrap_or("app");
+                    return Err(format!(
+                        "isolated home package '{}' ({}) pulls GUI/GPU libraries ({}) across host graphics domain ({}).\n\
+                         Use `sandbox(...)` instead of `isolate(...)` so it runs in a canonical FHS namespace.",
+                        pname,
                         locked.domain,
-                        gpu_pkgs.join(", ")
-                    );
+                        gui_pkgs.join(", "),
+                        host_graphics_domain.as_deref().unwrap_or("unknown"),
+                    ));
                 }
             }
             for lp in &locked.packages {
                 locked_pkg_shas.insert(lp.sha256.clone());
             }
-            let (hash, rootfs) = store.materialize_fhs_env(&locked.domain, &locked.packages)?;
-            let allow = store.collect_root_bins(&locked, &rootfs);
-            let shim_dir = store.root.join("envs").join(&hash).join("home-shims");
-            runtime::materialize_shims_filtered(&shim_dir, &[(hash.clone(), rootfs, allow)])?;
-            link_bin_dir(&shim_dir, &bin_dir, &mut bins_set)?;
-            let label = app
+            let (base_hash, base_rootfs) =
+                store.materialize_fhs_env(&locked.domain, &locked.packages)?;
+            let allow = store.collect_root_bins(&locked, &base_rootfs);
+            let base_label = app
                 .primary_pkg
                 .clone()
                 .unwrap_or_else(|| format!("pkg-{}", idx));
-            package_hashes.push((label, hash));
+
+            if let Some(sopts) = app.sandbox_options() {
+                let (act_hash, act_rootfs) = runtime::sandbox::materialize_activated_sandbox_rootfs(
+                    &store.root,
+                    &base_hash,
+                    &base_rootfs,
+                )?;
+                let shim_dir = store.root.join("envs").join(&act_hash).join("sandbox-shims");
+                let spec_dir = store.root.join("envs").join(&act_hash).join("sandbox-specs");
+                let exec_cands = vec![
+                    home_exec_bin.display().to_string(),
+                    "graft-exec".to_string(),
+                ];
+                let exposed = runtime::sandbox::write_sandbox_shims(
+                    &shim_dir,
+                    &spec_dir,
+                    &spec_dir.display().to_string(),
+                    &act_rootfs,
+                    &[act_rootfs.display().to_string()],
+                    &exec_cands,
+                    allow.as_deref(),
+                    sopts,
+                    &[],
+                )?;
+                link_bin_dir(&shim_dir, &bin_dir, &mut bins_set)?;
+                sandbox_exports.push((act_rootfs, exposed));
+                package_hashes.push((format!("sandbox:{}", base_label), act_hash));
+            } else {
+                let shim_dir = store.root.join("envs").join(&base_hash).join("home-shims");
+                runtime::materialize_shims_filtered(
+                    &shim_dir,
+                    &[(base_hash.clone(), base_rootfs, allow)],
+                )?;
+                link_bin_dir(&shim_dir, &bin_dir, &mut bins_set)?;
+                package_hashes.push((base_label, base_hash));
+            }
         }
 
         // 3. Custom builds (`home.builds`)
@@ -271,6 +355,20 @@ impl HomeManager {
             current_bin.display()
         );
         let mut env_d = format!("PATH={}:$PATH\n", current_bin.display());
+        if !sandbox_exports.is_empty() {
+            // `.desktop`/D-Bus exports of sandbox apps live in the generation (so rollback and
+            // removal follow it) and are appended *after* the host's data dirs: they can never
+            // shadow host applications or session services.
+            let share = self.current_link().join("share");
+            env_sh.push_str(&format!(
+                "export XDG_DATA_DIRS=\"${{XDG_DATA_DIRS:-/usr/local/share:/usr/share}}:{}\"\n",
+                share.display()
+            ));
+            env_d.push_str(&format!(
+                "XDG_DATA_DIRS=${{XDG_DATA_DIRS:-/usr/local/share:/usr/share}}:{}\n",
+                share.display()
+            ));
+        }
         for (k, v) in &spec.vars {
             env_sh.push_str(&format!("export {}='{}'\n", k, v.replace('\'', "'\\''")));
             env_d.push_str(&format!("{}={}\n", k, v));
@@ -283,6 +381,18 @@ impl HomeManager {
         all_files
             .entry(".config/environment.d/90-graft-home.conf".to_string())
             .or_insert(env_d);
+        if any_host_shell {
+            let exec_str = home_exec_bin.display().to_string();
+            all_files
+                .entry(".config/systemd/user/graft-hostd.socket".to_string())
+                .or_insert_with(|| runtime::sandbox::render_hostd_systemd_socket().to_string());
+            all_files
+                .entry(".config/systemd/user/graft-hostd.service".to_string())
+                .or_insert_with(|| runtime::sandbox::render_hostd_systemd_service(&exec_str));
+            all_files
+                .entry(".config/autostart/graft-hostd.desktop".to_string())
+                .or_insert_with(|| runtime::sandbox::render_hostd_xdg_autostart(&exec_str));
+        }
 
         let mut managed_files = BTreeMap::new();
         for (rel_raw, content) in &all_files {
@@ -324,6 +434,15 @@ impl HomeManager {
                 &manifest.managed_files,
                 prev_manifest.as_ref().map(|m| &m.managed_files),
             )?;
+            let gen_share = gen_dir.join("share");
+            for (act_rootfs, exposed) in &sandbox_exports {
+                runtime::sandbox::export_sandbox_assets(
+                    &gen_share,
+                    act_rootfs,
+                    &current_bin_prefix,
+                    exposed,
+                )?;
+            }
             let json = serde_json::to_string_pretty(&manifest)
                 .map_err(|e| format!("serialize home manifest: {}", e))?;
             fs::write(gen_dir.join("manifest.json"), json + "\n")
@@ -563,6 +682,32 @@ fn resolve_and_fetch(env: &EnvSpec, store: &Store) -> Result<LockedEnv, String> 
         arch: env.domain.arch.clone(),
         roots: resolved.roots,
         packages: locked_pkgs,
+        variant: None,
+    })
+}
+
+fn resolve_and_fetch_sandbox(
+    env: &EnvSpec,
+    opts: &crate::lang::eval::SandboxOptions,
+    input_method: Option<&str>,
+    vars: &BTreeMap<String, String>,
+    store: &Store,
+) -> Result<LockedEnv, String> {
+    let index = registry::load_registry_index(&env.domain, &store.root, false)?;
+    let orig_roots: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
+    let augmented = runtime::sandbox::augment_sandbox_env(env, opts, input_method, vars, &index);
+    let requested: Vec<String> = augmented.packages.iter().map(|p| p.name.clone()).collect();
+    let resolved = solver::resolve(&index, &requested)?;
+    let locked_pkgs = store.fetch_and_store_packages(&resolved.packages, 6)?;
+    Ok(LockedEnv {
+        domain: env.domain.to_string(),
+        provider: env.domain.provider.clone(),
+        release: env.domain.release.clone(),
+        arch: env.domain.arch.clone(),
+        // Keep only the user's requested packages as `roots` so Mesa/IM helper binaries don't leak to PATH
+        roots: orig_roots,
+        packages: locked_pkgs,
+        variant: Some(runtime::sandbox::sandbox_lock_variant(opts, input_method, vars)),
     })
 }
 
@@ -620,6 +765,7 @@ mod tests {
             builds: vec![],
             files: BTreeMap::from([(".gitconfig".into(), "[user]\n\tname = jihoo\n".into())]),
             vars: BTreeMap::from([("EDITOR".into(), "nvim".into())]),
+            input_method: None,
         };
 
         let r1 = hm.switch(&spec1, &store, &base, false).unwrap();
