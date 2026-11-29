@@ -1,7 +1,7 @@
 use crate::lang::eval::BuildSpec;
 use crate::registry::{self, solver};
 use crate::runtime::{self, IsolationBackend};
-use crate::store::lockfile::LockedEnv;
+use crate::store::lockfile::{LockedEnv, Lockfile};
 use crate::store::{sha256_hex, Store};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -28,26 +28,63 @@ pub fn run_build(
     store: &Store,
     force_backend: Option<IsolationBackend>,
 ) -> Result<BuildResult, String> {
+    run_build_with_lock(spec, toolchain_locked, None, base_dir, store, force_backend)
+}
+
+/// Like `run_build`, but replays upstream `build.inputs` toolchains strictly from `lock`
+/// when provided (enabling 100% offline `--locked` multi-stage Build DAG execution).
+pub fn run_build_with_lock(
+    spec: &BuildSpec,
+    toolchain_locked: &LockedEnv,
+    lock: Option<&Lockfile>,
+    base_dir: &Path,
+    store: &Store,
+    force_backend: Option<IsolationBackend>,
+) -> Result<BuildResult, String> {
     let mut dep_results = Vec::with_capacity(spec.inputs.len());
-    for dep in &spec.inputs {
-        let dep_tc_locked = if let Some(ref tc) = dep.toolchain {
-            let idx = registry::load_registry_index(&tc.domain, &store.root, false)?;
-            let reqs: Vec<String> = tc.packages.iter().map(|p| p.name.clone()).collect();
-            let resolved = solver::resolve(&idx, &reqs)?;
-            let pkgs = store.fetch_and_store_packages(&resolved.packages, 6)?;
-            LockedEnv {
-                domain: tc.domain.to_string(),
-                provider: tc.domain.provider.clone(),
-                release: tc.domain.release.clone(),
-                arch: tc.domain.arch.clone(),
-                roots: resolved.roots,
-                packages: pkgs,
+    for (idx, dep) in spec.inputs.iter().enumerate() {
+        let dep_key = format!("input-{}-{}", idx, dep.name);
+        let dep_tc_locked = if let Some(locked_env) = lock.and_then(|lf| lf.environments.get(&dep_key)) {
+            locked_env.clone()
+        } else if let Some(ref tc) = dep.toolchain {
+            if lock.is_some() && tc.domain.to_string() == toolchain_locked.domain {
+                // Shared toolchain with parent build under --locked
+                let mut tc_names: Vec<&str> = tc.packages.iter().map(|p| p.name.as_str()).collect();
+                let mut parent_roots: Vec<&str> = toolchain_locked.roots.iter().map(String::as_str).collect();
+                tc_names.sort();
+                parent_roots.sort();
+                if tc_names == parent_roots {
+                    toolchain_locked.clone()
+                } else {
+                    return Err(format!(
+                        "missing locked toolchain '{}' for build input '{}' in graft.lock (re-run `graft lock`)",
+                        dep_key, dep.name
+                    ));
+                }
+            } else if lock.is_some() {
+                return Err(format!(
+                    "missing locked toolchain '{}' for build input '{}' in graft.lock (re-run `graft lock`)",
+                    dep_key, dep.name
+                ));
+            } else {
+                let idx_reg = registry::load_registry_index(&tc.domain, &store.root, false)?;
+                let reqs: Vec<String> = tc.packages.iter().map(|p| p.name.clone()).collect();
+                let resolved = solver::resolve(&idx_reg, &reqs)?;
+                let pkgs = store.fetch_and_store_packages(&resolved.packages, 6)?;
+                LockedEnv {
+                    domain: tc.domain.to_string(),
+                    provider: tc.domain.provider.clone(),
+                    release: tc.domain.release.clone(),
+                    arch: tc.domain.arch.clone(),
+                    roots: resolved.roots,
+                    packages: pkgs,
+                }
             }
         } else {
             toolchain_locked.clone()
         };
         let dep_base = dep.source_dir.as_deref().unwrap_or(base_dir);
-        let res = run_build(dep, &dep_tc_locked, dep_base, store, force_backend)?;
+        let res = run_build_with_lock(dep, &dep_tc_locked, lock, dep_base, store, force_backend)?;
         dep_results.push(res);
     }
 

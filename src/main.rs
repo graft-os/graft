@@ -138,6 +138,12 @@ enum Commands {
         /// Force isolation backend (bwrap, unshare, loader)
         #[arg(long)]
         backend: Option<String>,
+        /// Replay strictly from graft.lock without contacting upstream indices
+        #[arg(long)]
+        locked: bool,
+        /// Force refresh of cached upstream registry indices
+        #[arg(long)]
+        refresh: bool,
     },
     /// Install a Build, App, Pkg, or registry package (e.g. `debian#jq`, `file.graft#target`) into `~/.graft/profile/bin`
     Install {
@@ -396,6 +402,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             file,
             target,
             backend,
+            locked,
+            refresh,
         } => {
             let (_, val) = eval_target(&file, target.as_deref(), true)?;
             let spec = match val {
@@ -407,17 +415,40 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     ))
                 }
             };
-            let toolchain = spec
-                .toolchain
-                .as_ref()
-                .ok_or("build.toolchain is required to execute a build")?;
-
             let store = Store::open(Store::default_root())?;
-            let tc_locked = resolve_and_fetch_env(toolchain, &store, false)?;
+            let lock_path = file
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("graft.lock");
+            let lock_opt = if locked {
+                Some(Lockfile::load(&lock_path)?)
+            } else {
+                None
+            };
+            let tc_locked = if let Some(ref lf) = lock_opt {
+                lf.environments
+                    .get("toolchain")
+                    .or_else(|| lf.environments.values().next())
+                    .cloned()
+                    .ok_or("no toolchain environment found in graft.lock")?
+            } else {
+                let toolchain = spec
+                    .toolchain
+                    .as_ref()
+                    .ok_or("build.toolchain is required to execute a build")?;
+                resolve_and_fetch_env(toolchain, &store, refresh)?
+            };
             let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
             let force_backend = parse_backend(backend.as_deref())?;
 
-            let res = builder::run_build(&spec, &tc_locked, base_dir, &store, force_backend)?;
+            let res = builder::run_build_with_lock(
+                &spec,
+                &tc_locked,
+                lock_opt.as_ref(),
+                base_dir,
+                &store,
+                force_backend,
+            )?;
             println!(
                 "{} '{}' -> {}",
                 if res.cached { "CACHED" } else { "BUILT" },
@@ -1675,8 +1706,12 @@ fn run_installable(
 
             match val {
                 Value::Build(spec) => {
-                    let tc_locked = if locked {
-                        let lf = Lockfile::load(&lock_path)?;
+                    let lock_opt = if locked {
+                        Some(Lockfile::load(&lock_path)?)
+                    } else {
+                        None
+                    };
+                    let tc_locked = if let Some(ref lf) = lock_opt {
                         lf.environments
                             .get("toolchain")
                             .or_else(|| lf.environments.values().next())
@@ -1691,7 +1726,14 @@ fn run_installable(
                     };
 
                     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-                    let res = builder::run_build(&spec, &tc_locked, base_dir, &store, force_backend)?;
+                    let res = builder::run_build_with_lock(
+                        &spec,
+                        &tc_locked,
+                        lock_opt.as_ref(),
+                        base_dir,
+                        &store,
+                        force_backend,
+                    )?;
                     let bin_name = resolve_build_binary(
                         &res.output_dir,
                         program,
