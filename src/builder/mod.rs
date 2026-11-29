@@ -16,41 +16,36 @@ pub struct BuildResult {
     pub output_ca_hash: String,
     pub output_dir: PathBuf,
     pub cached: bool,
+    /// Transitive upstream build input hashes (`build.inputs`) kept alive by GC
+    pub dep_build_hashes: Vec<String>,
+    /// Transitive toolchain CAS env hashes (including upstream `build.inputs`) kept alive by GC
+    pub dep_env_hashes: Vec<String>,
+    /// Transitive toolchain package sha256s (including upstream `build.inputs`) kept alive by GC
+    pub dep_pkg_shas: Vec<String>,
 }
 
-/// Executes a declarative `build { ... }` recipe (recursively building any `build.inputs` DAG
-/// dependencies first) inside a zero-patch siphoned toolchain FHS, caching by deterministic input
-/// hash with **Content-Addressed (CA) early-cutoff invalidation**.
-pub fn run_build(
-    spec: &BuildSpec,
-    toolchain_locked: &LockedEnv,
-    base_dir: &Path,
-    store: &Store,
-    force_backend: Option<IsolationBackend>,
-) -> Result<BuildResult, String> {
-    run_build_with_lock(spec, toolchain_locked, None, base_dir, store, force_backend)
-}
-
-/// Like `run_build`, but replays upstream `build.inputs` toolchains strictly from `lock`
-/// when provided (enabling 100% offline `--locked` multi-stage Build DAG execution).
-pub fn run_build_with_lock(
+/// Builds all upstream `spec.inputs` recursively, replaying locked toolchains from `lock`
+/// when provided. Reused by both `run_build_with_lock` and `graft develop` for Build DAGs.
+pub fn build_dep_inputs(
     spec: &BuildSpec,
     toolchain_locked: &LockedEnv,
     lock: Option<&Lockfile>,
     base_dir: &Path,
     store: &Store,
     force_backend: Option<IsolationBackend>,
-) -> Result<BuildResult, String> {
+) -> Result<Vec<BuildResult>, String> {
     let mut dep_results = Vec::with_capacity(spec.inputs.len());
     for (idx, dep) in spec.inputs.iter().enumerate() {
         let dep_key = format!("input-{}-{}", idx, dep.name);
-        let dep_tc_locked = if let Some(locked_env) = lock.and_then(|lf| lf.environments.get(&dep_key)) {
+        let dep_tc_locked = if let Some(locked_env) = lock.and_then(|lf| lf.environments.get(&dep_key))
+        {
             locked_env.clone()
         } else if let Some(ref tc) = dep.toolchain {
             if lock.is_some() && tc.domain.to_string() == toolchain_locked.domain {
                 // Shared toolchain with parent build under --locked
                 let mut tc_names: Vec<&str> = tc.packages.iter().map(|p| p.name.as_str()).collect();
-                let mut parent_roots: Vec<&str> = toolchain_locked.roots.iter().map(String::as_str).collect();
+                let mut parent_roots: Vec<&str> =
+                    toolchain_locked.roots.iter().map(String::as_str).collect();
                 tc_names.sort();
                 parent_roots.sort();
                 if tc_names == parent_roots {
@@ -87,6 +82,33 @@ pub fn run_build_with_lock(
         let res = run_build_with_lock(dep, &dep_tc_locked, lock, dep_base, store, force_backend)?;
         dep_results.push(res);
     }
+    Ok(dep_results)
+}
+
+/// Executes a declarative `build { ... }` recipe (recursively building any `build.inputs` DAG
+/// dependencies first) inside a zero-patch siphoned toolchain FHS, caching by deterministic input
+/// hash with **Content-Addressed (CA) early-cutoff invalidation**.
+pub fn run_build(
+    spec: &BuildSpec,
+    toolchain_locked: &LockedEnv,
+    base_dir: &Path,
+    store: &Store,
+    force_backend: Option<IsolationBackend>,
+) -> Result<BuildResult, String> {
+    run_build_with_lock(spec, toolchain_locked, None, base_dir, store, force_backend)
+}
+
+/// Like `run_build`, but replays upstream `build.inputs` toolchains strictly from `lock`
+/// when provided (enabling 100% offline `--locked` multi-stage Build DAG execution).
+pub fn run_build_with_lock(
+    spec: &BuildSpec,
+    toolchain_locked: &LockedEnv,
+    lock: Option<&Lockfile>,
+    base_dir: &Path,
+    store: &Store,
+    force_backend: Option<IsolationBackend>,
+) -> Result<BuildResult, String> {
+    let dep_results = build_dep_inputs(spec, toolchain_locked, lock, base_dir, store, force_backend)?;
 
     run_build_with_inputs(
         spec,
@@ -157,6 +179,29 @@ pub fn run_build_with_inputs(
     let out_dir = build_root.join("out");
     let ca_marker = build_root.join(".graft-ca-hash");
 
+    let mut dep_build_hashes_set = std::collections::BTreeSet::new();
+    let mut dep_env_hashes_set = std::collections::BTreeSet::new();
+    let mut dep_pkg_shas_set = std::collections::BTreeSet::new();
+    dep_env_hashes_set.insert(tc_hash.clone());
+    for lp in &toolchain_locked.packages {
+        dep_pkg_shas_set.insert(lp.sha256.clone());
+    }
+    for dep in dep_inputs {
+        dep_build_hashes_set.insert(dep.input_hash.clone());
+        for h in &dep.dep_build_hashes {
+            dep_build_hashes_set.insert(h.clone());
+        }
+        for h in &dep.dep_env_hashes {
+            dep_env_hashes_set.insert(h.clone());
+        }
+        for sha in &dep.dep_pkg_shas {
+            dep_pkg_shas_set.insert(sha.clone());
+        }
+    }
+    let dep_build_hashes: Vec<String> = dep_build_hashes_set.into_iter().collect();
+    let dep_env_hashes: Vec<String> = dep_env_hashes_set.into_iter().collect();
+    let dep_pkg_shas: Vec<String> = dep_pkg_shas_set.into_iter().collect();
+
     if ca_marker.exists() && out_dir.exists() {
         let ca_hash = fs::read_to_string(&ca_marker)
             .unwrap_or_default()
@@ -168,6 +213,9 @@ pub fn run_build_with_inputs(
             output_ca_hash: ca_hash,
             output_dir: out_dir,
             cached: true,
+            dep_build_hashes,
+            dep_env_hashes,
+            dep_pkg_shas,
         });
     }
 
@@ -309,10 +357,13 @@ pub fn run_build_with_inputs(
         output_ca_hash,
         output_dir: out_dir,
         cached: false,
+        dep_build_hashes,
+        dep_env_hashes,
+        dep_pkg_shas,
     })
 }
 
-fn sanitize_input_dir(name: &str) -> String {
+pub fn sanitize_input_dir(name: &str) -> String {
     let s: String = name
         .chars()
         .map(|c| {
@@ -331,7 +382,7 @@ fn sanitize_input_dir(name: &str) -> String {
     }
 }
 
-fn sanitize_env_ident(name: &str) -> String {
+pub fn sanitize_env_ident(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {

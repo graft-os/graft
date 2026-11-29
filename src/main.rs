@@ -3,8 +3,8 @@ mod inspect;
 
 use clap::Parser as ClapParser;
 use cli::{
-    default_shell_pkg_for, parse_backend, parse_installable, Cli, Commands, HomeAction,
-    InstallableRef, ProfileAction, StoreAction,
+    default_shell_pkg_for, parse_backend, parse_env_overrides, parse_installable, Cli, Commands,
+    HomeAction, InstallableRef, ProfileAction, StoreAction,
 };
 use graft::builder;
 use graft::home::HomeManager;
@@ -139,16 +139,21 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             locked,
             refresh,
             shell,
+            env_vars,
             command,
-        } => run_develop(
-            installable.as_deref(),
-            target.as_deref(),
-            backend.as_deref(),
-            locked,
-            refresh,
-            shell.as_deref(),
-            &command,
-        ),
+        } => {
+            let cli_env = parse_env_overrides(&env_vars)?;
+            run_develop(
+                installable.as_deref(),
+                target.as_deref(),
+                backend.as_deref(),
+                locked,
+                refresh,
+                shell.as_deref(),
+                &cli_env,
+                &command,
+            )
+        }
         Commands::Run {
             installable,
             target,
@@ -156,16 +161,21 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             backend,
             locked,
             refresh,
+            env_vars,
             args,
-        } => run_installable(
-            installable.as_deref(),
-            target.as_deref(),
-            program.as_deref(),
-            backend.as_deref(),
-            locked,
-            refresh,
-            &args,
-        ),
+        } => {
+            let cli_env = parse_env_overrides(&env_vars)?;
+            run_installable(
+                installable.as_deref(),
+                target.as_deref(),
+                program.as_deref(),
+                backend.as_deref(),
+                locked,
+                refresh,
+                &cli_env,
+                &args,
+            )
+        }
         Commands::Shell {
             installable,
             target,
@@ -178,6 +188,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             locked,
             false,
             None,
+            &[],
             &[],
         ),
         Commands::Build {
@@ -276,6 +287,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                             InstallRoots {
                                 env_hash: Some(hash.clone()),
                                 build_hash: None,
+                                extra_env_hashes: Vec::new(),
+                                extra_build_hashes: Vec::new(),
                                 locked_pkg_shas: locked
                                     .packages
                                     .iter()
@@ -347,11 +360,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                                 InstallRoots {
                                     env_hash: Some(tc_hash),
                                     build_hash: Some(res.input_hash.clone()),
-                                    locked_pkg_shas: tc_locked
-                                        .packages
-                                        .iter()
-                                        .map(|p| p.sha256.clone())
-                                        .collect(),
+                                    extra_env_hashes: res.dep_env_hashes,
+                                    extra_build_hashes: res.dep_build_hashes,
+                                    locked_pkg_shas: res.dep_pkg_shas,
                                 },
                             )?;
                             println!(
@@ -379,6 +390,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                                 InstallRoots {
                                     env_hash: Some(hash.clone()),
                                     build_hash: None,
+                                    extra_env_hashes: Vec::new(),
+                                    extra_build_hashes: Vec::new(),
                                     locked_pkg_shas: locked
                                         .packages
                                         .iter()
@@ -414,6 +427,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                                 InstallRoots {
                                     env_hash: Some(hash.clone()),
                                     build_hash: None,
+                                    extra_env_hashes: Vec::new(),
+                                    extra_build_hashes: Vec::new(),
                                     locked_pkg_shas: locked
                                         .packages
                                         .iter()
@@ -734,6 +749,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
 /// - `shell { env, tools, vars, hook }` (executes `hook` / `shellHook` before entering shell or `-c cmd`)
 /// - `build { name, toolchain, ... }` (enters interactive shell with the build's toolchain loaded!)
 /// - `compose [...]`, `isolate(...)`, `Pkg`, or ad-hoc registry refs like `alpine#jq,curl`
+#[allow(clippy::too_many_arguments)]
 fn run_develop(
     installable: Option<&str>,
     target: Option<&str>,
@@ -741,6 +757,7 @@ fn run_develop(
     locked: bool,
     refresh: bool,
     preferred_shell: Option<&str>,
+    cli_env: &[(String, String)],
     command: &[String],
 ) -> Result<ExitCode, String> {
     let parsed = parse_installable(installable, target)?;
@@ -781,6 +798,9 @@ fn run_develop(
             let mut vars = BTreeMap::new();
             vars.insert("GRAFT_DEV_SHELL".to_string(), label.clone());
             vars.insert("PS1".to_string(), format!("(graft:{}) $ ", label));
+            for (k, v) in cli_env {
+                vars.insert(k.clone(), v.clone());
+            }
 
             eprintln!(
                 "==> Entering dev shell '{}' (backend: {})",
@@ -816,6 +836,7 @@ fn run_develop(
             let mut vars = BTreeMap::new();
             let mut hook: Option<String> = None;
             let mut dev_label = name.clone();
+            let mut mounted_inputs: Vec<(String, PathBuf)> = Vec::new();
 
             match &val {
                 Value::Shell(ShellSpec {
@@ -828,14 +849,46 @@ fn run_develop(
                 }
                 Value::Build(spec) => {
                     dev_label = spec.name.clone();
+                    vars.extend(spec.vars.clone());
                     vars.insert("GRAFT_BUILD_NAME".to_string(), spec.name.clone());
                     vars.insert("GRAFT_BUILD_RUN".to_string(), spec.run.rendered.clone());
                     if let Some(ref src) = spec.src {
                         vars.insert("GRAFT_BUILD_SRC".to_string(), src.clone());
                     }
+                    if !spec.inputs.is_empty() {
+                        let tc_locked = lockfile
+                            .environments
+                            .get("toolchain")
+                            .or_else(|| lockfile.environments.values().next())
+                            .ok_or("no toolchain environment found in lockfile")?;
+                        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+                        let dep_results = builder::build_dep_inputs(
+                            spec,
+                            tc_locked,
+                            Some(&lockfile),
+                            base_dir,
+                            &store,
+                            force_backend,
+                        )?;
+                        for dep in dep_results {
+                            let safe_dir = builder::sanitize_input_dir(&dep.name);
+                            let env_key = format!("INPUT_{}", builder::sanitize_env_ident(&dep.name));
+                            if active_backend == IsolationBackend::DirectLoader {
+                                vars.insert(env_key, dep.output_dir.display().to_string());
+                            } else {
+                                vars.insert(env_key, format!("/inputs/{}", safe_dir));
+                            }
+                            mounted_inputs.push((safe_dir, dep.output_dir));
+                        }
+                    }
                     eprintln!(
-                        "==> Entering build dev shell for '{}' (toolchain loaded)",
-                        spec.name
+                        "==> Entering build dev shell for '{}' (toolchain{} loaded)",
+                        spec.name,
+                        if mounted_inputs.is_empty() {
+                            ""
+                        } else {
+                            " + inputs"
+                        }
                     );
                 }
                 Value::Env(_) | Value::App(_) | Value::Pkg(_) => {}
@@ -851,28 +904,33 @@ fn run_develop(
                 .or_insert_with(|| dev_label.clone());
             vars.entry("PS1".to_string())
                 .or_insert_with(|| format!("(graft:{}) $ ", dev_label));
+            for (k, v) in cli_env {
+                vars.insert(k.clone(), v.clone());
+            }
 
             let (primary_rootfs, shim_dir) =
                 materialize_env_and_shims(&lockfile, &store, active_backend)?;
 
             let status = if !command.is_empty() {
-                runtime::exec_in_rootfs_with_hook(
+                runtime::exec_in_rootfs_with_inputs(
                     &primary_rootfs,
                     &command[0],
                     &command[1..],
                     &vars,
                     shim_dir.as_deref(),
+                    &mounted_inputs,
                     hook.as_deref(),
                     force_backend,
                 )?
             } else {
                 let shell_bin = runtime::detect_shell_in_rootfs(&primary_rootfs, preferred_shell)?;
-                runtime::exec_in_rootfs_with_hook(
+                runtime::exec_in_rootfs_with_inputs(
                     &primary_rootfs,
                     &shell_bin,
                     &[],
                     &vars,
                     shim_dir.as_deref(),
+                    &mounted_inputs,
                     hook.as_deref(),
                     force_backend,
                 )?
@@ -886,6 +944,7 @@ fn run_develop(
 /// `graft run`: Nix-style direct execution of a `Build`, `App` (`isolate(...)`), `Pkg`,
 /// or ad-hoc registry package (`alpine#jq`, `debian#mawk`, `arch#jq`), while remaining
 /// backwards-compatible with `graft run <shell.graft> -- <cmd...>`.
+#[allow(clippy::too_many_arguments)]
 fn run_installable(
     installable: Option<&str>,
     target: Option<&str>,
@@ -893,12 +952,14 @@ fn run_installable(
     backend: Option<&str>,
     locked: bool,
     refresh: bool,
+    cli_env: &[(String, String)],
     args: &[String],
 ) -> Result<ExitCode, String> {
     let parsed = parse_installable(installable, target)?;
     let store = Store::open(Store::default_root())?;
     let force_backend = parse_backend(backend)?;
     let active_backend = force_backend.unwrap_or_else(runtime::detect_backend);
+    let cli_vars: BTreeMap<String, String> = cli_env.iter().cloned().collect();
 
     match parsed {
         InstallableRef::Registry { domain, packages } => {
@@ -936,7 +997,7 @@ fn run_installable(
                 &rootfs,
                 &bin_name,
                 args,
-                &BTreeMap::new(),
+                &cli_vars,
                 None,
                 force_backend,
             )?;
@@ -999,7 +1060,7 @@ fn run_installable(
                         &res.output_dir,
                         &bin_name,
                         args,
-                        &BTreeMap::new(),
+                        &cli_vars,
                         force_backend,
                     )?;
                     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
@@ -1030,7 +1091,7 @@ fn run_installable(
                         &rootfs,
                         &bin_name,
                         args,
-                        &BTreeMap::new(),
+                        &cli_vars,
                         None,
                         force_backend,
                     )?;
@@ -1071,7 +1132,7 @@ fn run_installable(
                         &rootfs,
                         &bin_name,
                         args,
-                        &BTreeMap::new(),
+                        &cli_vars,
                         None,
                         force_backend,
                     )?;
@@ -1103,6 +1164,9 @@ fn run_installable(
                     }
                     vars.entry("PS1".to_string())
                         .or_insert_with(|| "(graft) $ ".to_string());
+                    for (k, v) in cli_env {
+                        vars.insert(k.clone(), v.clone());
+                    }
 
                     let (primary_rootfs, shim_dir) =
                         materialize_env_and_shims(&lockfile, &store, active_backend)?;
@@ -2366,6 +2430,27 @@ oniguruma
         assert!(Cli::try_parse_from(["graft", "tree", "debian#jq"]).is_ok());
         assert!(Cli::try_parse_from(["graft", "lock", "graft.graft", "--check"]).is_ok());
         assert!(Cli::try_parse_from(["graft", "profile", "diff", "1", "2"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "graft",
+                "develop",
+                "graft.graft",
+                "-e",
+                "FOO=bar",
+                "--env",
+                "BAZ=1=2",
+                "-c",
+                "env"
+            ])
+            .is_ok()
+        );
+        assert_eq!(
+            parse_env_overrides(&["FOO=bar".into(), "A=b=c".into()]).unwrap(),
+            vec![("FOO".into(), "bar".into()), ("A".into(), "b=c".into())]
+        );
+        assert!(parse_env_overrides(&["NOEQUALS".into()]).is_err());
+        assert!(parse_env_overrides(&["=empty".into()]).is_err());
+        assert!(parse_env_overrides(&["BAD-NAME=1".into()]).is_err());
 
         let tmp = std::env::temp_dir().join(format!("graft-init-tpl-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);

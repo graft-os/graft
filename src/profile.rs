@@ -22,6 +22,12 @@ pub struct InstalledEntry {
     /// CAS build input hash backing this installed build (kept alive by GC)
     #[serde(default)]
     pub build_hash: Option<String>,
+    /// Additional transitive CAS env hashes (e.g. from `build.inputs`) kept alive by GC
+    #[serde(default)]
+    pub extra_env_hashes: Vec<String>,
+    /// Additional transitive CAS build input hashes (e.g. from `build.inputs`) kept alive by GC
+    #[serde(default)]
+    pub extra_build_hashes: Vec<String>,
     /// CAS package sha256s backing this entry (kept alive by GC)
     #[serde(default)]
     pub locked_pkg_shas: Vec<String>,
@@ -31,6 +37,8 @@ pub struct InstalledEntry {
 pub struct InstallRoots {
     pub env_hash: Option<String>,
     pub build_hash: Option<String>,
+    pub extra_env_hashes: Vec<String>,
+    pub extra_build_hashes: Vec<String>,
     pub locked_pkg_shas: Vec<String>,
 }
 
@@ -174,6 +182,8 @@ impl ProfileManager {
                 bins: installed_bins.clone(),
                 env_hash: roots.env_hash,
                 build_hash: roots.build_hash,
+                extra_env_hashes: roots.extra_env_hashes,
+                extra_build_hashes: roots.extra_build_hashes,
                 locked_pkg_shas: roots.locked_pkg_shas,
             },
         );
@@ -252,6 +262,12 @@ impl ProfileManager {
                     live_envs.insert(entry.source_hash.clone());
                 }
                 if let Some(ref bh) = entry.build_hash {
+                    live_builds.insert(bh.clone());
+                }
+                for eh in &entry.extra_env_hashes {
+                    live_envs.insert(eh.clone());
+                }
+                for bh in &entry.extra_build_hashes {
                     live_builds.insert(bh.clone());
                 }
                 for sha in &entry.locked_pkg_shas {
@@ -410,10 +426,13 @@ mod tests {
         let store = Store::open(base.clone()).unwrap();
         let pm = ProfileManager::open(&store).unwrap();
 
-        // Create a live build dir + an unreferenced stale build dir
+        // Create a live build dir, a transitive DAG input build dir, and an unreferenced stale build dir
         let live_build = store.root.join("builds/livebuild123/out/bin");
         fs::create_dir_all(&live_build).unwrap();
         fs::write(live_build.join("mytool"), "#!/bin/sh\necho ok\n").unwrap();
+        let dep_build = store.root.join("builds/depbuild456/out/bin");
+        fs::create_dir_all(&dep_build).unwrap();
+        fs::write(dep_build.join("codegen"), "gen").unwrap();
         let stale_build = store.root.join("builds/stalebuild999/out/bin");
         fs::create_dir_all(&stale_build).unwrap();
         fs::write(stale_build.join("old"), "old").unwrap();
@@ -425,6 +444,8 @@ mod tests {
             InstallRoots {
                 env_hash: Some("tc_env_123".into()),
                 build_hash: Some("livebuild123".into()),
+                extra_env_hashes: vec!["dep_tc_env_456".into()],
+                extra_build_hashes: vec!["depbuild456".into()],
                 locked_pkg_shas: vec!["pkg_sha_abc".into()],
             },
         )
@@ -434,10 +455,12 @@ mod tests {
         let mut live_envs = BTreeSet::new();
         let mut live_builds = BTreeSet::new();
         pm.collect_live_roots(&mut live_pkgs, &mut live_envs, &mut live_builds);
+        assert!(live_envs.contains("dep_tc_env_456"));
 
         let rep = store.gc(&live_pkgs, &live_envs, &live_builds, false).unwrap();
         assert_eq!(rep.removed_builds, 1);
         assert!(store.root.join("builds/livebuild123/out/bin/mytool").exists());
+        assert!(store.root.join("builds/depbuild456/out/bin/codegen").exists());
         assert!(!store.root.join("builds/stalebuild999").exists());
 
         // Remove package atomically and verify diff + rollback restores it

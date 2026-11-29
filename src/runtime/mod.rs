@@ -465,6 +465,31 @@ pub fn exec_in_rootfs_with_hook(
     hook: Option<&str>,
     force_backend: Option<IsolationBackend>,
 ) -> Result<ExitStatus, String> {
+    exec_in_rootfs_with_inputs(
+        rootfs,
+        program,
+        args,
+        extra_vars,
+        shim_dir,
+        &[],
+        hook,
+        force_backend,
+    )
+}
+
+/// Like `exec_in_rootfs_with_hook`, while additionally mounting upstream `build.inputs` outputs
+/// read-only at `/inputs/<safe_name>` (and adding `/inputs/<safe_name>/bin` to `$PATH`).
+#[allow(clippy::too_many_arguments)]
+pub fn exec_in_rootfs_with_inputs(
+    rootfs: &Path,
+    program: &str,
+    args: &[String],
+    extra_vars: &BTreeMap<String, String>,
+    shim_dir: Option<&Path>,
+    mounted_inputs: &[(String, PathBuf)],
+    hook: Option<&str>,
+    force_backend: Option<IsolationBackend>,
+) -> Result<ExitStatus, String> {
     if let Some(h) = hook.map(str::trim).filter(|s| !s.is_empty()) {
         let script = format!("{}\nexec \"$@\"", h);
         let mut sh_args = Vec::with_capacity(args.len() + 4);
@@ -473,9 +498,25 @@ pub fn exec_in_rootfs_with_hook(
         sh_args.push("graft-develop".to_string());
         sh_args.push(program.to_string());
         sh_args.extend(args.iter().cloned());
-        return exec_in_rootfs(rootfs, "sh", &sh_args, extra_vars, shim_dir, force_backend);
+        return exec_in_rootfs_internal(
+            rootfs,
+            "sh",
+            &sh_args,
+            extra_vars,
+            shim_dir,
+            mounted_inputs,
+            force_backend,
+        );
     }
-    exec_in_rootfs(rootfs, program, args, extra_vars, shim_dir, force_backend)
+    exec_in_rootfs_internal(
+        rootfs,
+        program,
+        args,
+        extra_vars,
+        shim_dir,
+        mounted_inputs,
+        force_backend,
+    )
 }
 
 /// Execute a built artifact binary (`<output_dir>/bin/<bin_name>`) inside its build toolchain's
@@ -571,6 +612,7 @@ pub fn exec_build_output(
             extra_vars,
             None,
             Some(output_dir),
+            &[],
             &cwd,
         ),
         IsolationBackend::DirectLoader => {
@@ -674,6 +716,26 @@ pub fn exec_in_rootfs(
     shim_dir: Option<&Path>,
     force_backend: Option<IsolationBackend>,
 ) -> Result<ExitStatus, String> {
+    exec_in_rootfs_internal(
+        rootfs,
+        program,
+        args,
+        extra_vars,
+        shim_dir,
+        &[],
+        force_backend,
+    )
+}
+
+fn exec_in_rootfs_internal(
+    rootfs: &Path,
+    program: &str,
+    args: &[String],
+    extra_vars: &BTreeMap<String, String>,
+    shim_dir: Option<&Path>,
+    mounted_inputs: &[(String, PathBuf)],
+    force_backend: Option<IsolationBackend>,
+) -> Result<ExitStatus, String> {
     let backend = force_backend.unwrap_or_else(detect_backend);
     let cwd = std::env::current_dir().map_err(|e| format!("getcwd error: {}", e))?;
 
@@ -707,12 +769,22 @@ pub fn exec_in_rootfs(
                     cmd.arg("--ro-bind").arg(envs).arg("/graft-envs");
                 }
             }
-
-            let path_val = if shim_dir.is_some() {
-                "/graft-shims:/usr/local/bin:/usr/bin:/bin"
-            } else {
-                "/usr/local/bin:/usr/bin:/bin"
-            };
+            let mut path_parts: Vec<String> = Vec::new();
+            for (safe_dir, host_out) in mounted_inputs {
+                cmd.arg("--ro-bind")
+                    .arg(host_out)
+                    .arg(format!("/inputs/{}", safe_dir));
+                path_parts.push(format!("/inputs/{}/bin", safe_dir));
+            }
+            if shim_dir.is_some() {
+                path_parts.push("/graft-shims".to_string());
+            }
+            path_parts.extend([
+                "/usr/local/bin".to_string(),
+                "/usr/bin".to_string(),
+                "/bin".to_string(),
+            ]);
+            let path_val = path_parts.join(":");
             cmd.arg("--clearenv")
                 .arg("--setenv")
                 .arg("PATH")
@@ -758,10 +830,19 @@ pub fn exec_in_rootfs(
             } else {
                 resolve_chroot_program(rootfs, program)?
             };
-            exec_via_unshare(rootfs, &chroot_bin, args, extra_vars, shim_dir, None, &cwd)
+            exec_via_unshare(
+                rootfs,
+                &chroot_bin,
+                args,
+                extra_vars,
+                shim_dir,
+                None,
+                mounted_inputs,
+                &cwd,
+            )
         }
         IsolationBackend::DirectLoader => {
-            exec_via_direct_loader(rootfs, program, args, extra_vars, shim_dir)
+            exec_via_direct_loader(rootfs, program, args, extra_vars, shim_dir, mounted_inputs)
         }
     }
 }
@@ -784,6 +865,7 @@ fn resolve_chroot_program(rootfs: &Path, program: &str) -> Result<String, String
 /// - `/proc` recursively bound
 /// - `cwd` bound at `/work` and active working directory set to `/work`
 /// - optional `/etc/resolv.conf`, `/graft-shims`, `/graft-envs`, `/graft-out`
+#[allow(clippy::too_many_arguments)]
 fn exec_via_unshare(
     rootfs: &Path,
     chroot_bin: &str,
@@ -791,19 +873,27 @@ fn exec_via_unshare(
     extra_vars: &BTreeMap<String, String>,
     shim_dir: Option<&Path>,
     output_dir: Option<&Path>,
+    mounted_inputs: &[(String, PathBuf)],
     cwd: &Path,
 ) -> Result<ExitStatus, String> {
     let unshare_bin = find_host_binary("unshare");
     let mount_bin = find_host_binary("mount");
 
-    let mut path_parts: Vec<&str> = Vec::new();
+    let mut path_parts: Vec<String> = Vec::new();
     if output_dir.is_some() {
-        path_parts.push("/graft-out/bin");
+        path_parts.push("/graft-out/bin".to_string());
+    }
+    for (safe_dir, _) in mounted_inputs {
+        path_parts.push(format!("/inputs/{}/bin", safe_dir));
     }
     if shim_dir.is_some() {
-        path_parts.push("/graft-shims");
+        path_parts.push("/graft-shims".to_string());
     }
-    path_parts.extend(["/usr/local/bin", "/usr/bin", "/bin"]);
+    path_parts.extend([
+        "/usr/local/bin".to_string(),
+        "/usr/bin".to_string(),
+        "/bin".to_string(),
+    ]);
     let guest_path = path_parts.join(":");
 
     let mut script = format!(
@@ -849,6 +939,18 @@ fn exec_via_unshare(
              \"$MOUNT\" -o remount,bind,ro \"$ROOT/graft-out\" 2>/dev/null || true\n",
             sh_quote(&odir.display().to_string())
         ));
+    }
+    if !mounted_inputs.is_empty() {
+        script.push_str("\"$MOUNT\" -t tmpfs tmpfs \"$ROOT/inputs\"\n");
+        for (safe_dir, host_out) in mounted_inputs {
+            script.push_str(&format!(
+                "mkdir -p \"$ROOT/inputs/{dir}\"\n\
+                 \"$MOUNT\" --bind {src} \"$ROOT/inputs/{dir}\"\n\
+                 \"$MOUNT\" -o remount,bind,ro \"$ROOT/inputs/{dir}\" 2>/dev/null || true\n",
+                dir = safe_dir,
+                src = sh_quote(&host_out.display().to_string()),
+            ));
+        }
     }
 
     // Set guest PATH right before exec'ing unshare --root (after all host tools ran)
@@ -949,6 +1051,7 @@ fn exec_via_direct_loader(
     args: &[String],
     extra_vars: &BTreeMap<String, String>,
     shim_dir: Option<&Path>,
+    mounted_inputs: &[(String, PathBuf)],
 ) -> Result<ExitStatus, String> {
     // Allow invoking an isolated shim directly by name if present in shim_dir
     if let Some(sdir) = shim_dir {
@@ -986,6 +1089,12 @@ fn exec_via_direct_loader(
     };
 
     let mut path_dirs = Vec::new();
+    for (_, host_out) in mounted_inputs {
+        let b = host_out.join("bin");
+        if b.is_dir() {
+            path_dirs.push(b.display().to_string());
+        }
+    }
     if let Some(sdir) = shim_dir {
         path_dirs.push(sdir.display().to_string());
     }

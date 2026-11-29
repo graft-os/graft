@@ -73,6 +73,9 @@ pub enum Commands {
         /// Override interactive shell binary inside the environment (e.g. bash, zsh, sh)
         #[arg(long)]
         shell: Option<String>,
+        /// Set or override environment variable(s) inside the shell (`KEY=VAL`, repeatable)
+        #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+        env_vars: Vec<String>,
         /// Execute a command inside the development shell instead of starting an interactive shell (like `nix develop -c`)
         #[arg(
             short = 'c',
@@ -101,6 +104,9 @@ pub enum Commands {
         /// Force refresh of cached upstream registry indices
         #[arg(long)]
         refresh: bool,
+        /// Set or override environment variable(s) for the run (`KEY=VAL`, repeatable)
+        #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+        env_vars: Vec<String>,
         /// Arguments forwarded to the target program (or command + args when running inside a Shell/Env)
         #[arg(last = true)]
         args: Vec<String>,
@@ -284,6 +290,26 @@ pub fn default_shell_pkg_for(provider: &str) -> &'static str {
         "alpine" => "busybox",
         _ => "bash",
     }
+}
+
+pub fn parse_env_overrides(entries: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::with_capacity(entries.len());
+    for raw in entries {
+        let Some((k, v)) = raw.split_once('=') else {
+            return Err(format!(
+                "invalid `--env` entry '{}' (expected `KEY=VALUE`)",
+                raw
+            ));
+        };
+        if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(format!(
+                "invalid environment variable name '{}' in `--env {}`",
+                k, raw
+            ));
+        }
+        out.push((k.to_string(), v.to_string()));
+    }
+    Ok(out)
 }
 
 pub fn parse_backend(backend: Option<&str>) -> Result<Option<IsolationBackend>, String> {

@@ -174,6 +174,15 @@ impl HomeManager {
                 link_bin_dir(&build_shims, &bin_dir, &mut bins_set)?;
             }
             package_hashes.push((format!("build-tc-{}", bspec.name), tc_hash));
+            for (idx, dep_eh) in res.dep_env_hashes.iter().enumerate() {
+                package_hashes.push((format!("build-dep-tc-{}-{}", bspec.name, idx), dep_eh.clone()));
+            }
+            for (idx, dep_bh) in res.dep_build_hashes.iter().enumerate() {
+                build_hashes.push((format!("build-dep-{}-{}", bspec.name, idx), dep_bh.clone()));
+            }
+            for sha in &res.dep_pkg_shas {
+                locked_pkg_shas.insert(sha.clone());
+            }
             build_hashes.push((bspec.name.clone(), res.input_hash));
         }
 
