@@ -13,6 +13,41 @@ use std::process::{Command, Stdio};
 
 use crate::json;
 
+/// Host ABI / plugin search-path overrides that must be unset before entering a canonical-FHS
+/// sandbox so host paths (e.g. NixOS `/nix/store/...` in `XDG_DATA_DIRS`, `GTK_PATH`,
+/// `QT_PLUGIN_PATH`, `GIO_EXTRA_MODULES`, `LOCALE_ARCHIVE_2_27`) do not shadow the sandbox's
+/// own `/usr/share` and `/usr/lib` discovery (Vulkan ICDs, GSettings, GTK/Qt/GIO plugins).
+/// Unsetting `XDG_DATA_DIRS`/`XDG_CONFIG_DIRS` restores the XDG spec defaults (`/usr/local/share:/usr/share`
+/// and `/etc/xdg`) without injecting any new variables.
+pub const HOST_ABI_ENV_UNSET: &[&str] = &[
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+    "GIO_EXTRA_MODULES",
+    "GIO_MODULE_DIR",
+    "GI_TYPELIB_PATH",
+    "GST_PLUGIN_SYSTEM_PATH",
+    "GST_PLUGIN_SYSTEM_PATH_1_0",
+    "GTK_PATH",
+    "GDK_PIXBUF_MODULE_FILE",
+    "GDK_PIXBUF_MODULEDIR",
+    "QT_PLUGIN_PATH",
+    "QML2_IMPORT_PATH",
+    "QML_IMPORT_PATH",
+    "LIBGL_DRIVERS_PATH",
+    "LIBVA_DRIVERS_PATH",
+    "GBM_BACKENDS_PATH",
+    "VDPAU_DRIVER_PATH",
+    "VK_DRIVER_FILES",
+    "VK_ICD_FILENAMES",
+    "__EGL_VENDOR_LIBRARY_DIRS",
+    "LOCALE_ARCHIVE",
+    "LOCALE_ARCHIVE_2_27",
+    "NIX_GSETTINGS_OVERRIDES_DIR",
+    "TERMINFO_DIRS",
+    "GHOSTTY_RESOURCES_DIR",
+    "GHOSTTY_BIN_DIR",
+];
+
 /// Whitelisted `/etc` files bound individually (never bind `/etc` wholesale: NixOS symlinks
 /// into `/etc/static -> /nix/store` would dangle, and host `/etc/glvnd`/`/etc/vulkan` would leak).
 pub const ETC_WHITELIST: &[&str] = &[
@@ -402,10 +437,33 @@ fn write_scratch_file(dir: &Path, name: &str, content: &str, mode: u32) -> Resul
     Ok(path)
 }
 
+/// Extracts absolute `<dir>/...</dir>` font paths from a host fontconfig XML file.
+fn parse_fontconfig_dirs(path: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find("<dir>") {
+        rest = &rest[start + 5..];
+        let Some(end) = rest.find("</dir>") else {
+            break;
+        };
+        let raw = rest[..end].trim();
+        rest = &rest[end + 6..];
+        if raw.starts_with('/') {
+            let p = PathBuf::from(raw);
+            if p.is_dir() && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+}
+
 /// Host font dirs at `/run/host/fonts/<tag>` plus a fontconfig `local.conf` including them, so
 /// sandboxed apps see host fonts (incl. CJK/emoji) on Debian, Arch, and NixOS.
 fn add_host_font_injects(injects: &mut Vec<Inject>, scratch_dir: &Path) {
-    let mut font_dirs: Vec<(&str, PathBuf)> = Vec::new();
+    let mut font_dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
     for (tag, host) in [
         ("sys", "/usr/share/fonts"),
         ("local", "/usr/local/share/fonts"),
@@ -413,13 +471,33 @@ fn add_host_font_injects(injects: &mut Vec<Inject>, scratch_dir: &Path) {
     ] {
         let p = PathBuf::from(host);
         if p.is_dir() {
-            font_dirs.push((tag, p));
+            seen.push(p.clone());
+            font_dirs.push((tag.to_string(), p));
         }
     }
     if let Ok(home) = std::env::var("HOME") {
         let user_fonts = PathBuf::from(&home).join(".local/share/fonts");
-        if user_fonts.is_dir() {
-            font_dirs.push(("user", user_fonts));
+        if user_fonts.is_dir() && !seen.contains(&user_fonts) {
+            seen.push(user_fonts.clone());
+            font_dirs.push(("user".to_string(), user_fonts));
+        }
+    }
+    // Discover host fontconfig `<dir>` entries (essential on NixOS where fonts live in /nix/store)
+    let mut fc_dirs = Vec::new();
+    parse_fontconfig_dirs(Path::new("/etc/fonts/fonts.conf"), &mut fc_dirs);
+    if let Ok(rd) = fs::read_dir("/etc/fonts/conf.d") {
+        let mut confs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        confs.sort();
+        for c in confs {
+            if c.extension().and_then(|s| s.to_str()) == Some("conf") {
+                parse_fontconfig_dirs(&c, &mut fc_dirs);
+            }
+        }
+    }
+    for (i, dir) in fc_dirs.into_iter().enumerate() {
+        if !seen.contains(&dir) {
+            seen.push(dir.clone());
+            font_dirs.push((format!("fc-{}", i), dir));
         }
     }
     if font_dirs.is_empty() {
@@ -433,7 +511,15 @@ fn add_host_font_injects(injects: &mut Vec<Inject>, scratch_dir: &Path) {
     }
     conf.push_str("</fontconfig>\n");
     if let Ok(local_conf) = write_scratch_file(scratch_dir, "fonts-local.conf", &conf, 0o644) {
-        add_inject(injects, local_conf, "/etc/fonts/local.conf", BindKind::Ro, false);
+        // Bind into `/etc/fonts/conf.d/` directly (Arch CAS rootfs doesn't run post_install
+        // to create `51-local.conf`, whereas `/etc/fonts/fonts.conf` always scans `conf.d/*.conf`).
+        add_inject(
+            injects,
+            local_conf,
+            "/etc/fonts/conf.d/99-graft-host-fonts.conf",
+            BindKind::Ro,
+            false,
+        );
     }
 }
 
@@ -455,7 +541,9 @@ fn add_host_bridge_injects(injects: &mut Vec<Inject>, scratch_dir: &Path) -> Res
     let Some(interp) = elf_interpreter(&self_exe) else {
         return Ok("/run/host/graft-exec/graft-exec".to_string());
     };
-    // Dynamic-build fallback: run the host binary with the host's own loader and libc dirs.
+    // Dynamic-build fallback: run the host binary with the host's own loader and every shared
+    // library directory mapped into this process (covers NixOS split /nix/store lib dirs like
+    // glibc + gcc-lib, as well as Debian/Arch/Fedora multiarch dirs).
     let interp_real = fs::canonicalize(&interp).unwrap_or_else(|_| PathBuf::from(&interp));
     add_inject(
         injects,
@@ -467,6 +555,29 @@ fn add_host_bridge_injects(injects: &mut Vec<Inject>, scratch_dir: &Path) -> Res
     let mut candidate_dirs: Vec<PathBuf> = Vec::new();
     if let Some(parent) = interp_real.parent() {
         candidate_dirs.push(parent.to_path_buf());
+    }
+    if let Ok(maps) = fs::read_to_string("/proc/self/maps") {
+        for line in maps.lines() {
+            let Some(path_str) = line.split_whitespace().nth(5) else {
+                continue;
+            };
+            if !path_str.starts_with('/') {
+                continue;
+            }
+            let p = Path::new(path_str);
+            let is_so = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".so") || n.contains(".so."));
+            if is_so {
+                if let Some(parent) = p.parent() {
+                    let pb = parent.to_path_buf();
+                    if pb.is_dir() && !candidate_dirs.contains(&pb) {
+                        candidate_dirs.push(pb);
+                    }
+                }
+            }
+        }
     }
     for d in [
         "/lib/x86_64-linux-gnu",
@@ -523,6 +634,15 @@ pub fn splice_host_shell_args(
 ) -> Vec<String> {
     if !host_shell || host_shell_args.is_empty() {
         return user_args.to_vec();
+    }
+
+    // Do not inject shell flags when user invokes a meta/action subcommand (`+version`, `--help`, etc.)
+    if let Some(first) = user_args.first() {
+        if first.starts_with('+')
+            || matches!(first.as_str(), "-h" | "--help" | "-V" | "--version")
+        {
+            return user_args.to_vec();
+        }
     }
 
     // Detect if user already passed an explicit command flag (e.g. `-e`, `--command`, or first flag in template)
@@ -659,6 +779,14 @@ pub fn build_bwrap_args(
         args.push(inj.dst.clone().into());
     }
 
+    // Clear host ABI/plugin search-path overrides (e.g. NixOS `/nix/store/...` in
+    // XDG_DATA_DIRS, GTK_PATH, QT_PLUGIN_PATH, GIO_EXTRA_MODULES) so canonical `/usr`
+    // discovery (Vulkan ICDs, GSettings, GTK/Qt/GIO plugins) works without injecting env vars.
+    for var in HOST_ABI_ENV_UNSET {
+        args.push("--unsetenv".into());
+        args.push((*var).into());
+    }
+
     if nvidia_libs {
         // The only variable graft-exec sets, and only for NVIDIA: the vendor JSONs name
         // `libEGL_nvidia.so.0` & co. by soname, and their DT_NEEDED siblings live next to them.
@@ -735,6 +863,17 @@ mod tests {
                 "--title=Dev"
             ]
         );
+
+        // Meta/action subcommands (`+version`, `--help`) must NOT inject host_shell_args
+        let action = splice_host_shell_args(
+            true,
+            &["--command=exec {}".into()],
+            "/run/host/graft-exec/run",
+            "/graft/apps/abc",
+            "/bin/bash",
+            &["+version".into()],
+        );
+        assert_eq!(action, vec!["+version"]);
 
         // User already passed `-e` or `--command=...`: must NOT inject
         let overridden = splice_host_shell_args(
