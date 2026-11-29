@@ -415,7 +415,7 @@ pub fn run_host_daemon(socket_override: Option<&Path>) -> Result<(), String> {
         && std::env::var("LISTEN_PID")
             .ok()
             .and_then(|v| v.parse::<i32>().ok())
-            .map_or(true, |p| p == unsafe { getpid() });
+            .is_none_or(|p| p == unsafe { getpid() });
     for k in ["LISTEN_FDS", "LISTEN_PID", "LISTEN_FDNAMES"] {
         std::env::remove_var(k);
     }

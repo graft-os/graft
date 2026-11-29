@@ -124,10 +124,8 @@ pub fn parse_host_graphics_domain(os_release: &str, arch: &str) -> Option<String
             let v = v.trim().trim_matches('"').trim_matches('\'').to_string();
             match k.trim() {
                 "ID" => id = Some(v),
-                "VERSION_CODENAME" | "UBUNTU_CODENAME" => {
-                    if codename.is_none() && !v.is_empty() {
-                        codename = Some(v);
-                    }
+                "VERSION_CODENAME" | "UBUNTU_CODENAME" if codename.is_none() && !v.is_empty() => {
+                    codename = Some(v);
                 }
                 "VERSION_ID" => version_id = Some(v),
                 "PRETTY_NAME" => pretty = Some(v),
@@ -184,11 +182,7 @@ pub fn detect_host_graphics_domain() -> Option<String> {
         }
     }
     let text = std::fs::read_to_string("/etc/os-release").ok()?;
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "x86_64",
-        "aarch64" => "aarch64",
-        other => other,
-    };
+    let arch = std::env::consts::ARCH;
     parse_host_graphics_domain(&text, arch)
 }
 

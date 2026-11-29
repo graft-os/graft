@@ -658,7 +658,7 @@ pub fn splice_host_shell_args(
         return user_args.to_vec();
     }
 
-    let bridge_tokens = vec![
+    let bridge_tokens = [
         bridge_bin.to_string(),
         "--host".to_string(),
         "--sandbox-root".to_string(),
