@@ -281,6 +281,44 @@ impl TypeChecker {
     pub fn check_program(&mut self, program: &Program) -> Result<BTreeMap<String, Type>, Diagnostic> {
         let mut exported = BTreeMap::new();
         for item in &program.items {
+            self.check_item(item, &mut exported)?;
+        }
+        Ok(exported)
+    }
+
+    /// Checks every top-level item, collecting all diagnostics instead of stopping at the
+    /// first. A binding that fails to check is treated as `Any` so later items do not
+    /// cascade into spurious "undefined variable" errors.
+    pub fn check_program_all(
+        &mut self,
+        program: &Program,
+    ) -> (BTreeMap<String, Type>, Vec<Diagnostic>) {
+        let mut exported = BTreeMap::new();
+        let mut diags = Vec::new();
+        for item in &program.items {
+            if let Err(d) = self.check_item(item, &mut exported) {
+                diags.push(d);
+                let name = match item {
+                    Item::Let { name, .. } => Some(name),
+                    Item::ImportRegistry { alias, .. } | Item::ImportFile { alias, .. } => Some(alias),
+                    Item::Expr(_) => None,
+                };
+                if let Some(n) = name {
+                    self.lambdas.remove(n);
+                    self.env.insert(n.clone(), Type::Any);
+                    exported.insert(n.clone(), Type::Any);
+                }
+            }
+        }
+        (exported, diags)
+    }
+
+    fn check_item(
+        &mut self,
+        item: &Item,
+        exported: &mut BTreeMap<String, Type>,
+    ) -> Result<(), Diagnostic> {
+        {
             match item {
                 Item::ImportRegistry {
                     alias,
@@ -366,7 +404,7 @@ impl TypeChecker {
                 }
             }
         }
-        Ok(exported)
+        Ok(())
     }
 
     fn extract_domain(
@@ -1687,5 +1725,24 @@ mod specialization_tests {
         assert!(types.contains_key("s"));
         let src2 = "let f = \\a -> a + 1\nlet r = let f = \\q -> q ++ \"?\" in f(\"x\")\n";
         assert!(check_only(src2).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod multi_error_tests {
+    use crate::lang::parser::Parser;
+    use crate::lang::types::TypeChecker;
+
+    #[test]
+    fn collects_every_error_without_cascading() {
+        let prog = Parser::parse_source(
+            "let x = {a = 1}\nlet y = x.c\nlet z = 1 ++ \"a\"\nlet w = y\nlet ok = 3\n",
+        )
+        .unwrap();
+        let (types, diags) = TypeChecker::new().check_program_all(&prog);
+        assert_eq!(diags.len(), 2, "{:?}", diags.iter().map(|d| &d.message).collect::<Vec<_>>());
+        // `w = y` must not report "undefined variable 'y'".
+        assert!(diags.iter().all(|d| !d.message.contains("undefined")));
+        assert_eq!(types["ok"].to_string(), "Int");
     }
 }

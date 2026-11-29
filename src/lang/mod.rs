@@ -53,3 +53,15 @@ fn check_only_with_base(
     let mut checker = TypeChecker::with_base_dir(base_dir.map(Path::to_path_buf));
     checker.check_program(&program)
 }
+
+/// Type-checks a file and returns *every* diagnostic (a parse error is still fatal).
+pub fn check_all_file(src: &str, file: &Path) -> Result<BTreeMap<String, Type>, Vec<Diagnostic>> {
+    let program = Parser::parse_source(src).map_err(|d| vec![d])?;
+    let mut checker = TypeChecker::with_base_dir(file.parent().map(Path::to_path_buf));
+    let (types, diags) = checker.check_program_all(&program);
+    if diags.is_empty() {
+        Ok(types)
+    } else {
+        Err(diags)
+    }
+}

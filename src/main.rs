@@ -45,20 +45,38 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             } else {
                 files
             };
-            for file in targets {
-                let src = read_source(&file)?;
+            let mut total_errors = 0usize;
+            let mut failed_files = 0usize;
+            for file in &targets {
+                let src = read_source(file)?;
                 let filename = file.display().to_string();
-                match lang::check_only_file(&src, &file) {
+                match lang::check_all_file(&src, file) {
                     Ok(types) => {
                         println!("OK: {} passed static type check.", filename);
                         for (name, ty) in types {
                             println!("  {} : {}", name, ty);
                         }
                     }
-                    Err(diag) => return Err(diag.render(&filename, &src)),
+                    Err(diags) => {
+                        failed_files += 1;
+                        total_errors += diags.len();
+                        for d in &diags {
+                            eprintln!("{}", d.render(&filename, &src));
+                        }
+                    }
                 }
             }
-            Ok(ExitCode::SUCCESS)
+            if total_errors == 0 {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                eprintln!(
+                    "error: {} error(s) in {} of {} file(s)",
+                    total_errors,
+                    failed_files,
+                    targets.len()
+                );
+                Ok(ExitCode::FAILURE)
+            }
         }
         Commands::Eval { file, hashes, json } => {
             let src = read_source(&file)?;
