@@ -2204,6 +2204,67 @@ fn resolve_and_fetch_env_opts(
     })
 }
 
+fn run_repl(file: Option<PathBuf>) -> Result<ExitCode, String> {
+    use graft::lang::repl::{Outcome, Session};
+    use std::io::{BufRead, IsTerminal, Write};
+
+    let interactive = std::io::stdin().is_terminal();
+    let mut session = Session::new(std::env::current_dir().ok());
+    if interactive {
+        println!("graft repl {} — type :help for commands, :q to quit", env!("CARGO_PKG_VERSION"));
+    }
+    if let Some(f) = file {
+        match session.submit(&format!(":load {}", f.display())) {
+            Outcome::Output(o) if !o.is_empty() => println!("{}", o),
+            Outcome::Error(e) => eprintln!("{}", e),
+            _ => {}
+        }
+    }
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    let mut buffer = String::new();
+    let mut had_error = false;
+    loop {
+        if interactive {
+            print!("{}", if buffer.is_empty() { "graft> " } else { "  ...> " });
+            let _ = std::io::stdout().flush();
+        }
+        let Some(line) = lines.next() else { break };
+        let line = line.map_err(|e| format!("failed reading stdin: {}", e))?;
+        if !buffer.is_empty() {
+            buffer.push('\n');
+        }
+        buffer.push_str(&line);
+        match session.submit(&buffer) {
+            Outcome::NeedMore => continue,
+            Outcome::Output(o) => {
+                if !o.is_empty() {
+                    println!("{}", o);
+                }
+            }
+            Outcome::Error(e) => {
+                had_error = true;
+                eprintln!("{}", e);
+            }
+            Outcome::Quit => {
+                buffer.clear();
+                break;
+            }
+        }
+        buffer.clear();
+    }
+    if !buffer.trim().is_empty() {
+        eprintln!("error: unexpected end of input");
+        had_error = true;
+    }
+    // Scripted (piped) sessions report failures through the exit code.
+    Ok(if had_error && !interactive {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2986,65 +3047,4 @@ oniguruma
         assert!(lang::check_only(&tpl_rs).is_ok());
         let _ = fs::remove_dir_all(&tmp);
     }
-}
-
-fn run_repl(file: Option<PathBuf>) -> Result<ExitCode, String> {
-    use graft::lang::repl::{Outcome, Session};
-    use std::io::{BufRead, IsTerminal, Write};
-
-    let interactive = std::io::stdin().is_terminal();
-    let mut session = Session::new(std::env::current_dir().ok());
-    if interactive {
-        println!("graft repl {} — type :help for commands, :q to quit", env!("CARGO_PKG_VERSION"));
-    }
-    if let Some(f) = file {
-        match session.submit(&format!(":load {}", f.display())) {
-            Outcome::Output(o) if !o.is_empty() => println!("{}", o),
-            Outcome::Error(e) => eprintln!("{}", e),
-            _ => {}
-        }
-    }
-    let stdin = std::io::stdin();
-    let mut lines = stdin.lock().lines();
-    let mut buffer = String::new();
-    let mut had_error = false;
-    loop {
-        if interactive {
-            print!("{}", if buffer.is_empty() { "graft> " } else { "  ...> " });
-            let _ = std::io::stdout().flush();
-        }
-        let Some(line) = lines.next() else { break };
-        let line = line.map_err(|e| format!("failed reading stdin: {}", e))?;
-        if !buffer.is_empty() {
-            buffer.push('\n');
-        }
-        buffer.push_str(&line);
-        match session.submit(&buffer) {
-            Outcome::NeedMore => continue,
-            Outcome::Output(o) => {
-                if !o.is_empty() {
-                    println!("{}", o);
-                }
-            }
-            Outcome::Error(e) => {
-                had_error = true;
-                eprintln!("{}", e);
-            }
-            Outcome::Quit => {
-                buffer.clear();
-                break;
-            }
-        }
-        buffer.clear();
-    }
-    if !buffer.trim().is_empty() {
-        eprintln!("error: unexpected end of input");
-        had_error = true;
-    }
-    // Scripted (piped) sessions report failures through the exit code.
-    Ok(if had_error && !interactive {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
 }
