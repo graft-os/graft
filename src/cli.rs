@@ -154,6 +154,9 @@ pub enum Commands {
         /// Force refresh of cached upstream registry indices
         #[arg(long)]
         refresh: bool,
+        /// Force a fresh rebuild bypassing the top-level build cache
+        #[arg(long)]
+        rebuild: bool,
         /// Create or atomically update a symlink pointing to the build output directory (like `nix build -o result`)
         #[arg(short = 'o', long = "out-link")]
         out_link: Option<PathBuf>,

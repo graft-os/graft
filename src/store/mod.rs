@@ -126,8 +126,11 @@ pub fn is_graft_metadata_name(name: &std::ffi::OsStr) -> bool {
 pub struct VerifyReport {
     pub objects_checked: usize,
     pub corrupted_objects: Vec<PathBuf>,
+    pub builds_checked: usize,
+    pub corrupted_builds: Vec<PathBuf>,
     pub removed_packages: usize,
     pub removed_envs: usize,
+    pub removed_builds: usize,
     pub repaired: bool,
 }
 
@@ -939,24 +942,53 @@ impl Store {
                 }
             }
         }
-        if !repair || bad_inodes.is_empty() {
-            return Ok(report);
-        }
-        for (sub, counter) in [("packages", 0usize), ("envs", 1usize)] {
-            let Ok(rd) = fs::read_dir(self.root.join(sub)) else { continue };
+        // Also verify every cached build output directory against its `.graft-ca-hash` marker!
+        if let Ok(rd) = fs::read_dir(self.root.join("builds")) {
             for entry in rd.flatten() {
-                if tree_contains_inode(&entry.path(), &bad_inodes) {
-                    let _ = fs::remove_dir_all(entry.path());
-                    if counter == 0 {
-                        report.removed_packages += 1;
-                    } else {
-                        report.removed_envs += 1;
-                    }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let bdir = entry.path();
+                let out_dir = bdir.join("out");
+                let marker = bdir.join(".graft-ca-hash");
+                if !out_dir.is_dir() || !marker.is_file() {
+                    continue;
+                }
+                report.builds_checked += 1;
+                let expected = fs::read_to_string(&marker).unwrap_or_default();
+                let expected = expected.trim();
+                let actual = crate::builder::hash_path_tree(&out_dir).unwrap_or_default();
+                if expected.is_empty() || actual != expected {
+                    report.corrupted_builds.push(bdir);
                 }
             }
         }
-        for obj in &report.corrupted_objects {
-            let _ = fs::remove_file(obj);
+
+        if !repair || (bad_inodes.is_empty() && report.corrupted_builds.is_empty()) {
+            return Ok(report);
+        }
+        if !bad_inodes.is_empty() {
+            for (sub, counter) in [("packages", 0usize), ("envs", 1usize)] {
+                let Ok(rd) = fs::read_dir(self.root.join(sub)) else { continue };
+                for entry in rd.flatten() {
+                    if tree_contains_inode(&entry.path(), &bad_inodes) {
+                        remove_any(&entry.path());
+                        if counter == 0 {
+                            report.removed_packages += 1;
+                        } else {
+                            report.removed_envs += 1;
+                        }
+                    }
+                }
+            }
+            for obj in &report.corrupted_objects {
+                let _ = fs::remove_file(obj);
+            }
+        }
+        for bdir in &report.corrupted_builds {
+            remove_any(bdir);
+            report.removed_builds += 1;
         }
         Ok(report)
     }
@@ -1935,6 +1967,36 @@ mod tests {
             fs::read_link(base.join("etc/ssl/cert.pem")).unwrap(),
             Path::new("certs/ca-certificates.crt")
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_detects_and_repairs_tampered_build_outputs() {
+        let base = std::env::temp_dir().join(format!("graft-verify-build-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let store = Store::open(base.clone()).unwrap();
+
+        let bdir = store.root.join("builds/abc123build");
+        let out_dir = bdir.join("out/bin");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join("app"), b"clean-binary").unwrap();
+        let good_hash = crate::builder::hash_path_tree(&bdir.join("out")).unwrap();
+        fs::write(bdir.join(".graft-ca-hash"), &good_hash).unwrap();
+
+        let rep_ok = store.verify(false).unwrap();
+        assert_eq!(rep_ok.builds_checked, 1);
+        assert!(rep_ok.corrupted_builds.is_empty());
+
+        // Tamper with cached build output -> verify catches it and `--repair` evicts it!
+        fs::write(out_dir.join("app"), b"tampered-binary").unwrap();
+        let rep_bad = store.verify(false).unwrap();
+        assert_eq!(rep_bad.corrupted_builds.len(), 1);
+        assert!(bdir.exists());
+
+        let rep_fix = store.verify(true).unwrap();
+        assert_eq!(rep_fix.removed_builds, 1);
+        assert!(!bdir.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -245,6 +245,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             backend,
             locked,
             refresh,
+            rebuild,
             out_link,
         } => {
             let (_, val) = eval_target(&file, target.as_deref(), true)?;
@@ -283,13 +284,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
             let force_backend = parse_backend(backend.as_deref())?;
 
-            let res = builder::run_build_with_lock(
+            let res = builder::run_build_with_options(
                 &spec,
                 &tc_locked,
                 lock_opt.as_ref(),
                 base_dir,
                 &store,
                 force_backend,
+                rebuild,
             )?;
             println!(
                 "{} '{}' -> {}",
@@ -676,13 +678,21 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             for p in rep.corrupted_objects.iter().take(20) {
                 println!("    ! {}", p.display());
             }
+            println!("  Builds checked    : {}", rep.builds_checked);
+            println!("  Corrupted builds  : {}", rep.corrupted_builds.len());
+            for p in rep.corrupted_builds.iter().take(20) {
+                println!("    ! {}", p.display());
+            }
+            let any_corrupt =
+                !rep.corrupted_objects.is_empty() || !rep.corrupted_builds.is_empty();
             if rep.repaired {
                 println!("  Removed packages  : {}", rep.removed_packages);
                 println!("  Removed envs      : {}", rep.removed_envs);
-            } else if !rep.corrupted_objects.is_empty() {
+                println!("  Removed builds    : {}", rep.removed_builds);
+            } else if any_corrupt {
                 println!("  Run `graft store verify --repair` to remove them.");
             }
-            Ok(if rep.corrupted_objects.is_empty() || rep.repaired {
+            Ok(if !any_corrupt || rep.repaired {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE

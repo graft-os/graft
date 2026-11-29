@@ -108,15 +108,37 @@ pub fn run_build_with_lock(
     store: &Store,
     force_backend: Option<IsolationBackend>,
 ) -> Result<BuildResult, String> {
+    run_build_with_options(
+        spec,
+        toolchain_locked,
+        lock,
+        base_dir,
+        store,
+        force_backend,
+        false,
+    )
+}
+
+/// Like `run_build_with_lock`, with `force_rebuild` to bypass the top-level build cache.
+pub fn run_build_with_options(
+    spec: &BuildSpec,
+    toolchain_locked: &LockedEnv,
+    lock: Option<&Lockfile>,
+    base_dir: &Path,
+    store: &Store,
+    force_backend: Option<IsolationBackend>,
+    force_rebuild: bool,
+) -> Result<BuildResult, String> {
     let dep_results = build_dep_inputs(spec, toolchain_locked, lock, base_dir, store, force_backend)?;
 
-    run_build_with_inputs(
+    run_build_with_inputs_opts(
         spec,
         toolchain_locked,
         &dep_results,
         base_dir,
         store,
         force_backend,
+        force_rebuild,
     )
 }
 
@@ -131,6 +153,26 @@ pub fn run_build_with_inputs(
     base_dir: &Path,
     store: &Store,
     force_backend: Option<IsolationBackend>,
+) -> Result<BuildResult, String> {
+    run_build_with_inputs_opts(
+        spec,
+        toolchain_locked,
+        dep_inputs,
+        base_dir,
+        store,
+        force_backend,
+        false,
+    )
+}
+
+fn run_build_with_inputs_opts(
+    spec: &BuildSpec,
+    toolchain_locked: &LockedEnv,
+    dep_inputs: &[BuildResult],
+    base_dir: &Path,
+    store: &Store,
+    force_backend: Option<IsolationBackend>,
+    force_rebuild: bool,
 ) -> Result<BuildResult, String> {
     let (tc_hash, tc_rootfs) =
         store.materialize_fhs_env(&toolchain_locked.domain, &toolchain_locked.packages)?;
@@ -202,7 +244,7 @@ pub fn run_build_with_inputs(
     let dep_env_hashes: Vec<String> = dep_env_hashes_set.into_iter().collect();
     let dep_pkg_shas: Vec<String> = dep_pkg_shas_set.into_iter().collect();
 
-    if ca_marker.exists() && out_dir.exists() {
+    if !force_rebuild && ca_marker.exists() && out_dir.exists() {
         let ca_hash = fs::read_to_string(&ca_marker)
             .unwrap_or_default()
             .trim()

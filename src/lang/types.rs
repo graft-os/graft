@@ -1522,11 +1522,7 @@ pub fn resolve_import_path(base_dir: Option<&Path>, raw: &str) -> PathBuf {
 }
 
 pub fn default_arch() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => "x86_64",
-        "aarch64" => "aarch64",
-        other => other,
-    }
+    std::env::consts::ARCH
 }
 
 pub fn default_release_for_provider(provider: &str) -> &'static str {
