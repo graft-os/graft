@@ -706,6 +706,13 @@ pub fn exec_build_output(
             if let Ok(ct) = std::env::var("COLORTERM") {
                 cmd.arg("--setenv").arg("COLORTERM").arg(ct);
             }
+            for passthrough in ["TZ", "NO_COLOR"] {
+                if !extra_vars.contains_key(passthrough) {
+                    if let Ok(val) = std::env::var(passthrough) {
+                        cmd.arg("--setenv").arg(passthrough).arg(val);
+                    }
+                }
+            }
             if !extra_vars.contains_key("LANG") {
                 cmd.arg("--setenv").arg("LANG").arg("C.UTF-8");
             }
@@ -923,6 +930,13 @@ fn exec_in_rootfs_internal(
             if let Ok(ct) = std::env::var("COLORTERM") {
                 cmd.arg("--setenv").arg("COLORTERM").arg(ct);
             }
+            for passthrough in ["TZ", "NO_COLOR"] {
+                if !extra_vars.contains_key(passthrough) {
+                    if let Ok(val) = std::env::var(passthrough) {
+                        cmd.arg("--setenv").arg(passthrough).arg(val);
+                    }
+                }
+            }
             if !extra_vars.contains_key("LANG") {
                 cmd.arg("--setenv").arg("LANG").arg("C.UTF-8");
             }
@@ -1102,6 +1116,13 @@ fn exec_via_unshare(
     }
     if let Ok(ct) = std::env::var("COLORTERM") {
         cmd.env("COLORTERM", ct);
+    }
+    for passthrough in ["TZ", "NO_COLOR"] {
+        if !extra_vars.contains_key(passthrough) {
+            if let Ok(val) = std::env::var(passthrough) {
+                cmd.env(passthrough, val);
+            }
+        }
     }
     if !extra_vars.contains_key("LANG") {
         cmd.env("LANG", "C.UTF-8");

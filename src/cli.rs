@@ -28,10 +28,15 @@ pub enum StoreAction {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Type-check a .graft file (catches ABI domain mismatches statically!)
-    Check { file: PathBuf },
-    /// Type-check and evaluate a .graft file, printing bindings and Unison-style AST hashes
+    /// Type-check one or more .graft files (defaults to `./graft.graft`; catches ABI domain mismatches statically!)
+    Check {
+        /// File(s) to type-check (defaults to `./graft.graft`)
+        files: Vec<PathBuf>,
+    },
+    /// Type-check and evaluate a .graft file (defaults to `./graft.graft`), printing bindings and AST hashes
     Eval {
+        /// Target `.graft` file (defaults to `./graft.graft`)
+        #[arg(default_value = "graft.graft")]
         file: PathBuf,
         /// Show canonical AST content hashes (insensitive to comments/formatting/local names)
         #[arg(long)]
@@ -42,6 +47,8 @@ pub enum Commands {
     },
     /// Resolve upstream distro dependencies, fetch into CAS, and write graft.lock
     Lock {
+        /// Target `.graft` file (defaults to `./graft.graft`)
+        #[arg(default_value = "graft.graft")]
         file: PathBuf,
         /// Target binding name (defaults to `default` or first Env/Shell/Build)
         #[arg(short, long)]
@@ -132,6 +139,8 @@ pub enum Commands {
     },
     /// Execute a declarative `build { ... }` recipe with siphoned toolchain and CA output hashing
     Build {
+        /// Target `.graft` file (defaults to `./graft.graft`)
+        #[arg(default_value = "graft.graft")]
         file: PathBuf,
         /// Target Build binding name (defaults to `default` or first Build)
         #[arg(short, long)]

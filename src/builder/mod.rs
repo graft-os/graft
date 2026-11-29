@@ -239,6 +239,7 @@ pub fn run_build_with_inputs(
     }
 
     let mut vars = spec.vars.clone();
+    vars.entry("TZ".to_string()).or_insert_with(|| "UTC".to_string());
     vars.insert("GRAFT_BUILD_NAME".to_string(), spec.name.clone());
 
     let mounted_inputs: Vec<(String, String, PathBuf)> = dep_inputs

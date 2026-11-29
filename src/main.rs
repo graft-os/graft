@@ -36,19 +36,26 @@ fn main() -> ExitCode {
 
 fn dispatch(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
-        Commands::Check { file } => {
-            let src = read_source(&file)?;
-            let filename = file.display().to_string();
-            match lang::check_only_file(&src, &file) {
-                Ok(types) => {
-                    println!("OK: {} passed static type check.", filename);
-                    for (name, ty) in types {
-                        println!("  {} : {}", name, ty);
+        Commands::Check { files } => {
+            let targets = if files.is_empty() {
+                vec![PathBuf::from("graft.graft")]
+            } else {
+                files
+            };
+            for file in targets {
+                let src = read_source(&file)?;
+                let filename = file.display().to_string();
+                match lang::check_only_file(&src, &file) {
+                    Ok(types) => {
+                        println!("OK: {} passed static type check.", filename);
+                        for (name, ty) in types {
+                            println!("  {} : {}", name, ty);
+                        }
                     }
-                    Ok(ExitCode::SUCCESS)
+                    Err(diag) => return Err(diag.render(&filename, &src)),
                 }
-                Err(diag) => Err(diag.render(&filename, &src)),
             }
+            Ok(ExitCode::SUCCESS)
         }
         Commands::Eval { file, hashes, json } => {
             let src = read_source(&file)?;
@@ -1102,6 +1109,7 @@ fn run_develop(
             let label = format!("{}#{}", domain.provider, packages.join(","));
             let mut vars = BTreeMap::new();
             vars.insert("GRAFT_DEV_SHELL".to_string(), label.clone());
+            vars.insert("debian_chroot".to_string(), format!("graft:{}", label));
             vars.insert("PS1".to_string(), format!("(graft:{}) $ ", label));
             for (k, v) in cli_env {
                 vars.insert(k.clone(), v.clone());
@@ -1207,6 +1215,8 @@ fn run_develop(
 
             vars.entry("GRAFT_DEV_SHELL".to_string())
                 .or_insert_with(|| dev_label.clone());
+            vars.entry("debian_chroot".to_string())
+                .or_insert_with(|| format!("graft:{}", dev_label));
             vars.entry("PS1".to_string())
                 .or_insert_with(|| format!("(graft:{}) $ ", dev_label));
             for (k, v) in cli_env {

@@ -112,13 +112,23 @@ fn cli_init_doctor_store_profile_home_and_gc_work_offline() {
     assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
     assert!(String::from_utf8_lossy(&init.stdout).contains("Python Debian Trixie"));
 
+    // `graft check` with no args defaults to `./graft.graft` (matching `graft init` instructions!)
     let check = Command::new(graft_bin())
-        .args(["check", "graft.graft"])
+        .arg("check")
         .current_dir(&proj)
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
     assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
+
+    // `graft eval --json` with no args also defaults to `./graft.graft`
+    let eval_default = Command::new(graft_bin())
+        .args(["eval", "--json"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(eval_default.status.success(), "{}", String::from_utf8_lossy(&eval_default.stderr));
 
     // Refuses overwrite without --force
     let init2 = Command::new(graft_bin())
