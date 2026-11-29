@@ -142,6 +142,9 @@ pub enum Commands {
         /// Force refresh of cached upstream registry indices
         #[arg(long)]
         refresh: bool,
+        /// Create or atomically update a symlink pointing to the build output directory (like `nix build -o result`)
+        #[arg(short = 'o', long = "out-link")]
+        out_link: Option<PathBuf>,
     },
     /// Install a Build, App, Pkg, or registry package (e.g. `debian#jq`, `file.graft#target`) into `~/.graft/profile/bin`
     Install {
@@ -150,6 +153,11 @@ pub enum Commands {
         /// Target binding name (defaults to `default`)
         #[arg(short, long)]
         target: Option<String>,
+    },
+    /// Upgrade one or all installed profile packages (re-fetches upstream indices / rebuilds from origin)
+    Upgrade {
+        /// Optional package name to upgrade (upgrades all packages with recorded origins if omitted)
+        name: Option<String>,
     },
     /// Remove an installed package from `~/.graft/profile` (atomic new generation)
     Remove {
@@ -241,6 +249,8 @@ pub enum Commands {
 pub enum ProfileAction {
     /// Show installed packages and profile generations
     List,
+    /// Upgrade one or all installed packages in the active profile
+    Upgrade { name: Option<String> },
     /// Remove an installed package from the active profile
     Remove { name: String },
     /// Show package differences between two profile generations

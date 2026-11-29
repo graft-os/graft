@@ -31,6 +31,10 @@ pub struct InstalledEntry {
     /// CAS package sha256s backing this entry (kept alive by GC)
     #[serde(default)]
     pub locked_pkg_shas: Vec<String>,
+    /// Original installable ref (e.g. `debian:trixie:x86_64#jq` or `/abs/path/app.graft#target`)
+    /// so `graft upgrade` can re-resolve or rebuild cleanly.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -40,6 +44,7 @@ pub struct InstallRoots {
     pub extra_env_hashes: Vec<String>,
     pub extra_build_hashes: Vec<String>,
     pub locked_pkg_shas: Vec<String>,
+    pub origin: Option<String>,
 }
 
 /// Manages atomic user profile generations under `<store>/profiles/<gen>/bin`
@@ -185,6 +190,7 @@ impl ProfileManager {
                 extra_env_hashes: roots.extra_env_hashes,
                 extra_build_hashes: roots.extra_build_hashes,
                 locked_pkg_shas: roots.locked_pkg_shas,
+                origin: roots.origin,
             },
         );
 
@@ -447,6 +453,7 @@ mod tests {
                 extra_env_hashes: vec!["dep_tc_env_456".into()],
                 extra_build_hashes: vec!["depbuild456".into()],
                 locked_pkg_shas: vec!["pkg_sha_abc".into()],
+                origin: Some("debian:trixie:x86_64#mytool".into()),
             },
         )
         .unwrap();
