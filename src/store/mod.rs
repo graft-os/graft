@@ -10,7 +10,18 @@ use std::fs;
 use std::io::{BufRead, Cursor, Read};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tar::{Archive, EntryType};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_tmp_tag() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 /// Content-Addressed Store (CAS) layout:
 /// `<root>/`
@@ -187,7 +198,10 @@ impl Store {
 
         let pkg_dir = self.package_dir(&sha256);
         if !self.package_ready(&sha256) {
-            let tmp_dir = self.root.join("packages").join(format!(".tmp-{}", sha256));
+            let tmp_dir = self
+                .root
+                .join("packages")
+                .join(format!(".tmp-{}-{}", sha256, next_tmp_tag()));
             if tmp_dir.exists() {
                 let _ = fs::remove_dir_all(&tmp_dir);
             }
@@ -200,14 +214,23 @@ impl Store {
             fs::write(tmp_dir.join(".graft-complete"), &sha256)
                 .map_err(|e| format!("failed writing completion marker: {}", e))?;
 
-            if pkg_dir.exists() {
-                let _ = fs::remove_dir_all(&pkg_dir);
+            if let Err(e) = fs::rename(&tmp_dir, &pkg_dir) {
+                if self.package_ready(&sha256) {
+                    // Another thread/process already committed this exact content-addressed package.
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                } else {
+                    let _ = fs::remove_dir_all(&pkg_dir);
+                    fs::rename(&tmp_dir, &pkg_dir).map_err(|e2| {
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                        format!("failed committing CAS package dir: {} ({})", e2, e)
+                    })?;
+                }
             }
-            fs::rename(&tmp_dir, &pkg_dir)
-                .map_err(|e| format!("failed committing CAS package dir: {}", e))?;
         }
 
-        self.record_cached_sha(&meta.download_url, &meta.upstream_checksum, &sha256);
+        if expected_sha256.is_none() {
+            self.record_cached_sha(&meta.download_url, &meta.upstream_checksum, &sha256);
+        }
 
         Ok(LockedPackage {
             name: meta.name.clone(),
@@ -219,6 +242,195 @@ impl Store {
             size: pkg_bytes.len() as u64,
             depends: meta.depends.clone(),
         })
+    }
+
+    /// Download and unpack a slice of packages into CAS in parallel (bounded concurrency),
+    /// preserving the input order and updating `sha-cache.json` atomically once at the end.
+    pub fn fetch_and_store_packages(
+        &self,
+        metas: &[PackageMeta],
+        max_concurrency: usize,
+    ) -> Result<Vec<LockedPackage>, String> {
+        if metas.is_empty() {
+            return Ok(Vec::new());
+        }
+        let workers = max_concurrency.clamp(1, 8).min(metas.len());
+        if workers == 1 {
+            return metas
+                .iter()
+                .map(|m| self.fetch_and_store_package(m, None))
+                .collect();
+        }
+
+        // Preload cached SHA map once so worker threads never race on sha-cache.json.
+        let sha_map: BTreeMap<String, String> = fs::read_to_string(self.cache_index_path())
+            .ok()
+            .and_then(|d| serde_json::from_str(&d).ok())
+            .unwrap_or_default();
+
+        let next_idx = AtomicU64::new(0);
+        let results: std::sync::Mutex<Vec<Option<LockedPackage>>> =
+            std::sync::Mutex::new(vec![None; metas.len()]);
+        let new_cache_entries: std::sync::Mutex<Vec<(String, String)>> =
+            std::sync::Mutex::new(Vec::new());
+        let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
+                    if idx >= metas.len() {
+                        break;
+                    }
+                    let meta = &metas[idx];
+                    let key = format!("{}|{}", meta.download_url, meta.upstream_checksum);
+                    let cached_sha = sha_map.get(&key).cloned();
+                    let res = if let Some(ref sha) = cached_sha {
+                        if self.package_ready(sha) {
+                            Ok((
+                                LockedPackage {
+                                    name: meta.name.clone(),
+                                    version: meta.version.clone(),
+                                    arch: meta.arch.clone(),
+                                    url: meta.download_url.clone(),
+                                    sha256: sha.clone(),
+                                    upstream_checksum: meta.upstream_checksum.clone(),
+                                    size: meta.size,
+                                    depends: meta.depends.clone(),
+                                },
+                                false,
+                            ))
+                        } else {
+                            self.fetch_and_store_package_uncached(meta)
+                                .map(|lp| (lp, true))
+                        }
+                    } else {
+                        self.fetch_and_store_package_uncached(meta)
+                            .map(|lp| (lp, true))
+                    };
+                    match res {
+                        Ok((lp, newly_fetched)) => {
+                            if newly_fetched {
+                                new_cache_entries
+                                    .lock()
+                                    .unwrap()
+                                    .push((key, lp.sha256.clone()));
+                            }
+                            results.lock().unwrap()[idx] = Some(lp);
+                        }
+                        Err(e) => {
+                            let mut err_slot = first_err.lock().unwrap();
+                            if err_slot.is_none() {
+                                *err_slot = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+
+        let entries = new_cache_entries.into_inner().unwrap();
+        if !entries.is_empty() {
+            self.record_cached_shas_batch(&entries);
+        }
+
+        let locked: Vec<LockedPackage> = results
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|o| o.expect("all package slots filled"))
+            .collect();
+        Ok(locked)
+    }
+
+    fn fetch_and_store_package_uncached(&self, meta: &PackageMeta) -> Result<LockedPackage, String> {
+        eprintln!(
+            "  [fetch] {}-{} ({})",
+            meta.name, meta.version, meta.download_url
+        );
+        let pkg_bytes = crate::registry::http_get_bytes(&meta.download_url)?;
+        let sha256 = sha256_hex(&pkg_bytes);
+        if meta.upstream_checksum.len() == 64
+            && meta
+                .upstream_checksum
+                .chars()
+                .all(|c| c.is_ascii_hexdigit())
+            && !meta.upstream_checksum.eq_ignore_ascii_case(&sha256)
+        {
+            return Err(format!(
+                "upstream SHA256 mismatch for {}: upstream {}, got {}",
+                meta.name, meta.upstream_checksum, sha256
+            ));
+        }
+
+        let pkg_dir = self.package_dir(&sha256);
+        if !self.package_ready(&sha256) {
+            let tmp_dir = self
+                .root
+                .join("packages")
+                .join(format!(".tmp-{}-{}", sha256, next_tmp_tag()));
+            if tmp_dir.exists() {
+                let _ = fs::remove_dir_all(&tmp_dir);
+            }
+            fs::create_dir_all(&tmp_dir)
+                .map_err(|e| format!("failed creating temp extract dir: {}", e))?;
+
+            self.extract_package_auto(&meta.download_url, &pkg_bytes, &tmp_dir)?;
+            fs::write(tmp_dir.join(".graft-format"), PACKAGE_FORMAT.to_string())
+                .map_err(|e| format!("failed writing format marker: {}", e))?;
+            fs::write(tmp_dir.join(".graft-complete"), &sha256)
+                .map_err(|e| format!("failed writing completion marker: {}", e))?;
+
+            if let Err(e) = fs::rename(&tmp_dir, &pkg_dir) {
+                if self.package_ready(&sha256) {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                } else {
+                    let _ = fs::remove_dir_all(&pkg_dir);
+                    fs::rename(&tmp_dir, &pkg_dir).map_err(|e2| {
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                        format!("failed committing CAS package dir: {} ({})", e2, e)
+                    })?;
+                }
+            }
+        }
+
+        Ok(LockedPackage {
+            name: meta.name.clone(),
+            version: meta.version.clone(),
+            arch: meta.arch.clone(),
+            url: meta.download_url.clone(),
+            sha256,
+            upstream_checksum: meta.upstream_checksum.clone(),
+            size: pkg_bytes.len() as u64,
+            depends: meta.depends.clone(),
+        })
+    }
+
+    fn record_cached_shas_batch(&self, entries: &[(String, String)]) {
+        let path = self.cache_index_path();
+        let mut map: BTreeMap<String, String> = fs::read_to_string(&path)
+            .ok()
+            .and_then(|d| serde_json::from_str(&d).ok())
+            .unwrap_or_default();
+        for (k, v) in entries {
+            map.insert(k.clone(), v.clone());
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&map) {
+            let tmp = path.with_extension(format!("json.tmp-{}", next_tmp_tag()));
+            if fs::write(&tmp, json + "\n").is_ok() {
+                if fs::rename(&tmp, &path).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+        }
     }
 
     fn cache_index_path(&self) -> PathBuf {
@@ -635,7 +847,7 @@ impl Store {
         };
         let obj_path = dir.join(format!("{}-{:03o}", hash, ro_mode));
         if !obj_path.exists() {
-            let tmp = dir.join(format!(".tmp-{}-{}", hash, std::process::id()));
+            let tmp = dir.join(format!(".tmp-{}-{}", hash, next_tmp_tag()));
             fs::write(&tmp, bytes).map_err(|e| format!("write CAS object: {}", e))?;
             let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(ro_mode));
             if fs::rename(&tmp, &obj_path).is_err() {
@@ -677,7 +889,7 @@ impl Store {
         let tmp_env = self
             .root
             .join("envs")
-            .join(format!(".tmp-{}-{}", env_hash, std::process::id()));
+            .join(format!(".tmp-{}-{}", env_hash, next_tmp_tag()));
         if tmp_env.exists() {
             let _ = fs::remove_dir_all(&tmp_env);
         }
@@ -1349,6 +1561,35 @@ mod tests {
             .extract_package_auto("https://example.invalid/foo.rpm", b"not-an-archive", &dest)
             .is_err());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_store_object_writes_never_collide() {
+        let base = std::env::temp_dir().join(format!("graft-cas-par-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let store = Store::open(base.clone()).unwrap();
+
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                let st = &store;
+                s.spawn(move || {
+                    for i in 0..20usize {
+                        // Mix shared content across threads and per-thread unique content
+                        let shared = format!("shared-blob-{}", i % 4);
+                        let unique = format!("unique-{}-{}", t, i);
+                        let p1 = st.store_object(shared.as_bytes(), 0o644).unwrap();
+                        let p2 = st.store_object(unique.as_bytes(), 0o755).unwrap();
+                        assert_eq!(fs::read(&p1).unwrap(), shared.as_bytes());
+                        assert_eq!(fs::read(&p2).unwrap(), unique.as_bytes());
+                    }
+                });
+            }
+        });
+
+        let rep = store.verify(false).unwrap();
+        assert_eq!(rep.corrupted_objects.len(), 0);
+        assert!(rep.objects_checked >= 4 + 8 * 20);
         let _ = fs::remove_dir_all(&base);
     }
 }

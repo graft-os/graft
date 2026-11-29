@@ -2,7 +2,7 @@ use crate::builder;
 use crate::lang::eval::{EnvSpec, HomeSpec};
 use crate::registry::{self, solver};
 use crate::runtime;
-use crate::store::lockfile::{LockedEnv, LockedPackage};
+use crate::store::lockfile::LockedEnv;
 use crate::store::{sha256_hex, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -420,10 +420,7 @@ fn resolve_and_fetch(env: &EnvSpec, store: &Store) -> Result<LockedEnv, String> 
     let index = registry::load_registry_index(&env.domain, &store.root, false)?;
     let requested: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
     let resolved = solver::resolve(&index, &requested)?;
-    let mut locked_pkgs: Vec<LockedPackage> = Vec::with_capacity(resolved.packages.len());
-    for meta in &resolved.packages {
-        locked_pkgs.push(store.fetch_and_store_package(meta, None)?);
-    }
+    let locked_pkgs = store.fetch_and_store_packages(&resolved.packages, 6)?;
     Ok(LockedEnv {
         domain: env.domain.to_string(),
         provider: env.domain.provider.clone(),

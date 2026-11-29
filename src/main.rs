@@ -933,13 +933,7 @@ fn run_develop(
                 .unwrap_or_else(|| Path::new("."))
                 .join("graft.lock");
 
-            let lockfile = if locked {
-                Lockfile::load(&lock_path)?
-            } else {
-                let lf = resolve_and_lock_value(&name, &val, &store, false)?;
-                let _ = lf.save(&lock_path);
-                lf
-            };
+            let lockfile = load_or_resolve_lockfile(&lock_path, &name, &val, &store, locked)?;
 
             let mut vars = BTreeMap::new();
             let mut hook: Option<String> = None;
@@ -1204,13 +1198,8 @@ fn run_installable(
                             path.display()
                         ));
                     }
-                    let lockfile = if locked {
-                        Lockfile::load(&lock_path)?
-                    } else {
-                        let lf = resolve_and_lock_value(&name, &val, &store, false)?;
-                        let _ = lf.save(&lock_path);
-                        lf
-                    };
+                    let lockfile =
+                        load_or_resolve_lockfile(&lock_path, &name, &val, &store, locked)?;
                     let mut vars = BTreeMap::new();
                     let mut hook: Option<String> = None;
                     if let Value::Shell(ShellSpec {
@@ -1597,6 +1586,124 @@ fn resolve_and_lock_value(
     Ok(lock)
 }
 
+fn env_matches_locked(env: &EnvSpec, locked: &LockedEnv) -> bool {
+    if locked.domain != env.domain.to_string() {
+        return false;
+    }
+    let mut want: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
+    let mut have: Vec<String> = locked.roots.clone();
+    want.sort();
+    want.dedup();
+    have.sort();
+    have.dedup();
+    if want == have {
+        return true;
+    }
+    // Also match when `_` in DSL identifiers normalized to `-` in distro package names
+    let mut want_norm: Vec<String> = want.into_iter().map(|s| s.replace('_', "-")).collect();
+    let mut have_norm: Vec<String> = have.into_iter().map(|s| s.replace('_', "-")).collect();
+    want_norm.sort();
+    want_norm.dedup();
+    have_norm.sort();
+    have_norm.dedup();
+    want_norm == have_norm
+}
+
+fn lockfile_matches_value(lock: &Lockfile, val: &Value) -> bool {
+    match val {
+        Value::Env(env) => {
+            lock.environments.len() == 1
+                && lock
+                    .environments
+                    .get("primary")
+                    .map(|le| env_matches_locked(env, le))
+                    .unwrap_or(false)
+        }
+        Value::App(app) => {
+            lock.environments.len() == 1
+                && lock
+                    .environments
+                    .get("primary")
+                    .map(|le| env_matches_locked(&app.env, le))
+                    .unwrap_or(false)
+        }
+        Value::Pkg(pkg) => {
+            let env = EnvSpec {
+                domain: pkg.domain.clone(),
+                packages: vec![pkg.clone()],
+            };
+            lock.environments.len() == 1
+                && lock
+                    .environments
+                    .get("primary")
+                    .map(|le| env_matches_locked(&env, le))
+                    .unwrap_or(false)
+        }
+        Value::Build(b) => match &b.toolchain {
+            Some(tc) => {
+                lock.environments.len() == 1
+                    && lock
+                        .environments
+                        .get("toolchain")
+                        .map(|le| env_matches_locked(tc, le))
+                        .unwrap_or(false)
+            }
+            None => lock.environments.is_empty(),
+        },
+        Value::Shell(sh) => {
+            let mut expected_count = 0usize;
+            if let Some(ref env) = sh.env {
+                expected_count += 1;
+                if !lock
+                    .environments
+                    .get("primary")
+                    .map(|le| env_matches_locked(env, le))
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+            }
+            for (idx, tool) in sh.tools.iter().enumerate() {
+                expected_count += 1;
+                let key = format!("tool-{}-{}", idx, tool.primary_pkg.as_deref().unwrap_or("app"));
+                if !lock
+                    .environments
+                    .get(&key)
+                    .map(|le| env_matches_locked(&tool.env, le))
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+            }
+            lock.environments.len() == expected_count
+        }
+        _ => false,
+    }
+}
+
+fn load_or_resolve_lockfile(
+    lock_path: &Path,
+    name: &str,
+    val: &Value,
+    store: &Store,
+    strict_locked: bool,
+) -> Result<Lockfile, String> {
+    if strict_locked {
+        return Lockfile::load(lock_path);
+    }
+    if lock_path.exists() {
+        if let Ok(existing) = Lockfile::load(lock_path) {
+            if lockfile_matches_value(&existing, val) {
+                eprintln!("==> Using matching lockfile {}", lock_path.display());
+                return Ok(existing);
+            }
+        }
+    }
+    let lf = resolve_and_lock_value(name, val, store, false)?;
+    let _ = lf.save(lock_path);
+    Ok(lf)
+}
+
 fn resolve_and_fetch_env(
     env: &EnvSpec,
     store: &Store,
@@ -1605,12 +1712,7 @@ fn resolve_and_fetch_env(
     let index = registry::load_registry_index(&env.domain, &store.root, refresh)?;
     let requested: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
     let resolved = solver::resolve(&index, &requested)?;
-
-    let mut locked_pkgs = Vec::with_capacity(resolved.packages.len());
-    for meta in &resolved.packages {
-        let lp = store.fetch_and_store_package(meta, None)?;
-        locked_pkgs.push(lp);
-    }
+    let locked_pkgs = store.fetch_and_store_packages(&resolved.packages, 6)?;
 
     Ok(LockedEnv {
         domain: env.domain.to_string(),
@@ -2243,5 +2345,36 @@ oniguruma
             }
             other => panic!("expected Home, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_lockfile_matches_value() {
+        let (_, eval) = lang::check_and_eval(
+            r#"
+                import debian from registry.debian { release = "trixie", arch = "x86_64" }
+                let dev = shell {
+                    env = compose debian.{ bash, jq },
+                }
+            "#,
+        )
+        .unwrap();
+        let val = eval.bindings.get("dev").unwrap();
+        let mut lf = Lockfile::new();
+        lf.environments.insert(
+            "primary".into(),
+            LockedEnv {
+                domain: "debian:trixie:x86_64".into(),
+                provider: "debian".into(),
+                release: "trixie".into(),
+                arch: "x86_64".into(),
+                roots: vec!["jq".into(), "bash".into()],
+                packages: vec![],
+            },
+        );
+        assert!(lockfile_matches_value(&lf, val));
+
+        // Changing a package invalidates the match
+        lf.environments.get_mut("primary").unwrap().roots.push("curl".into());
+        assert!(!lockfile_matches_value(&lf, val));
     }
 }
