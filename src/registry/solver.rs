@@ -167,6 +167,10 @@ pub fn resolve_with_options(
     requested: &[String],
     opts: &ResolveOptions,
 ) -> Result<ResolvedGraph, String> {
+    // Nix closures are fixed by the binary cache (`References`), not solved.
+    if index.domain.provider == "nix" {
+        return crate::registry::nix::resolve(index, requested);
+    }
     let mut initial_queue: VecDeque<(String, Vec<Constraint>)> = VecDeque::new();
     for req in requested {
         let c = Constraint::parse(req);
@@ -615,6 +619,7 @@ mod tests {
             provider: "debian".into(),
             release: "trixie".into(),
             arch: "x86_64".into(),
+            repos: Default::default(),
         });
         for p in pkgs {
             idx.insert(p);

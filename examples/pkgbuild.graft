@@ -1,0 +1,13 @@
+-- Build Arch PKGBUILD recipes with makepkg inside a graft sandbox.
+--
+-- Vendor recipes first (they are shell scripts: review them before building):
+--   graft pkgbuild fetch aur:yay-bin      -- from the AUR
+--   graft pkgbuild fetch arch:jq          -- from Arch's official packaging repos
+--
+-- The toolchain is `base-devel` plus the recipe's .SRCINFO depends/makedepends,
+-- resolved from the registry you pass (Arch or CachyOS).
+--   graft build examples/pkgbuild.graft -o result
+--   graft run examples/pkgbuild.graft
+import arch from registry.arch {}
+
+let default = pkgbuild { src = ./pkgbuilds/graft-hello, registry = arch }

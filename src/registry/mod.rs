@@ -1,6 +1,8 @@
 pub mod alpine;
 pub mod arch;
 pub mod debian;
+pub mod nix;
+pub mod pkgbuild;
 pub mod solver;
 pub mod version;
 
@@ -63,6 +65,8 @@ pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
         .timeout_write(Duration::from_secs(15))
         .build();
 
+    // Fragments are client-side only (graft uses them to annotate Nix NAR URLs in lockfiles).
+    let url = url.split('#').next().unwrap_or(url);
     let mut last_err = String::new();
     for attempt in 0..3u32 {
         match agent.get(url).call() {
@@ -127,6 +131,10 @@ pub struct RegistryIndex {
     pub domain: AbiDomain,
     pub packages: BTreeMap<String, Vec<PackageMeta>>,
     pub provides_map: BTreeMap<String, Vec<String>>,
+    /// Store cache directory, for providers that fetch metadata lazily during resolution (Nix).
+    pub cache_dir: Option<std::path::PathBuf>,
+    /// Nix: the Hydra evaluation the channel was cut from (packages are looked up lazily).
+    pub hydra_eval: Option<String>,
 }
 
 impl RegistryIndex {
@@ -135,6 +143,8 @@ impl RegistryIndex {
             domain,
             packages: BTreeMap::new(),
             provides_map: BTreeMap::new(),
+            cache_dir: None,
+            hydra_eval: None,
         }
     }
 
@@ -234,12 +244,14 @@ pub fn load_registry_index(
     refresh: bool,
 ) -> Result<RegistryIndex, String> {
     match domain.provider.as_str() {
-        "debian" => debian::load_debian_index(domain, cache_dir, refresh),
-        "arch" => arch::load_arch_index(domain, cache_dir, refresh),
+        "debian" | "ubuntu" => debian::load_debian_index(domain, cache_dir, refresh),
+        "arch" | "cachyos" => arch::load_arch_index(domain, cache_dir, refresh),
         "alpine" => alpine::load_alpine_index(domain, cache_dir, refresh),
+        "nix" => nix::load_nix_index(domain, cache_dir, refresh),
         other => Err(format!(
-            "unsupported registry provider '{}' (supported live providers: debian, arch, alpine)",
-            other
+            "unsupported registry provider '{}' (supported: {})",
+            other,
+            crate::lang::types::SUPPORTED_PROVIDERS.join(", ")
         )),
     }
 }

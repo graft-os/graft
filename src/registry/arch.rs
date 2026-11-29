@@ -31,14 +31,108 @@ fn parse_ala_date(release: &str) -> Option<(&str, &str, &str)> {
     }
 }
 
-/// Fetches (or loads cached) Arch Linux `core.db` and `extra.db` repositories.
-pub fn load_arch_index(
-    domain: &AbiDomain,
-    cache_dir: &Path,
-    refresh: bool,
-) -> Result<RegistryIndex, String> {
-    let mut index = RegistryIndex::new(domain.clone());
-    let ala_date = parse_ala_date(&domain.release);
+const CACHYOS_MIRROR: &str = "https://mirror.cachyos.org/repo";
+
+fn default_cachyos_mirror() -> String {
+    std::env::var("GRAFT_CACHYOS_MIRROR")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| CACHYOS_MIRROR.to_string())
+}
+
+/// One pacman repository database to load, in pacman priority order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PacmanRepo {
+    pub name: String,
+    /// Directory holding `<name>.db` and the package files.
+    pub base_url: String,
+    pub cache_file_tag: String,
+    /// Missing optional repositories are skipped with a note.
+    pub optional: bool,
+    pub immutable: bool,
+}
+
+/// Expands a `pacman.conf`-style `Server` template (`$repo`, `$arch`).
+pub fn expand_server_template(template: &str, repo: &str, arch: &str) -> String {
+    template
+        .replace("$repo", repo)
+        .replace("$arch", arch)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// CachyOS optimized repository set for a microarchitecture level (`release`).
+/// Returns (march directory, repository names) highest priority first.
+pub fn cachyos_repos(level: &str) -> Result<(&'static str, Vec<&'static str>), String> {
+    match level {
+        "v3" | "x86_64_v3" => Ok((
+            "x86_64_v3",
+            vec!["cachyos-v3", "cachyos-core-v3", "cachyos-extra-v3"],
+        )),
+        "v4" | "x86_64_v4" => Ok((
+            "x86_64_v4",
+            vec!["cachyos-v4", "cachyos-core-v4", "cachyos-extra-v4"],
+        )),
+        "znver4" => Ok((
+            "znver4",
+            vec!["cachyos-znver4", "cachyos-core-znver4", "cachyos-extra-znver4"],
+        )),
+        "x86_64" | "generic" | "latest" => Ok(("x86_64", vec![])),
+        other => Err(format!(
+            "unknown CachyOS level '{}' (use release = \"v3\", \"v4\", \"znver4\" or \"generic\")",
+            other
+        )),
+    }
+}
+
+/// The ordered repository list (pacman `[repo]` order) for an Arch-family domain:
+/// user overlay `repos` first, then CachyOS repositories (for `registry.cachyos`), then
+/// Arch's own `core`/`extra`/`multilib`.
+pub fn pacman_repo_plan(domain: &AbiDomain) -> Result<Vec<PacmanRepo>, String> {
+    let mut plan = Vec::new();
+    for r in domain.repos.iter() {
+        let url_tag = &crate::store::sha256_hex(r.url.as_bytes())[..12];
+        plan.push(PacmanRepo {
+            name: r.name.clone(),
+            base_url: expand_server_template(&r.url, &r.name, &domain.arch),
+            cache_file_tag: format!("pacman-{}-{}-{}", r.name, url_tag, domain.arch),
+            optional: false,
+            immutable: false,
+        });
+    }
+
+    let arch_release = if domain.provider == "cachyos" {
+        if domain.arch != "x86_64" {
+            return Err(format!(
+                "CachyOS only publishes x86_64 repositories (got arch '{}')",
+                domain.arch
+            ));
+        }
+        let (march, repos) = cachyos_repos(&domain.release)?;
+        let mirror = default_cachyos_mirror();
+        for repo in repos {
+            plan.push(PacmanRepo {
+                name: repo.to_string(),
+                base_url: format!("{}/{}/{}", mirror, march, repo),
+                cache_file_tag: format!("cachyos-{}-{}", march, repo),
+                optional: repo.starts_with("cachyos-znver4"),
+                immutable: false,
+            });
+        }
+        plan.push(PacmanRepo {
+            name: "cachyos".to_string(),
+            base_url: format!("{}/x86_64/cachyos", mirror),
+            cache_file_tag: "cachyos-x86_64-cachyos".to_string(),
+            optional: false,
+            immutable: false,
+        });
+        "latest".to_string()
+    } else {
+        domain.release.clone()
+    };
+
+    let ala_date = parse_ala_date(&arch_release);
     let is_archive = ala_date.is_some();
     let base_mirror = if let Some((y, m, d)) = ala_date {
         // Snapshot date format YYYY-MM-DD -> Arch Linux Archive (ALA)
@@ -46,27 +140,47 @@ pub fn load_arch_index(
     } else {
         default_arch_mirror()
     };
-
     let repos: &[&str] = if domain.arch == "x86_64" {
         &["core", "extra", "multilib"]
     } else {
         &["core", "extra"]
     };
+    for &repo in repos {
+        plan.push(PacmanRepo {
+            name: repo.to_string(),
+            base_url: format!("{}/{}/os/{}", base_mirror, repo, domain.arch),
+            cache_file_tag: format!("arch-{}-{}-{}", arch_release, repo, domain.arch),
+            optional: repo == "multilib",
+            immutable: is_archive,
+        });
+    }
+    Ok(plan)
+}
 
-    // Fetch and decompress Arch repo databases in parallel, then parse deterministically.
-    let fetched: Vec<(String, Vec<u8>)> = std::thread::scope(|s| {
-        let handles: Vec<_> = repos
+/// Fetches (or loads cached) the pacman repository databases of an Arch-family domain
+/// (Arch Linux, CachyOS, plus any overlay `repos`). Like pacman, when several repositories
+/// ship a package of the same name the earliest repository in the plan wins, regardless of version.
+pub fn load_arch_index(
+    domain: &AbiDomain,
+    cache_dir: &Path,
+    refresh: bool,
+) -> Result<RegistryIndex, String> {
+    let mut index = RegistryIndex::new(domain.clone());
+    let plan = pacman_repo_plan(domain)?;
+
+    // Fetch and decompress repo databases in parallel, then parse deterministically in plan order.
+    let fetched: Vec<Option<(PacmanRepo, Vec<u8>)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = plan
             .iter()
-            .map(|&repo| {
-                let db_url = format!("{}/{}/os/{}/{}.db", base_mirror, repo, domain.arch, repo);
-                let repo_base = format!("{}/{}/os/{}", base_mirror, repo, domain.arch);
+            .map(|repo| {
+                let db_url = format!("{}/{}.db", repo.base_url, repo.name);
                 let cache_file = cache_dir
                     .join("indices")
-                    .join(format!("arch-{}-{}-{}.db", domain.release, repo, domain.arch));
-                s.spawn(move || -> Result<Option<(String, Vec<u8>)>, String> {
-                    let db_bytes = if cache_is_fresh(&cache_file, is_archive, refresh) {
+                    .join(format!("{}.db", repo.cache_file_tag));
+                s.spawn(move || -> Result<Option<(PacmanRepo, Vec<u8>)>, String> {
+                    let db_bytes = if cache_is_fresh(&cache_file, repo.immutable, refresh) {
                         fs::read(&cache_file)
-                            .map_err(|e| format!("failed reading cached Arch db: {}", e))?
+                            .map_err(|e| format!("failed reading cached pacman db: {}", e))?
                     } else {
                         eprintln!("  [fetch] {}", db_url);
                         match http_get_bytes(&db_url) {
@@ -86,36 +200,73 @@ pub fn load_arch_index(
                                 }
                                 buf
                             }
-                            Err(e) if repo == "multilib" => {
-                                eprintln!("  [skip] optional Arch repo {} ({})", repo, e);
+                            Err(e) if repo.optional => {
+                                eprintln!("  [skip] optional pacman repo {} ({})", repo.name, e);
                                 return Ok(None);
                             }
-                            Err(e) => return Err(e),
+                            Err(e) => return Err(format!("pacman repo '{}': {}", repo.name, e)),
                         }
                     };
                     let tar_bytes = decompress_auto(&db_bytes)?;
-                    Ok(Some((repo_base, tar_bytes)))
+                    Ok(Some((repo.clone(), tar_bytes)))
                 })
             })
             .collect();
 
         let mut out = Vec::with_capacity(handles.len());
         for h in handles {
-            if let Some(item) = h
-                .join()
-                .map_err(|_| "Arch index worker thread panicked".to_string())??
-            {
-                out.push(item);
-            }
+            out.push(
+                h.join()
+                    .map_err(|_| "pacman index worker thread panicked".to_string())??,
+            );
         }
-        Ok::<Vec<(String, Vec<u8>)>, String>(out)
+        Ok::<_, String>(out)
     })?;
 
-    for (repo_base, tar_bytes) in fetched {
-        parse_arch_db_tar(&tar_bytes, &repo_base, &mut index)?;
+    // The solver prefers higher `provider_priority` among virtual providers, so earlier
+    // (higher-priority) repositories get larger values.
+    let mut priority = plan.len() as u32;
+    for (repo, tar_bytes) in fetched.into_iter().flatten() {
+        let mut repo_index = RegistryIndex::new(domain.clone());
+        parse_arch_db_tar(&tar_bytes, &repo.base_url, &mut repo_index)?;
+        for (name, versions) in repo_index.packages {
+            if index.packages.contains_key(&name) {
+                // Shadowed by a higher-priority repository (pacman semantics).
+                continue;
+            }
+            for mut pkg in versions {
+                pkg.provider_priority = priority;
+                index.insert(pkg);
+            }
+        }
+        priority = priority.saturating_sub(1);
     }
 
+    add_implicit_base_runtime(&mut index);
     Ok(index)
+}
+
+/// Arch packaging assumes GCC's runtime (`libgcc_s`, `libstdc++`) is always installed, so most
+/// C/C++ packages never declare it (fastfetch, ...). graft environments contain only the
+/// declared closure, so model the assumption explicitly: everything links glibc, and glibc now
+/// pulls GCC's runtime (`libgcc` + `libstdc++` on current Arch, `gcc-libs` before the split).
+fn add_implicit_base_runtime(index: &mut RegistryIndex) {
+    let implicit: Vec<&str> = if index.packages.contains_key("libgcc") && index.packages.contains_key("libstdc++") {
+        vec!["libgcc", "libstdc++"]
+    } else if index.packages.contains_key("gcc-libs") {
+        vec!["gcc-libs"]
+    } else {
+        return;
+    };
+    if let Some(versions) = index.packages.get_mut("glibc") {
+        for v in versions {
+            for dep in &implicit {
+                if !v.depends.iter().any(|d| crate::registry::strip_version_constraint(d) == *dep) {
+                    v.depends.push(dep.to_string());
+                }
+            }
+        }
+    }
 }
 
 fn decompress_auto(bytes: &[u8]) -> Result<Vec<u8>, String> {

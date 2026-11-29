@@ -9,11 +9,87 @@ use std::path::{Path, PathBuf};
 /// Static ABI domain tag carried at the type level (`Pkg<Domain>`, `Env<Domain>`).
 /// Prevents silently mixing incompatible libc/ABI ecosystems (e.g., Alpine musl + Debian glibc)
 /// in the same virtual FHS environment!
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// `repos` lists extra upstream repositories layered onto the provider (third-party apt
+/// repositories, Arch-derivative pacman repositories, ...). They change *which packages exist*,
+/// not the ABI, so they are deliberately ignored by equality/hashing: `compose` of a package from
+/// `registry.debian { repos = [docker] }` and one from plain `registry.debian {}` is well-typed and
+/// the resulting environment resolves against the union of both repository sets.
+#[derive(Debug, Clone, Default)]
 pub struct AbiDomain {
     pub provider: String,
     pub release: String,
     pub arch: String,
+    /// Behind an `Arc` so the (very common) repo-less domain stays one pointer wide: `Type`
+    /// embeds `AbiDomain`, and its size directly drives the type checker's recursion depth budget.
+    pub repos: std::sync::Arc<Vec<RepoSource>>,
+}
+
+/// An extra upstream repository attached to a registry import.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RepoSource {
+    /// Short identifier, used in cache file names and diagnostics (`docker`, `chaotic-aur`).
+    pub name: String,
+    /// Base URL. apt: the repository root (`https://download.docker.com/linux/debian`).
+    /// pacman: a server template where `$repo` and `$arch` are substituted, like `pacman.conf`.
+    pub url: String,
+    /// apt only: distribution suite (`trixie`, `noble`, `stable`).
+    pub suite: String,
+    /// apt only: components (`main`, `stable`, ...). Empty means `["main"]`.
+    pub components: Vec<String>,
+    /// apt only: absolute path of the OpenPGP key (`.asc` armored or binary `.gpg`) that
+    /// signs this repository's `InRelease`. When set, a bad or missing signature is fatal.
+    pub key: Option<String>,
+}
+
+impl AbiDomain {
+    pub fn new(provider: impl Into<String>, release: impl Into<String>, arch: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            release: release.into(),
+            arch: arch.into(),
+            repos: Default::default(),
+        }
+    }
+
+    /// Adds every repository of `other` that this domain does not list yet.
+    pub fn merge_repos(&mut self, other: &AbiDomain) {
+        for r in other.repos.iter() {
+            if !self.repos.contains(r) {
+                std::sync::Arc::make_mut(&mut self.repos).push(r.clone());
+            }
+        }
+    }
+
+    /// Identity of the *package universe* (ABI domain + extra repositories), for index caches.
+    pub fn index_key(&self) -> String {
+        if self.repos.is_empty() {
+            return self.to_string();
+        }
+        let mut names: Vec<String> = self
+            .repos
+            .iter()
+            .map(|r| format!("{}={}|{}|{}", r.name, r.url, r.suite, r.components.join(",")))
+            .collect();
+        names.sort();
+        format!("{}+{}", self, names.join("+"))
+    }
+}
+
+impl PartialEq for AbiDomain {
+    fn eq(&self, other: &Self) -> bool {
+        self.provider == other.provider && self.release == other.release && self.arch == other.arch
+    }
+}
+
+impl Eq for AbiDomain {}
+
+impl std::hash::Hash for AbiDomain {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.provider.hash(state);
+        self.release.hash(state);
+        self.arch.hash(state);
+    }
 }
 
 impl fmt::Display for AbiDomain {
@@ -21,6 +97,9 @@ impl fmt::Display for AbiDomain {
         write!(f, "{}:{}:{}", self.provider, self.release, self.arch)
     }
 }
+
+/// Registry providers graft knows how to load.
+pub const SUPPORTED_PROVIDERS: &[&str] = &["debian", "ubuntu", "arch", "cachyos", "alpine", "nix"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
@@ -141,6 +220,7 @@ impl TypeChecker {
         env.insert("isolate".to_string(), Type::Any);
         env.insert("shell".to_string(), Type::Any);
         env.insert("build".to_string(), Type::Any);
+        env.insert("pkgbuild".to_string(), Type::Any);
         env.insert("system".to_string(), Type::Any);
         env.insert("home".to_string(), Type::Any);
         env.insert("map".to_string(), Type::Any);
@@ -507,6 +587,21 @@ impl TypeChecker {
         config: &Expr,
         span: Span,
     ) -> Result<AbiDomain, Diagnostic> {
+        if !SUPPORTED_PROVIDERS.contains(&provider) {
+            let mut d = Diagnostic::new(
+                DiagnosticKind::TypeError,
+                format!(
+                    "unknown registry provider 'registry.{}' (supported: {})",
+                    provider,
+                    SUPPORTED_PROVIDERS.join(", ")
+                ),
+                span,
+            );
+            if let Some(s) = suggest_similar(provider, SUPPORTED_PROVIDERS.iter().copied(), 2).first() {
+                d = d.with_help(format!("did you mean `registry.{}`?", s));
+            }
+            return Err(d);
+        }
         let mut release = default_release_for_provider(provider).to_string();
         let mut arch = default_arch().to_string();
         if let ExprKind::Record(fields) = &config.kind {
@@ -530,6 +625,7 @@ impl TypeChecker {
                 provider: provider.to_string(),
                 release,
                 arch,
+                repos: Default::default(),
             })
         } else {
             Err(Diagnostic::new(
@@ -1244,6 +1340,7 @@ impl TypeChecker {
                                 provider: "any".into(),
                                 release: "any".into(),
                                 arch: default_arch().into(),
+                                repos: Default::default(),
                             })),
                             other => Err(Diagnostic::new(
                                 DiagnosticKind::TypeError,
@@ -1345,6 +1442,68 @@ impl TypeChecker {
                             args[0].span,
                         ));
                     }
+                }
+                "pkgbuild" => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "pkgbuild expects 1 record argument: { src, registry, extra?, exclude?, check?, main? }",
+                            span,
+                        ));
+                    }
+                    let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    let Type::Record { fields, .. } = arg_ty else {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("pkgbuild expects a record, found {}", arg_ty),
+                            args[0].span,
+                        ));
+                    };
+                    match fields.get("registry") {
+                        Some(Type::Registry(d)) if matches!(d.provider.as_str(), "arch" | "cachyos") => {}
+                        Some(Type::Any) => {}
+                        Some(other) => {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("pkgbuild.registry must be an Arch-family Registry (arch, cachyos), found {}", other),
+                                args[0].span,
+                            ))
+                        }
+                        None => {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                "pkgbuild.registry is required (e.g. `registry = arch`)",
+                                args[0].span,
+                            ))
+                        }
+                    }
+                    match fields.get("src") {
+                        Some(Type::Path | Type::Str | Type::Any) => {}
+                        Some(other) => {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("pkgbuild.src must be a Path, found {}", other),
+                                args[0].span,
+                            ))
+                        }
+                        None => {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                "pkgbuild.src is required (a vendored recipe directory, see `graft pkgbuild fetch`)",
+                                args[0].span,
+                            ))
+                        }
+                    }
+                    if let Some(c) = fields.get("check") {
+                        if !matches!(c, Type::Bool | Type::Any) {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("pkgbuild.check must be Bool, found {}", c),
+                                args[0].span,
+                            ));
+                        }
+                    }
+                    return Ok(Type::Build);
                 }
                 "build" => {
                     if args.len() != 1 {
@@ -2070,8 +2229,12 @@ pub fn default_arch() -> &'static str {
 pub fn default_release_for_provider(provider: &str) -> &'static str {
     match provider {
         "debian" => "trixie",
+        "ubuntu" => "noble",
         "arch" => "latest",
+        // CachyOS: the release names the x86-64 microarchitecture level of its optimized repos
+        "cachyos" => "v3",
         "alpine" => "3.21",
+        "nix" => "nixos-unstable",
         _ => "latest",
     }
 }

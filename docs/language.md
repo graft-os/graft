@@ -131,8 +131,15 @@ Strings:
 
 Other: `assert(cond, "message")` fails evaluation with the message when `cond` is false.
 
-Package-level builtins: `compose`, `isolate`, `shell`, `build`, `home` (graft) and `system`
-(GraftOS). See the [README](../README.md) and the `examples/` directory for their fields.
+Package-level builtins: `compose`, `isolate`, `shell`, `build`, `pkgbuild`, `home` (graft) and
+`system` (GraftOS). See the [README](../README.md) and the `examples/` directory for their fields.
+
+`pkgbuild { src = ./pkgbuilds/<name>, registry = arch }` is a `Build` that runs `makepkg` on a
+vendored recipe (`graft pkgbuild fetch aur:<name>` / `arch:<name>`). Its toolchain is
+`base-devel` plus the `.SRCINFO` `depends`/`makedepends` resolved from `registry` (Arch or
+CachyOS). Optional fields: `extra` (more toolchain packages), `exclude` (dependency names to
+drop, e.g. AUR-only ones), `check = true` (run `check()` with `checkdepends`), `main`, `vars`.
+`$OUT` holds the installed package tree and the built archives under `$OUT/.graft-pkg/`.
 
 ## Generating configuration from data
 
@@ -152,8 +159,39 @@ let labels = ports |> mapValues(\name, port -> "${name}:${toString port}")
 
 `import common from "./common.graft"` evaluates that file and binds its `let`s as a record
 (`common.cflagsFor("release")`). Import cycles are reported as errors.
-Registries are imported with `import <alias> from registry.<debian|arch|alpine> { release, arch }`;
-`release = "trixie@20251101T000000Z"` pins a Debian snapshot.
+Registries are imported with `import <alias> from registry.<provider> { release, arch, repos? }`:
+
+| Provider | `release` | Notes |
+|---|---|---|
+| `debian` | `trixie` (default), `sid`, `trixie@20251101T000000Z` (snapshot pin) | + `-updates`, `-security` |
+| `ubuntu` | `noble` (default), ... | main/restricted/universe/multiverse + `-updates`, `-security` |
+| `arch` | `latest` (default), `2025-11-01` (Arch Linux Archive pin) | core/extra/multilib |
+| `cachyos` | `v3` (default), `v4`, `znver4`, `generic` | CachyOS repos layered over Arch's |
+| `alpine` | `3.21` (default), `edge` | |
+| `nix` | `nixos-unstable` (default), `nixos-25.05`, `nixpkgs-unstable`, `<channel>@<release>` | see below |
+
+`repos` adds third-party repositories to an apt or pacman registry. Their packages share the
+base registry's ABI domain, so they `compose` with it and resolve dependencies against it:
+
+```ml
+import debian from registry.debian {
+  repos = [{ name = "docker", url = "https://download.docker.com/linux/debian",
+             suite = "trixie", components = ["stable"], key = ./keys/docker.asc }],
+}
+import arch from registry.arch {
+  repos = [{ name = "chaotic-aur", url = "https://cdn-mirror.chaotic.cx/$repo/$arch" }],
+}
+```
+
+apt repos take `suite` (a trailing `/` means a flat repository), `components` (default `main`)
+and `key`; with a `key`, the repository's signature must verify (`gpgv` required). pacman
+`url`s are `pacman.conf` server templates; like pacman, earlier repositories shadow later ones.
+
+`registry.nix` fetches prebuilt store paths from cache.nixos.org without Nix: names are nixpkgs
+attributes (`nix.ripgrep`, `nix."python3Packages.requests"`, `nix."jq^man"` for one output),
+looked up in the channel's Hydra evaluation; narinfo signatures are checked against
+cache.nixos.org's key (`GRAFT_NIX_CACHE` / `GRAFT_NIX_PUBLIC_KEYS` for other caches). Nix
+closures only reference `/nix/store`, so they are normally used through `isolate`.
 
 ## Tooling
 
@@ -164,3 +202,5 @@ Registries are imported with `import <alias> from registry.<debian|arch|alpine> 
 - `graft eval --hashes` — canonical AST hashes that ignore comments, layout and local
   variable names.
 - `graft repl` — `:t expr`, `:env`, `:load file`, `:reset`, `:q`.
+- `graft pkgbuild fetch aur:<name> | arch:<name> [--rev <commit>]` — vendor a PKGBUILD into
+  `./pkgbuilds/<name>`; `graft pkgbuild list` shows vendored recipes and their dependencies.

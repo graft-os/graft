@@ -1,7 +1,9 @@
 use crate::lang::ast::*;
 use crate::lang::parser::Parser;
 use crate::lang::span::{Diagnostic, DiagnosticKind, Span};
-use crate::lang::types::{default_arch, default_release_for_provider, resolve_import_path, AbiDomain};
+use crate::lang::types::{
+    default_arch, default_release_for_provider, resolve_import_path, AbiDomain, RepoSource,
+};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -531,6 +533,7 @@ impl Evaluator {
             "isolate",
             "shell",
             "build",
+            "pkgbuild",
             "system",
             "home",
             "map",
@@ -673,11 +676,262 @@ impl Evaluator {
                 _ => None,
             })
             .unwrap_or_else(|| default_arch().to_string());
+        let repos = match rec.get("repos") {
+            None => Vec::new(),
+            Some(v) => self.build_repo_sources(provider, v, span)?,
+        };
         Ok(AbiDomain {
             provider: provider.to_string(),
             release,
             arch,
+            repos: std::sync::Arc::new(repos),
         })
+    }
+
+    /// `pkgbuild { src = ./pkgbuilds/yay-bin, registry = arch, extra?, exclude?, check?, main? }`:
+    /// a `Build` that runs `makepkg` on a vendored recipe, with a toolchain of `base-devel` plus
+    /// the recipe's `.SRCINFO` dependencies resolved from the given Arch-family registry.
+    fn eval_pkgbuild(&self, args: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
+        let err = |msg: String| Diagnostic::new(DiagnosticKind::EvalError, msg, span);
+        let rec = match args.into_iter().next() {
+            Some(Value::Record(r)) => self.force_record_to_map(&r)?,
+            _ => return Err(err("pkgbuild expects a record".into())),
+        };
+        for k in rec.keys() {
+            if !["src", "registry", "extra", "exclude", "check", "main", "vars"].contains(&k.as_str()) {
+                return Err(err(format!(
+                    "pkgbuild: unknown field `{}` (allowed: src, registry, extra, exclude, check, main, vars)",
+                    k
+                )));
+            }
+        }
+        let src = match rec.get("src") {
+            Some(Value::Path(p)) | Some(Value::Str(p)) => p.clone(),
+            _ => return Err(err("pkgbuild.src must be the path of a recipe directory (e.g. ./pkgbuilds/yay-bin)".into())),
+        };
+        let domain = match rec.get("registry") {
+            Some(Value::Registry(d)) if matches!(d.provider.as_str(), "arch" | "cachyos") => d.clone(),
+            Some(Value::Registry(d)) => {
+                return Err(err(format!(
+                    "pkgbuild.registry must be an Arch-family registry (arch or cachyos), got {}",
+                    d
+                )))
+            }
+            _ => return Err(err("pkgbuild.registry is required (e.g. `registry = arch`)".into())),
+        };
+        let check = matches!(rec.get("check"), Some(Value::Bool(true)));
+        let dir = resolve_import_path(self.base_dir.as_deref(), &src);
+        let info = crate::registry::pkgbuild::read_recipe(&dir, &domain.arch).map_err(err)?;
+        let mut exclude: Vec<String> = Vec::new();
+        if let Some(v) = rec.get("exclude") {
+            let Value::List(items) = v else {
+                return Err(err("pkgbuild.exclude must be a list of package names".into()));
+            };
+            for it in items {
+                exclude.push(value_to_plain_string(it));
+            }
+        }
+        let mut names: Vec<String> = vec!["base-devel".into()];
+        let mut deps: Vec<&String> = info.depends.iter().chain(info.makedepends.iter()).collect();
+        if check {
+            deps.extend(info.checkdepends.iter());
+        }
+        for d in deps {
+            let bare = crate::registry::strip_version_constraint(d);
+            if exclude.iter().any(|e| e == bare) || names.iter().any(|n| n == d) {
+                continue;
+            }
+            names.push(d.clone());
+        }
+        let mut packages: Vec<PkgRef> = names
+            .into_iter()
+            .map(|name| PkgRef {
+                domain: domain.clone(),
+                name,
+                version_req: None,
+            })
+            .collect();
+        let mut tc_domain = domain.clone();
+        let extra: Vec<PkgRef> = match rec.get("extra") {
+            None => Vec::new(),
+            Some(Value::Env(e)) => e.packages.clone(),
+            Some(Value::Pkg(p)) => vec![p.clone()],
+            Some(Value::List(items)) => {
+                let mut v = Vec::new();
+                for it in items {
+                    match it {
+                        Value::Pkg(p) => v.push(p.clone()),
+                        other => return Err(err(format!("pkgbuild.extra items must be Pkg, got {}", other))),
+                    }
+                }
+                v
+            }
+            Some(other) => return Err(err(format!("pkgbuild.extra must be Env or List<Pkg>, got {}", other))),
+        };
+        for p in extra {
+            if p.domain != domain {
+                return Err(err(format!(
+                    "ABI domain mismatch in pkgbuild.extra: {} vs {}",
+                    domain, p.domain
+                )));
+            }
+            tc_domain.merge_repos(&p.domain);
+            packages.push(p);
+        }
+        let mut vars = BTreeMap::new();
+        if let Some(Value::Record(vr)) = rec.get("vars") {
+            for (k, v) in self.force_record_to_map(vr)? {
+                vars.insert(k, value_to_plain_string(&v));
+            }
+        }
+        Ok(Value::Build(BuildSpec {
+            name: info.pkgnames[0].clone(),
+            toolchain: Some(EnvSpec {
+                domain: tc_domain,
+                packages,
+            }),
+            src: Some(src),
+            run: CmdSpec {
+                rendered: crate::registry::pkgbuild::makepkg_script(check),
+                referenced_pkgs: Vec::new(),
+                referenced_paths: Vec::new(),
+            },
+            main: rec.get("main").map(value_to_plain_string),
+            vars,
+            inputs: Vec::new(),
+            // makepkg downloads `source=()`; integrity comes from the recipe's checksums.
+            network: true,
+            source_dir: self.base_dir.clone(),
+        }))
+    }
+
+    /// Parses `repos = [ { name, url, suite, components, key }, ... ]` of a registry import.
+    fn build_repo_sources(
+        &self,
+        provider: &str,
+        val: &Value,
+        span: Span,
+    ) -> Result<Vec<RepoSource>, Diagnostic> {
+        let err = |msg: String| Diagnostic::new(DiagnosticKind::EvalError, msg, span);
+        let Value::List(items) = val else {
+            return Err(err(format!("registry.{}: `repos` must be a list of records", provider)));
+        };
+        let apt = matches!(provider, "debian" | "ubuntu");
+        let pacman = matches!(provider, "arch" | "cachyos");
+        if !apt && !pacman {
+            return Err(err(format!(
+                "registry.{} does not support extra `repos` (supported by debian, ubuntu, arch, cachyos)",
+                provider
+            )));
+        }
+        let mut out: Vec<RepoSource> = Vec::new();
+        for item in items {
+            let Value::Record(r) = item else {
+                return Err(err(format!("registry.{}: every `repos` entry must be a record", provider)));
+            };
+            let fields = self.force_record_to_map(r)?;
+            for k in fields.keys() {
+                let allowed: &[&str] = if apt {
+                    &["name", "url", "suite", "components", "key"]
+                } else {
+                    &["name", "url"]
+                };
+                if !allowed.contains(&k.as_str()) {
+                    return Err(err(format!(
+                        "registry.{}: unknown repo field `{}` (allowed: {})",
+                        provider,
+                        k,
+                        allowed.join(", ")
+                    )));
+                }
+            }
+            let get_str = |k: &str| -> Result<Option<String>, Diagnostic> {
+                match fields.get(k) {
+                    None => Ok(None),
+                    Some(Value::Str(s)) => Ok(Some(s.clone())),
+                    Some(Value::Path(p)) if k == "key" => Ok(Some(p.clone())),
+                    Some(other) => Err(err(format!(
+                        "registry.{}: repo field `{}` must be a string, got {}",
+                        provider, k, other
+                    ))),
+                }
+            };
+            let name = get_str("name")?
+                .ok_or_else(|| err(format!("registry.{}: every repo needs a `name`", provider)))?;
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return Err(err(format!(
+                    "registry.{}: invalid repo name '{}' (use letters, digits, '-', '_', '.')",
+                    provider, name
+                )));
+            }
+            if out.iter().any(|r| r.name == name) {
+                return Err(err(format!("registry.{}: duplicate repo name '{}'", provider, name)));
+            }
+            let url = get_str("url")?
+                .ok_or_else(|| err(format!("registry.{}: repo '{}' needs a `url`", provider, name)))?;
+            if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("file://")) {
+                return Err(err(format!(
+                    "registry.{}: repo '{}' url must start with https://, http:// or file:// (got '{}')",
+                    provider, name, url
+                )));
+            }
+            let mut src = RepoSource {
+                name: name.clone(),
+                url: url.trim_end_matches('/').to_string(),
+                ..Default::default()
+            };
+            if apt {
+                src.suite = get_str("suite")?.ok_or_else(|| {
+                    err(format!(
+                        "registry.{}: apt repo '{}' needs a `suite` (e.g. \"trixie\", \"stable\")",
+                        provider, name
+                    ))
+                })?;
+                src.components = match fields.get("components") {
+                    None => vec!["main".to_string()],
+                    Some(Value::List(cs)) => {
+                        let mut v = Vec::new();
+                        for c in cs {
+                            match c {
+                                Value::Str(s) if !s.is_empty() => v.push(s.clone()),
+                                other => {
+                                    return Err(err(format!(
+                                        "registry.{}: repo '{}' components must be non-empty strings, got {}",
+                                        provider, name, other
+                                    )))
+                                }
+                            }
+                        }
+                        v
+                    }
+                    Some(other) => {
+                        return Err(err(format!(
+                            "registry.{}: repo '{}' components must be a list of strings, got {}",
+                            provider, name, other
+                        )))
+                    }
+                };
+                if let Some(k) = get_str("key")? {
+                    let p = resolve_import_path(self.base_dir.as_deref(), &k);
+                    let p = fs::canonicalize(&p).map_err(|e| {
+                        err(format!(
+                            "registry.{}: key for repo '{}' not readable ({}): {}",
+                            provider,
+                            name,
+                            p.display(),
+                            e
+                        ))
+                    })?;
+                    src.key = Some(p.to_string_lossy().into_owned());
+                }
+            }
+            out.push(src);
+        }
+        Ok(out)
     }
 
     pub fn force_record_to_map(&self, rec: &OpenRecord) -> Result<BTreeMap<String, Value>, Diagnostic> {
@@ -1482,8 +1736,8 @@ impl Evaluator {
                 for item in list {
                     match item {
                         Value::Pkg(p) => {
-                            if let Some(d) = &domain {
-                                if d != &p.domain {
+                            if let Some(d) = &mut domain {
+                                if *d != p.domain {
                                     return Err(Diagnostic::new(
                                         DiagnosticKind::EvalError,
                                         format!(
@@ -1493,6 +1747,7 @@ impl Evaluator {
                                         span,
                                     ));
                                 }
+                                d.merge_repos(&p.domain);
                             } else {
                                 domain = Some(p.domain.clone());
                             }
@@ -1663,6 +1918,7 @@ impl Evaluator {
                     source_dir: self.base_dir.clone(),
                 }))
             }
+            "pkgbuild" => self.eval_pkgbuild(args, span),
             "system" => {
                 let rec = match args.into_iter().next() {
                     Some(Value::Record(r)) => self.force_record_to_map(&r)?,
@@ -2692,8 +2948,8 @@ fn parse_firmware_env(val: &Value, span: Span) -> Result<Option<EnvSpec>, Diagno
             for item in items {
                 match item {
                     Value::Pkg(p) => {
-                        if let Some(d) = &domain {
-                            if d != &p.domain {
+                        if let Some(d) = &mut domain {
+                            if *d != p.domain {
                                 return Err(Diagnostic::new(
                                     DiagnosticKind::EvalError,
                                     format!(
@@ -2703,6 +2959,7 @@ fn parse_firmware_env(val: &Value, span: Span) -> Result<Option<EnvSpec>, Diagno
                                     span,
                                 ));
                             }
+                            d.merge_repos(&p.domain);
                         } else {
                             domain = Some(p.domain.clone());
                         }
@@ -2828,6 +3085,7 @@ mod tests {
             provider: "debian".into(),
             release: "trixie".into(),
             arch: default_arch().into(),
+            repos: Default::default(),
         };
         assert_eq!(
             types.get("e"),

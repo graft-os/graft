@@ -19,6 +19,14 @@ pub fn run_search(
     json: bool,
 ) -> Result<(), String> {
     let domain = parse_registry_spec(reg_spec)?;
+    if domain.provider == "nix" {
+        return Err(format!(
+            "registry.nix resolves nixpkgs attributes on demand and has no local search index; \
+             find attribute names at https://search.nixos.org/packages?query={} and use them as \
+             `nix.<attr>` (or `graft info nix#<attr>`)",
+            query
+        ));
+    }
     let store = Store::open(Store::default_root())?;
     let index = registry::load_registry_index(&domain, &store.root, refresh)?;
     let q = query.to_lowercase();
@@ -104,9 +112,21 @@ pub fn run_info(installable: &str, refresh: bool, json: bool) -> Result<(), Stri
         } else {
             pkg_name.replace('_', "-")
         };
-        let meta = index
-            .get_latest(&resolved_name)
-            .ok_or_else(|| format!("package '{}' not found in {}", pkg_name, domain))?;
+        // Nix packages are looked up lazily, so the root's metadata comes from its closure.
+        let nix_graph;
+        let meta = if domain.provider == "nix" {
+            nix_graph = solver::resolve(&index, std::slice::from_ref(pkg_name))?;
+            let root = nix_graph.roots.first().cloned().unwrap_or_default();
+            nix_graph
+                .packages
+                .iter()
+                .find(|p| p.name == root)
+                .ok_or_else(|| format!("package '{}' not found in {}", pkg_name, domain))?
+        } else {
+            index
+                .get_latest(&resolved_name)
+                .ok_or_else(|| format!("package '{}' not found in {}", pkg_name, domain))?
+        };
         let closure = solver::resolve(&index, std::slice::from_ref(&meta.name));
         if json {
             let closure_json = match &closure {
@@ -499,7 +519,7 @@ pub fn run_tree(
     let mut index_cache: BTreeMap<String, registry::RegistryIndex> = BTreeMap::new();
     let mut json_envs = Vec::new();
     for (label, env) in envs {
-        let dkey = env.domain.to_string();
+        let dkey = env.domain.index_key();
         if !index_cache.contains_key(&dkey) {
             let idx = registry::load_registry_index(&env.domain, &store.root, refresh)?;
             index_cache.insert(dkey.clone(), idx);

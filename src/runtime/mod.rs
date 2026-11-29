@@ -113,6 +113,34 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// File in a shim directory listing host paths of Nix store paths (`<env>/rootfs/nix/store/<p>`)
+/// that sandboxes using those shims must expose at `/nix/store/<p>`.
+pub const NIX_STORE_MANIFEST: &str = ".graft-nix-store";
+
+/// Shim for an executable inside a Nix closure (`real_rel` = `nix/store/<p>/bin/<x>`).
+/// Nix binaries hardcode `/nix/store` paths (interpreter, RUNPATH, wrapper scripts), so instead
+/// of the ld-linux trick they run where `/nix/store/<p>` exists: directly inside graft sandboxes
+/// (which overlay the closure, see `NIX_STORE_MANIFEST`) or on a host that already has the
+/// identical path; otherwise in a bwrap whose root is the isolated env, sharing $HOME, $PWD,
+/// /tmp, /etc and /run with the caller.
+fn nix_shim_script(env_dir_name: &str, host_quoted: &str, real_rel: &str) -> String {
+    format!(
+        "#!/bin/sh\n\
+         P={target}\n\
+         if [ -x \"$P\" ]; then exec \"$P\" \"$@\"; fi\n\
+         R={env_path}\n\
+         [ -d \"$R\" ] || R={host}\n\
+         D=\"$PWD\"\n\
+         exec bwrap --ro-bind \"$R\" / --dev /dev --proc /proc --bind /tmp /tmp \
+         --ro-bind-try /etc /etc --ro-bind-try /run /run --ro-bind-try /sys /sys \
+         --bind-try \"$HOME\" \"$HOME\" --bind-try \"$D\" \"$D\" --chdir \"$D\" --die-with-parent \
+         \"$P\" \"$@\"\n",
+        target = sh_quote(&format!("/{}", real_rel)),
+        env_path = sh_quote(&format!("/graft-envs/{}/rootfs", env_dir_name)),
+        host = host_quoted,
+    )
+}
+
 /// Generate executable shim wrappers for `isolate(...)` tools so cross-distro CLI binaries
 /// can sit side-by-side in a single `$PATH` while each executes via its own FHS libraries.
 pub fn materialize_shims(
@@ -150,8 +178,15 @@ pub fn materialize_shims_filtered(
 
     let mut exposed = Vec::new();
     let mut seen_names = std::collections::BTreeSet::new();
+    let mut nix_paths: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
 
     for (env_hash, rootfs, allow_bins) in isolated_apps {
+        if let Ok(rd) = fs::read_dir(rootfs.join("nix/store")) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                nix_paths.entry(name).or_insert_with(|| e.path());
+            }
+        }
         let loader_rel = find_loader_rel(rootfs);
         let lib_rels: Vec<&str> = [
             "usr/lib/x86_64-linux-gnu",
@@ -220,7 +255,9 @@ pub fn materialize_shims_filtered(
 
                 let env_setup = build_shim_env_setup(rootfs, &name);
                 let is_elf = bytes.len() >= 4 && &bytes[..4] == b"\x7fELF";
-                let script_opt = if is_elf && elf_has_interp(&bytes) {
+                let script_opt = if real_rel.starts_with("nix/store/") {
+                    Some(nix_shim_script(&env_dir_name, &host_quoted, &real_rel))
+                } else if is_elf && elf_has_interp(&bytes) {
                     let Some(ref ld) = loader_rel else {
                         continue;
                     };
@@ -274,6 +311,15 @@ pub fn materialize_shims_filtered(
         }
     }
 
+    if !nix_paths.is_empty() {
+        let manifest: String = nix_paths
+            .values()
+            .map(|p| format!("{}\n", p.display()))
+            .collect();
+        fs::write(tmp_dir.join(NIX_STORE_MANIFEST), manifest)
+            .map_err(|e| format!("write {}: {}", NIX_STORE_MANIFEST, e))?;
+    }
+
     if shim_dir.exists() {
         let _ = fs::remove_dir_all(shim_dir);
     }
@@ -283,6 +329,37 @@ pub fn materialize_shims_filtered(
     })?;
 
     Ok(exposed)
+}
+
+/// bwrap arguments exposing the Nix store paths a shim directory needs at `/nix/store`
+/// (a tmpfs holding the primary rootfs' own store paths plus every isolated Nix closure).
+pub fn nix_store_bwrap_args(rootfs: &Path, shim_dir: Option<&Path>) -> Vec<std::ffi::OsString> {
+    let Some(manifest) = shim_dir.and_then(|d| fs::read_to_string(d.join(NIX_STORE_MANIFEST)).ok()) else {
+        return Vec::new();
+    };
+    if !rootfs.join("nix/store").is_dir() {
+        eprintln!("  [warn] rootfs has no /nix/store mount point; isolated Nix tools fall back to nested bwrap");
+        return Vec::new();
+    }
+    let mut paths: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
+    if let Ok(rd) = fs::read_dir(rootfs.join("nix/store")) {
+        for e in rd.flatten() {
+            paths.insert(e.file_name().to_string_lossy().to_string(), e.path());
+        }
+    }
+    for line in manifest.lines().filter(|l| !l.is_empty()) {
+        let p = PathBuf::from(line);
+        if let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
+            paths.entry(name).or_insert(p);
+        }
+    }
+    let mut args: Vec<std::ffi::OsString> = vec!["--tmpfs".into(), "/nix/store".into()];
+    for (name, host) in paths {
+        args.push("--ro-bind".into());
+        args.push(host.into_os_string());
+        args.push(format!("/nix/store/{}", name).into());
+    }
+    args
 }
 
 /// Materializes runnable host wrappers for all executables in a custom build's `$OUT/bin`:
@@ -723,6 +800,11 @@ pub fn exec_build_output(
                     .arg("SSL_CERT_FILE")
                     .arg("/etc/ssl/certs/ca-certificates.crt");
             }
+            // Shared libraries the build installed next to its binaries (`$OUT/lib`, e.g. the
+            // `libjq.so` of a `pkgbuild` jq) are not on the toolchain's default search path.
+            if !extra_vars.contains_key("LD_LIBRARY_PATH") && output_dir.join("lib").is_dir() {
+                cmd.arg("--setenv").arg("LD_LIBRARY_PATH").arg("/graft-out/lib");
+            }
             for (k, v) in extra_vars {
                 cmd.arg("--setenv").arg(k).arg(v);
             }
@@ -896,6 +978,7 @@ fn exec_in_rootfs_internal(
                 if envs.is_dir() {
                     cmd.arg("--ro-bind").arg(envs).arg("/graft-envs");
                 }
+                cmd.args(nix_store_bwrap_args(rootfs, shim_dir));
             }
             let mut path_parts: Vec<String> = Vec::new();
             for (safe_dir, host_out) in mounted_inputs {

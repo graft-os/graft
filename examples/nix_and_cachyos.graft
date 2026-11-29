@@ -1,0 +1,16 @@
+-- Borrow binaries from other ecosystems without leaving a Debian shell.
+--
+-- registry.nix: prebuilt store paths from cache.nixos.org (no Nix needed). Packages are
+-- nixpkgs attribute names, looked up in the channel's own Hydra evaluation, verified against
+-- the cache's ed25519 signature. `jq^man` selects an output; pin a channel release with
+-- `release = "nixos-unstable@nixos-27.05pre1131287.78cc855faf43"`.
+-- registry.cachyos: CachyOS's x86-64-v3 optimized repositories layered over Arch.
+--   graft develop examples/nix_and_cachyos.graft -c sh -c 'rg --version; fastfetch --version'
+import debian  from registry.debian { release = "trixie" }
+import nix     from registry.nix { release = "nixos-unstable" }
+import cachyos from registry.cachyos { release = "v3" }
+
+let default = shell {
+  env = compose debian.{ bash, coreutils },
+  tools = [isolate nix.ripgrep, isolate cachyos.fastfetch],
+}

@@ -1,0 +1,9 @@
+pkgbase = graft-hello
+	pkgdesc = Tiny PKGBUILD example built by graft with makepkg
+	pkgver = 1.0
+	pkgrel = 1
+	arch = any
+	license = Apache-2.0
+	depends = bash
+
+pkgname = graft-hello

@@ -230,6 +230,7 @@ D:!dash-binsh
             provider: "alpine".into(),
             release: "3.21".into(),
             arch: "x86_64".into(),
+            repos: Default::default(),
         });
         parse_apkindex(raw, "https://example.com", &mut idx);
         let dash = idx.get_latest("dash-binsh").unwrap();

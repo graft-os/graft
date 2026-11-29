@@ -50,9 +50,45 @@ pub fn map_debian_arch(arch: &str) -> &str {
     }
 }
 
-/// Fetches (or loads cached) Debian `Packages.gz` for `main`, `contrib`, `non-free`, and
-/// `non-free-firmware`, plus `<suite>-updates` and `<suite>-security` when applicable,
-/// verifying every index file against `InRelease`.
+/// One apt `dists/<suite>` (or flat `<suite>/`) source to load into an index.
+struct AptSuite<'a> {
+    /// Archive root that `Filename:` entries are relative to.
+    mirror: String,
+    suite: String,
+    cache_tag: String,
+    components: Vec<String>,
+    deb_arch: &'a str,
+    immutable: bool,
+    signature: SignaturePolicy,
+    /// Extra repositories add candidates; their absence of a component is not fatal.
+    optional_components: bool,
+}
+
+#[derive(Clone)]
+enum SignaturePolicy {
+    /// Distribution archive: use this keyring when available; unsigned is a warning unless
+    /// `GRAFT_REQUIRE_SIGNATURES=1`.
+    Archive { keyring: Option<std::path::PathBuf>, keyring_hint: &'static str },
+    /// Third-party repository with an explicit `key`: verification must succeed.
+    Required { key: std::path::PathBuf, repo: String },
+    /// Third-party repository without a `key`: TLS only (warned once per repo).
+    Unsigned { repo: String },
+}
+
+fn env_mirror(var: &str, default: &str) -> String {
+    std::env::var(var)
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn first_existing(paths: &[&str]) -> Option<std::path::PathBuf> {
+    paths.iter().map(std::path::PathBuf::from).find(|p| p.exists())
+}
+
+/// Fetches (or loads cached) the apt index of a Debian or Ubuntu domain, plus every extra
+/// `repos = [...]` apt repository attached to it, verifying index files against `InRelease`.
 pub fn load_debian_index(
     domain: &AbiDomain,
     cache_dir: &Path,
@@ -60,105 +96,266 @@ pub fn load_debian_index(
 ) -> Result<RegistryIndex, String> {
     let mut index = RegistryIndex::new(domain.clone());
     let deb_arch = map_debian_arch(&domain.arch);
-    let (suite, mirror) = suite_and_mirror(&domain.release);
     let safe_release = domain.release.replace(['/', '@', ':'], "_");
+    let mut suites: Vec<AptSuite> = Vec::new();
 
-    let is_snapshot = domain.release.contains('@');
-
-    load_debian_suite(
-        &mirror,
-        &suite,
-        &safe_release,
-        deb_arch,
-        cache_dir,
-        is_snapshot,
-        refresh,
-        &mut index,
-    )?;
-
-    // For live non-rolling suites (e.g. `trixie`, `bookworm`), also fold in `<suite>-updates`
-    // and `<suite>-security` so security patches and point-release fixes are automatically visible.
-    let is_rolling = matches!(suite.as_str(), "sid" | "unstable" | "experimental");
-    if !is_snapshot && !is_rolling {
-        let updates_suite = format!("{}-updates", suite);
-        let updates_tag = format!("{}-updates", safe_release);
-        if let Err(e) = load_debian_suite(
-            &mirror,
-            &updates_suite,
-            &updates_tag,
-            deb_arch,
-            cache_dir,
-            false,
-            refresh,
-            &mut index,
-        ) {
-            eprintln!("  [note] optional suite {} unavailable: {}", updates_suite, e);
+    if domain.provider == "ubuntu" {
+        // Ubuntu: amd64/i386 live on archive.ubuntu.com, every other port on ports.ubuntu.com.
+        let ports = !matches!(deb_arch, "amd64" | "i386");
+        let (main_default, sec_default) = if ports {
+            ("https://ports.ubuntu.com/ubuntu-ports", "https://ports.ubuntu.com/ubuntu-ports")
+        } else {
+            ("http://archive.ubuntu.com/ubuntu", "http://security.ubuntu.com/ubuntu")
+        };
+        let mirror = env_mirror("GRAFT_UBUNTU_MIRROR", main_default);
+        let sec_mirror = env_mirror("GRAFT_UBUNTU_SECURITY_MIRROR", sec_default);
+        let keyring = std::env::var("GRAFT_UBUNTU_KEYRING")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .or_else(|| first_existing(&["/usr/share/keyrings/ubuntu-archive-keyring.gpg"]));
+        let comps: Vec<String> = ["main", "restricted", "universe", "multiverse"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let sig = SignaturePolicy::Archive {
+            keyring,
+            keyring_hint: "GRAFT_UBUNTU_KEYRING",
+        };
+        let suite = domain.release.clone();
+        for (m, s, optional) in [
+            (mirror.clone(), suite.clone(), false),
+            (mirror.clone(), format!("{}-updates", suite), true),
+            (sec_mirror, format!("{}-security", suite), true),
+        ] {
+            suites.push(AptSuite {
+                cache_tag: format!("ubuntu-{}", s.replace(['/', '@', ':'], "_")),
+                mirror: m,
+                suite: s,
+                components: comps.clone(),
+                deb_arch,
+                immutable: false,
+                signature: sig.clone(),
+                optional_components: optional,
+            });
         }
-
-        let sec_suite = format!("{}-security", suite);
-        let sec_tag = format!("{}-security", safe_release);
-        let sec_mirror = default_debian_security_mirror();
-        if let Err(e) = load_debian_suite(
-            &sec_mirror,
-            &sec_suite,
-            &sec_tag,
+    } else {
+        let (suite, mirror) = suite_and_mirror(&domain.release);
+        let is_snapshot = domain.release.contains('@');
+        let keyring = std::env::var("GRAFT_DEBIAN_KEYRING")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                first_existing(&[
+                    "/usr/share/keyrings/debian-archive-keyring.gpg",
+                    "/usr/share/keyrings/debian-archive-keyring.pgp",
+                ])
+            });
+        let sig = SignaturePolicy::Archive {
+            keyring,
+            keyring_hint: "GRAFT_DEBIAN_KEYRING",
+        };
+        let comps: Vec<String> = ["main", "contrib", "non-free", "non-free-firmware"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        suites.push(AptSuite {
+            mirror: mirror.clone(),
+            suite: suite.clone(),
+            cache_tag: format!("debian-{}", safe_release),
+            components: comps.clone(),
             deb_arch,
-            cache_dir,
-            false,
-            refresh,
-            &mut index,
-        ) {
-            eprintln!("  [note] optional suite {} unavailable: {}", sec_suite, e);
+            immutable: is_snapshot,
+            signature: sig.clone(),
+            optional_components: false,
+        });
+        // For live non-rolling suites (e.g. `trixie`, `bookworm`), also fold in `<suite>-updates`
+        // and `<suite>-security` so security patches and point-release fixes are automatically visible.
+        let is_rolling = matches!(suite.as_str(), "sid" | "unstable" | "experimental");
+        if !is_snapshot && !is_rolling {
+            suites.push(AptSuite {
+                mirror: mirror.clone(),
+                suite: format!("{}-updates", suite),
+                cache_tag: format!("debian-{}-updates", safe_release),
+                components: comps.clone(),
+                deb_arch,
+                immutable: false,
+                signature: sig.clone(),
+                optional_components: true,
+            });
+            suites.push(AptSuite {
+                mirror: default_debian_security_mirror(),
+                suite: format!("{}-security", suite),
+                cache_tag: format!("debian-{}-security", safe_release),
+                components: comps,
+                deb_arch,
+                immutable: false,
+                signature: sig,
+                optional_components: true,
+            });
+        }
+    }
+
+    let base_count = suites.len();
+    for repo in domain.repos.iter() {
+        let signature = match &repo.key {
+            Some(k) => SignaturePolicy::Required {
+                key: std::path::PathBuf::from(k),
+                repo: repo.name.clone(),
+            },
+            None => SignaturePolicy::Unsigned {
+                repo: repo.name.clone(),
+            },
+        };
+        let url_tag: String = sha256_hex(repo.url.as_bytes())[..12].to_string();
+        suites.push(AptSuite {
+            mirror: repo.url.clone(),
+            suite: repo.suite.clone(),
+            cache_tag: format!(
+                "apt-{}-{}-{}",
+                repo.name,
+                url_tag,
+                repo.suite.replace(['/', '@', ':', '.'], "_")
+            ),
+            components: if repo.components.is_empty() {
+                vec!["main".to_string()]
+            } else {
+                repo.components.clone()
+            },
+            deb_arch,
+            immutable: false,
+            signature,
+            optional_components: true,
+        });
+    }
+
+    for (i, s) in suites.iter().enumerate() {
+        let result = load_debian_suite(s, cache_dir, refresh, &mut index);
+        match result {
+            Ok(()) => {}
+            // `-updates`/`-security` may legitimately be missing (fresh or EOL releases).
+            Err(e) if i > 0 && i < base_count => {
+                eprintln!("  [note] optional suite {} unavailable: {}", s.suite, e);
+            }
+            Err(e) if i >= base_count => {
+                return Err(format!(
+                    "extra apt repo '{}' ({} {}): {}",
+                    domain.repos[i - base_count].name,
+                    s.mirror,
+                    s.suite,
+                    e
+                ));
+            }
+            Err(e) => return Err(e),
         }
     }
 
     Ok(index)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn load_debian_suite(
-    mirror: &str,
-    suite: &str,
-    cache_tag: &str,
-    deb_arch: &str,
+/// Fetches `InRelease` (falling back to `Release` + `Release.gpg`), verifies its signature
+/// according to `policy`, and returns the verified text.
+fn fetch_release_file(
+    dist_base: &str,
     cache_dir: &Path,
+    cache_tag: &str,
     immutable: bool,
+    refresh: bool,
+    policy: &SignaturePolicy,
+) -> Result<Vec<u8>, String> {
+    let inrelease_cache = cache_dir
+        .join("indices")
+        .join(format!("{}-InRelease", cache_tag));
+    if cache_is_fresh(&inrelease_cache, immutable, refresh) {
+        return fs::read(&inrelease_cache)
+            .map_err(|e| format!("failed reading cached InRelease: {}", e));
+    }
+    let inrelease_url = format!("{}/InRelease", dist_base);
+    eprintln!("  [fetch] {}", inrelease_url);
+    match http_get_bytes(&inrelease_url) {
+        Ok(bytes) => {
+            verify_release_signature(&bytes, None, &inrelease_cache, policy)?;
+            write_cache_atomic(&inrelease_cache, &bytes)?;
+            Ok(bytes)
+        }
+        Err(e) if e.starts_with("HTTP 404") || e.starts_with("HTTP 403") => {
+            // Older/third-party repositories only publish `Release` + detached `Release.gpg`.
+            let release_url = format!("{}/Release", dist_base);
+            eprintln!("  [fetch] {}", release_url);
+            let bytes = http_get_bytes(&release_url)
+                .map_err(|e2| format!("neither InRelease ({}) nor Release ({}) available", e, e2))?;
+            let sig = http_get_bytes(&format!("{}/Release.gpg", dist_base)).ok();
+            if sig.is_none() && matches!(policy, SignaturePolicy::Required { .. }) {
+                return Err(format!(
+                    "{} is unsigned (no InRelease or Release.gpg) but a `key` was given",
+                    dist_base
+                ));
+            }
+            if let Some(sig) = &sig {
+                verify_release_signature(sig, Some(&bytes), &inrelease_cache, policy)?;
+            } else {
+                verify_release_signature(&bytes, None, &inrelease_cache, policy)?;
+            }
+            write_cache_atomic(&inrelease_cache, &bytes)?;
+            Ok(bytes)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn load_debian_suite(
+    s: &AptSuite,
+    cache_dir: &Path,
     refresh: bool,
     index: &mut RegistryIndex,
 ) -> Result<(), String> {
-    let inrelease_url = format!("{}/dists/{}/InRelease", mirror, suite);
-    let inrelease_cache = cache_dir
-        .join("indices")
-        .join(format!("debian-{}-InRelease", cache_tag));
-    let inrelease = if cache_is_fresh(&inrelease_cache, immutable, refresh) {
-        fs::read(&inrelease_cache).map_err(|e| format!("failed reading cached InRelease: {}", e))?
+    let flat = s.suite.ends_with('/') || s.suite == ".";
+    let dist_base = if flat {
+        format!("{}/{}", s.mirror, s.suite.trim_start_matches("./").trim_end_matches('/'))
+            .trim_end_matches('/')
+            .to_string()
     } else {
-        eprintln!("  [fetch] {}", inrelease_url);
-        let bytes = http_get_bytes(&inrelease_url)?;
-        verify_inrelease_signature(&bytes, &inrelease_cache)?;
-        write_cache_atomic(&inrelease_cache, &bytes)?;
-        bytes
+        format!("{}/dists/{}", s.mirror, s.suite)
     };
+    let inrelease = fetch_release_file(
+        &dist_base,
+        cache_dir,
+        &s.cache_tag,
+        s.immutable,
+        refresh,
+        &s.signature,
+    )?;
     let release_hashes = parse_inrelease_sha256(&String::from_utf8_lossy(&inrelease));
     if release_hashes.is_empty() {
-        return Err(format!("{} has no SHA256 section", inrelease_url));
+        return Err(format!("{}/InRelease has no SHA256 section", dist_base));
     }
+    let suite = s.suite.as_str();
+    let deb_arch = s.deb_arch;
+    let mirror = s.mirror.as_str();
+    let cache_tag = s.cache_tag.as_str();
+    let flat_components = vec![String::new()];
+    let components: &[String] = if flat { &flat_components } else { &s.components };
 
     let mut tasks = Vec::new();
-    for component in ["main", "contrib", "non-free", "non-free-firmware"] {
+    for component in components {
+        let component = component.as_str();
         // Prefer `.gz` (fast pure-Rust decode), fall back to `.xz` (used by Debian security/updates
         // suites) or uncompressed `Packages`.
+        let prefix = if flat {
+            String::new()
+        } else {
+            format!("{}/binary-{}/", component, deb_arch)
+        };
         let candidates = [
-            ("gz", format!("{}/binary-{}/Packages.gz", component, deb_arch)),
-            ("xz", format!("{}/binary-{}/Packages.xz", component, deb_arch)),
-            ("raw", format!("{}/binary-{}/Packages", component, deb_arch)),
+            ("gz", format!("{}Packages.gz", prefix)),
+            ("xz", format!("{}Packages.xz", prefix)),
+            ("raw", format!("{}Packages", prefix)),
         ];
         let found = candidates
             .iter()
             .find_map(|(ext, rel)| release_hashes.get(rel).map(|h| (*ext, rel.clone(), h.clone())));
 
         let Some((ext, rel_path, expected)) = found else {
-            if component == "main" {
+            if component == "main" && !s.optional_components {
                 return Err(format!(
                     "InRelease for {} does not list {}/binary-{}/Packages(.gz|.xz)",
                     suite, component, deb_arch
@@ -166,12 +363,23 @@ fn load_debian_suite(
             }
             continue;
         };
-        let url = format!("{}/dists/{}/{}", mirror, suite, rel_path);
+        let url = format!("{}/{}", dist_base, rel_path);
         let cache_file = cache_dir.join("indices").join(format!(
-            "debian-{}-{}-{}-Packages.{}",
-            cache_tag, component, deb_arch, ext
+            "{}-{}-{}-Packages.{}",
+            cache_tag,
+            if component.is_empty() { "flat" } else { component },
+            deb_arch,
+            ext
         ));
         tasks.push((component, ext, url, cache_file, expected));
+    }
+    if tasks.is_empty() {
+        return Err(format!(
+            "{} lists no Packages index for architecture {} in component(s) {}",
+            dist_base,
+            deb_arch,
+            components.join(", ")
+        ));
     }
 
     // Fetch, SHA256-verify, and decompress components in parallel, then parse deterministically.
@@ -287,58 +495,189 @@ pub fn parse_inrelease_sha256(text: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// Verifies the OpenPGP clearsignature of `InRelease` with `gpgv` against the Debian archive
-/// keyring (`$GRAFT_DEBIAN_KEYRING` or `/usr/share/keyrings/debian-archive-keyring.gpg`).
-/// Without gpgv/keyring the index is only protected by TLS; this is a warning by default and
-/// a hard error when `GRAFT_REQUIRE_SIGNATURES=1`.
-fn verify_inrelease_signature(bytes: &[u8], cache_path: &Path) -> Result<(), String> {
+/// Verifies an apt release file with `gpgv`: either a clearsigned `InRelease` (`data = None`)
+/// or a detached `Release.gpg` signature over `data`.
+///
+/// Distribution archives fall back to TLS-only (warned once) when `gpgv` or the archive keyring
+/// is missing, unless `GRAFT_REQUIRE_SIGNATURES=1`. A third-party repository with an explicit
+/// `key` must verify; one without a key is TLS-only and warned about.
+fn verify_release_signature(
+    sig_or_clearsigned: &[u8],
+    data: Option<&[u8]>,
+    cache_path: &Path,
+    policy: &SignaturePolicy,
+) -> Result<(), String> {
     let require = std::env::var("GRAFT_REQUIRE_SIGNATURES").map(|v| v == "1").unwrap_or(false);
-    let keyring = std::env::var("GRAFT_DEBIAN_KEYRING")
-        .ok()
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            [
-                "/usr/share/keyrings/debian-archive-keyring.gpg",
-                "/usr/share/keyrings/debian-archive-keyring.pgp",
-            ]
-            .iter()
-            .map(std::path::PathBuf::from)
-            .find(|p| p.exists())
-        });
     let gpgv = crate::runtime::find_host_binary("gpgv");
     let have_gpgv = gpgv.is_absolute() && gpgv.exists();
-    let Some(keyring) = keyring.filter(|_| have_gpgv) else {
-        let msg = "Debian InRelease signature NOT verified (need `gpgv` and the Debian archive \
-                   keyring; set GRAFT_DEBIAN_KEYRING). Index integrity relies on TLS only.";
-        if require {
-            return Err(format!("{} (GRAFT_REQUIRE_SIGNATURES=1)", msg));
+    let (keyring, label) = match policy {
+        SignaturePolicy::Archive { keyring, keyring_hint } => {
+            let Some(k) = keyring.clone().filter(|_| have_gpgv) else {
+                let msg = format!(
+                    "apt InRelease signature NOT verified (need `gpgv` and the archive keyring; \
+                     set {}). Index integrity relies on TLS only.",
+                    keyring_hint
+                );
+                if require {
+                    return Err(format!("{} (GRAFT_REQUIRE_SIGNATURES=1)", msg));
+                }
+                if !WARNED_UNVERIFIED_INRELEASE.swap(true, Ordering::Relaxed) {
+                    eprintln!("  [warn] {}", msg);
+                }
+                return Ok(());
+            };
+            (k, "archive".to_string())
         }
-        if !WARNED_UNVERIFIED_INRELEASE.swap(true, Ordering::Relaxed) {
+        SignaturePolicy::Unsigned { repo } => {
+            let msg = format!(
+                "extra apt repo '{}' has no `key`: its index is trusted on TLS only \
+                 (add `key = ./repo-key.asc` to verify it)",
+                repo
+            );
+            if require {
+                return Err(format!("{} (GRAFT_REQUIRE_SIGNATURES=1)", msg));
+            }
             eprintln!("  [warn] {}", msg);
+            return Ok(());
         }
-        return Ok(());
+        SignaturePolicy::Required { key, repo } => {
+            if !have_gpgv {
+                return Err(format!(
+                    "extra apt repo '{}' sets `key` but `gpgv` is not installed on the host",
+                    repo
+                ));
+            }
+            (dearmor_keyring(key, cache_path)?, format!("repo '{}'", repo))
+        }
     };
     let tmp = cache_path.with_extension("unverified");
     if let Some(parent) = tmp.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    fs::write(&tmp, bytes).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
-    let status = std::process::Command::new(&gpgv)
-        .arg("--keyring")
-        .arg(&keyring)
-        .arg(&tmp)
+    let mut cmd = std::process::Command::new(&gpgv);
+    cmd.arg("--keyring").arg(&keyring);
+    let tmp_data = cache_path.with_extension("unverified-data");
+    fs::write(&tmp, sig_or_clearsigned).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    cmd.arg(&tmp);
+    if let Some(d) = data {
+        fs::write(&tmp_data, d).map_err(|e| format!("write {}: {}", tmp_data.display(), e))?;
+        cmd.arg(&tmp_data);
+    }
+    let status = cmd
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
     let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(&tmp_data);
     match status {
         Ok(s) if s.success() => {
-            eprintln!("  [ok] InRelease signature verified with {}", keyring.display());
+            eprintln!("  [ok] {} release signature verified with {}", label, keyring.display());
             Ok(())
         }
-        Ok(_) => Err("Debian InRelease OpenPGP signature verification FAILED".to_string()),
+        Ok(_) => Err(format!("{} apt release OpenPGP signature verification FAILED", label)),
         Err(e) => Err(format!("failed running gpgv: {}", e)),
     }
+}
+
+/// `gpgv --keyring` needs binary OpenPGP packets; an ASCII-armored `.asc` key (what vendors
+/// usually publish) is converted into a cached binary copy next to the index cache.
+fn dearmor_keyring(key: &Path, cache_path: &Path) -> Result<std::path::PathBuf, String> {
+    let bytes = fs::read(key).map_err(|e| format!("failed reading key {}: {}", key.display(), e))?;
+    let text = String::from_utf8_lossy(&bytes);
+    if !text.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
+        return Ok(key.to_path_buf());
+    }
+    let bin = dearmor(&text).ok_or_else(|| format!("malformed ASCII-armored key {}", key.display()))?;
+    let dir = cache_path
+        .parent()
+        .map(|p| p.join("keys"))
+        .unwrap_or_else(|| std::path::PathBuf::from("keys"));
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {}", dir.display(), e))?;
+    let out = dir.join(format!("{}.gpg", &sha256_hex(&bin)[..16]));
+    if !out.exists() {
+        write_cache_atomic(&out, &bin)?;
+    }
+    Ok(out)
+}
+
+/// Decodes the base64 body of every ASCII-armored block in `text` (RFC 4880 §6.2),
+/// ignoring armor headers and the `=XXXX` CRC line.
+pub fn dearmor(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    let mut in_body = false;
+    let mut b64 = String::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.starts_with("-----BEGIN PGP") {
+            in_block = true;
+            in_body = false;
+            b64.clear();
+            continue;
+        }
+        if line.starts_with("-----END PGP") {
+            if !in_block {
+                return None;
+            }
+            out.extend(base64_decode(&b64)?);
+            in_block = false;
+            continue;
+        }
+        if !in_block {
+            continue;
+        }
+        if !in_body {
+            // Armor headers (`Version: ...`) end at the first blank line. Some keys have none.
+            if line.is_empty() {
+                in_body = true;
+                continue;
+            }
+            if line.contains(": ") {
+                continue;
+            }
+            in_body = true;
+        }
+        if line.starts_with('=') && line.len() == 5 {
+            continue;
+        }
+        b64.push_str(line.trim());
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Standard (RFC 4648) base64 decoding; whitespace is ignored, padding ends the input.
+pub fn base64_decode_str(s: &str) -> Option<Vec<u8>> {
+    base64_decode(s)
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return None,
+        } as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// Parses RFC822-style Debian `Packages` stanzas into `RegistryIndex`.
@@ -510,5 +849,15 @@ mod tests {
         assert_eq!(suite, "trixie");
         assert!(mirror.ends_with("/archive/debian/20251101T000000Z"));
         assert_eq!(suite_and_mirror("trixie").0, "trixie");
+    }
+
+    #[test]
+    fn dearmor_decodes_armored_keys() {
+        // "hello world" base64 with an armor header, blank line and CRC line.
+        let armored = "-----BEGIN PGP PUBLIC KEY BLOCK-----\nComment: test\n\naGVsbG8g\nd29ybGQ=\n=abcd\n-----END PGP PUBLIC KEY BLOCK-----\n";
+        assert_eq!(dearmor(armored).unwrap(), b"hello world");
+        let no_header = "-----BEGIN PGP PUBLIC KEY BLOCK-----\naGk=\n-----END PGP PUBLIC KEY BLOCK-----";
+        assert_eq!(dearmor(no_header).unwrap(), b"hi");
+        assert!(dearmor("not armored").is_none());
     }
 }

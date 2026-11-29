@@ -1,0 +1,27 @@
+-- Third-party package repositories layered onto a distribution registry.
+--
+-- apt (Debian/Ubuntu): `key` is the vendor's OpenPGP key; with it, the repository's
+-- InRelease (or Release + Release.gpg) must verify, otherwise graft refuses the index.
+--   graft develop examples/extra_repos.graft -c docker --version
+import debian from registry.debian {
+  release = "trixie",
+  repos = [
+    {
+      name = "docker",
+      url = "https://download.docker.com/linux/debian",
+      suite = "trixie",
+      components = ["stable"],
+      key = ./keys/docker.asc,
+    },
+  ],
+}
+
+-- pacman (Arch-family): `url` is a pacman.conf Server template; earlier repos win.
+import arch from registry.arch {
+  repos = [{ name = "chaotic-aur", url = "https://cdn-mirror.chaotic.cx/$repo/$arch" }],
+}
+
+-- Packages from the extra repo compose with the base distribution's (same ABI domain).
+let default = shell {
+  env = compose debian.{ bash, coreutils, docker-ce-cli },
+}

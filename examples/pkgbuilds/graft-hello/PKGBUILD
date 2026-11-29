@@ -1,0 +1,15 @@
+# Minimal recipe showing `pkgbuild { ... }`: no downloads, packages one script.
+pkgname=graft-hello
+pkgver=1.0
+pkgrel=1
+pkgdesc="Tiny PKGBUILD example built by graft with makepkg"
+arch=('any')
+license=('Apache-2.0')
+depends=('bash')
+
+package() {
+  install -Dm755 /dev/stdin "$pkgdir/usr/bin/graft-hello" <<'SCRIPT'
+#!/bin/bash
+echo "hello from a PKGBUILD built by graft (bash ${BASH_VERSION})"
+SCRIPT
+}

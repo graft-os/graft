@@ -38,6 +38,26 @@ pub enum StoreAction {
 }
 
 #[derive(Subcommand)]
+pub enum PkgbuildAction {
+    /// Vendor a PKGBUILD recipe from the AUR (`aur:<name>`) or Arch's packaging repos (`arch:<name>`)
+    Fetch {
+        /// `aur:<name>` or `arch:<name>`
+        source: String,
+        /// Destination directory (default: `./pkgbuilds/<name>`)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Pin a specific git commit of the recipe repository
+        #[arg(long)]
+        rev: Option<String>,
+        /// Replace an existing vendored recipe
+        #[arg(long)]
+        force: bool,
+    },
+    /// List vendored recipes under a directory (default: `./pkgbuilds`) with their dependencies
+    List { dir: Option<PathBuf> },
+}
+
+#[derive(Subcommand)]
 pub enum Commands {
     /// Type-check one or more .graft files (defaults to `./graft.graft`; catches ABI domain mismatches statically!)
     Check {
@@ -284,6 +304,11 @@ pub enum Commands {
         #[arg(long = "keep-generations")]
         keep_generations: Option<usize>,
     },
+    /// Vendor and inspect Arch PKGBUILD recipes for `pkgbuild { src = ..., registry = arch }`
+    Pkgbuild {
+        #[command(subcommand)]
+        action: PkgbuildAction,
+    },
     /// Inspect the local Content-Addressed Store
     Store {
         /// Emit store statistics as machine-readable JSON
@@ -445,10 +470,11 @@ pub fn parse_registry_spec(spec: &str) -> Result<AbiDomain, String> {
         ));
     }
     let provider = parts[0];
-    if !matches!(provider, "debian" | "arch" | "alpine") {
+    if !graft::lang::types::SUPPORTED_PROVIDERS.contains(&provider) {
         return Err(format!(
-            "unsupported registry provider '{}' (supported: debian, arch, alpine)",
-            provider
+            "unsupported registry provider '{}' (supported: {})",
+            provider,
+            graft::lang::types::SUPPORTED_PROVIDERS.join(", ")
         ));
     }
     let release = parts
@@ -467,6 +493,7 @@ pub fn parse_registry_spec(spec: &str) -> Result<AbiDomain, String> {
         provider: provider.to_string(),
         release,
         arch,
+        repos: Default::default(),
     })
 }
 
@@ -498,7 +525,7 @@ pub fn parse_installable(
         if looks_like_registry {
             let parts: Vec<&str> = lhs.split(':').collect();
             let provider = parts[0];
-            if matches!(provider, "alpine" | "debian" | "arch") {
+            if graft::lang::types::SUPPORTED_PROVIDERS.contains(&provider) {
                 if target_flag.is_some() {
                     return Err(
                         "`--target` cannot be combined with a registry installable like `debian#jq`"
@@ -540,6 +567,7 @@ pub fn parse_installable(
                         provider: provider.to_string(),
                         release,
                         arch,
+                        repos: Default::default(),
                     },
                     packages,
                 });

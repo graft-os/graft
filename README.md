@@ -16,6 +16,7 @@ Nix proved that purely functional, declarative environments are the right founda
 **Graft** takes a different approach:
 - **Modern statically typed functional DSL.** Structural types, lazy self-referential open records (`self` / `super`), one unified deep-merge operator (`&`), local module imports, `match` pattern matching, data-last `|>` pipelines, dedented multiline `"""..."""` strings, first-class `cmd "..."` templates, string/list/record builtins (`map`, `filter`, `any`, `all`, `foldl`, `range`, `optionals`, `sort`, `reverse`, `head`, `tail`, `unique`, `flatten`, `contains`, `has`, `getOr`, `keys`, `values`, `fromEntries`, `mapValues`, `split`, `join`, `replace`, `trim`, `upper`, `lower`), call-site checking of unannotated lambdas (`map(\x -> x + 1, ["a"])` is a compile-time error), multi-error `graft check`, and Unison-style canonical AST hashing.
 - **Debian-first binary siphoning (no recompiling the world).** Pull prebuilt binaries from **Debian 13 (`trixie`)** (with automatic `-updates` & `-security` support, plus optional **Arch Linux** and **Alpine Linux** providers) into a kernel-enforced read-only, file-level deduplicated CAS store pinned by `graft.lock`.
+- **Borrow from every ecosystem, still without rebuilding it.** Third-party apt repositories (Docker, VS Code, NVIDIA, PPAs) and pacman repositories (Chaotic-AUR) layer onto a registry with `repos = [...]` (signature-verified with the vendor's key); **Ubuntu** and **CachyOS** (x86-64-v3/v4 optimized, over Arch) are first-class registries; **`registry.nix`** siphons signed prebuilt store paths from cache.nixos.org *without Nix installed*; and **`pkgbuild { ... }`** builds vendored AUR or official Arch `PKGBUILD`s with `makepkg` in a sandboxed toolchain resolved from their `.SRCINFO`.
 - **Compile-time ABI Domain Safety (`Pkg<Domain>`).** Mixing incompatible ecosystems (e.g., Debian `glibc` + Arch `glibc` or Alpine `musl`) in the same FHS environment (`compose [...]`) is rejected **at type-check time**. Wrapping foreign CLI tools with `isolate(...)` produces a domain-erased `App` shim so CLI tools run side-by-side with **zero `patchelf`** (for GPU/Mesa/GUI apps, stay within your primary ABI domain or build with your primary toolchain).
 
 📖 **Language reference:** [docs/language.md](docs/language.md) — syntax, types, records/`self`/`super`, every builtin, and tooling.
@@ -94,7 +95,26 @@ let default = build {
 }
 ```
 
-### 4. Data-last Pipelines (`|>`)
+### 4. Third-party repos, Nix, CachyOS and PKGBUILDs
+```ml
+import debian  from registry.debian {
+  repos = [{ name = "docker", url = "https://download.docker.com/linux/debian",
+             suite = "trixie", components = ["stable"], key = ./keys/docker.asc }],
+}
+import nix     from registry.nix { release = "nixos-unstable" }
+import cachyos from registry.cachyos { release = "v3" }
+import arch    from registry.arch {}
+
+let default = shell {
+  env = compose debian.{ bash, coreutils, docker-ce-cli },   -- Debian + Docker's apt repo
+  tools = [ isolate nix.ripgrep, isolate cachyos.fastfetch ], -- Nix + CachyOS binaries
+}
+
+-- `graft pkgbuild fetch aur:yay-bin` vendors the recipe into ./pkgbuilds/yay-bin
+let yay = pkgbuild { src = ./pkgbuilds/yay-bin, registry = arch, main = "yay" }
+```
+
+### 5. Data-last Pipelines (`|>`)
 ```ml
 -- `x |> f(a)` is `f(a, x)`: it type-checks and hashes exactly like the nested call
 let tools = ["jq", "curl", "git", "bat"]
@@ -177,6 +197,15 @@ cargo run -- self-install
 # Or build & install graft from its self-hosting recipe:
 # graft install graft.graft
 
+# 9b. Other ecosystems: Nix binary cache, CachyOS, Ubuntu, extra repos, PKGBUILDs
+cargo run -- run nix#jq -- --version            # cache.nixos.org, no Nix required
+cargo run -- info nix#ripgrep
+cargo run -- run cachyos:v3#fastfetch
+cargo run -- develop examples/nix_and_cachyos.graft -c sh -c 'rg --version; fastfetch --version'
+cargo run -- develop examples/extra_repos.graft -c docker --version
+cargo run -- pkgbuild fetch aur:yay-bin          # vendor ./pkgbuilds/yay-bin (review it!)
+cargo run -- build examples/pkgbuild.graft && cargo run -- run examples/pkgbuild.graft
+
 # 10. Lock, CI-check & replay offline (supports full Build DAGs too!)
 cargo run -- lock examples/devshell.graft -o graft.lock
 cargo run -- lock examples/devshell.graft --check -o graft.lock
@@ -194,7 +223,8 @@ cargo run -- store clean-cache
 
 - **Kernel-Immutable CAS**: all files in `objects/` are stored read-only (`0444`/`0555`), so hardlinked rootfs trees can never be mutated in place. `graft store verify [--repair]` re-hashes all blobs and evicts anything corrupted.
 - **Verified Debian indices**: Debian `InRelease` → `Packages.gz`/`Packages.xz` SHA256 chains are always verified across `trixie`, `trixie-updates`, and `trixie-security`; OpenPGP signatures are verified with `gpgv` when `GRAFT_DEBIAN_KEYRING` (or the system Debian keyring) is available (`GRAFT_REQUIRE_SIGNATURES=1` makes it mandatory).
-- **Offline & Mirror Controls**: set `GRAFT_OFFLINE=1` to forbid all network calls and use local caches/locks exclusively; override mirrors via `GRAFT_DEBIAN_MIRROR`, `GRAFT_DEBIAN_SECURITY_MIRROR`, `GRAFT_ARCH_MIRROR`, or `GRAFT_ALPINE_MIRROR` (and index cache TTL via `GRAFT_INDEX_TTL_SECS`).
+- **Offline & Mirror Controls**: set `GRAFT_OFFLINE=1` to forbid all network calls and use local caches/locks exclusively; override mirrors via `GRAFT_DEBIAN_MIRROR`, `GRAFT_DEBIAN_SECURITY_MIRROR`, `GRAFT_UBUNTU_MIRROR`, `GRAFT_UBUNTU_SECURITY_MIRROR`, `GRAFT_ARCH_MIRROR`, `GRAFT_CACHYOS_MIRROR`, `GRAFT_ALPINE_MIRROR`, or `GRAFT_NIX_CACHE` (and index cache TTL via `GRAFT_INDEX_TTL_SECS`).
+- **Verified third-party and Nix sources**: an extra apt repo with a `key` must pass `gpgv` (InRelease, or Release + Release.gpg); every Nix narinfo must carry a valid ed25519 signature from a trusted key (`GRAFT_NIX_PUBLIC_KEYS`, default cache.nixos.org's) and each NAR is checked against the signed `NarHash`.
 - **Pinned snapshots**: `registry.debian { release = "trixie@20251101T000000Z" }` resolves against `snapshot.debian.org`, so `graft.lock` URLs never disappear after point releases.
 - **Constraint-aware backtracking solver**: dpkg version ordering, version intersection/re-selection, OR-dependency backtracking on transitive conflicts, versioned `Provides`, bidirectional concrete & virtual `Conflicts`/`Breaks`, and optional `Recommends`.
 - **Hermetic sandboxes**: builds disable network by default (`network = true` opts in with `/etc/resolv.conf` bound and a separate cache namespace); both `bwrap` and `unshare` mount the rootfs read-only with isolated `tmpfs` `/tmp` & `/dev` and bind `$PWD` at `/work`.

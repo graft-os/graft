@@ -5,7 +5,7 @@ use clap::Parser as ClapParser;
 use cli::{
     CheckFormat,
     default_shell_pkg_for, parse_backend, parse_env_overrides, parse_installable, Cli, Commands,
-    HomeAction, InstallableRef, ProfileAction, StoreAction,
+    HomeAction, InstallableRef, PkgbuildAction, ProfileAction, StoreAction,
 };
 use graft::builder;
 use graft::home::HomeManager;
@@ -733,6 +733,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Pkgbuild { action } => run_pkgbuild_command(action),
         Commands::Store {
             action: Some(StoreAction::Verify { repair }),
             ..
@@ -2312,6 +2313,69 @@ fn resolve_and_fetch_env_opts(
     })
 }
 
+fn run_pkgbuild_command(action: PkgbuildAction) -> Result<ExitCode, String> {
+    use graft::registry::pkgbuild::{dep_names, fetch_recipe, list_recipes, RecipeSource};
+    let carch = graft::lang::types::default_arch();
+    match action {
+        PkgbuildAction::Fetch {
+            source,
+            output,
+            rev,
+            force,
+        } => {
+            let src = RecipeSource::parse(&source)?;
+            let dest = output.unwrap_or_else(|| PathBuf::from("pkgbuilds").join(src.name()));
+            let info = fetch_recipe(&src, rev.as_deref(), &dest, force, carch)?;
+            println!(
+                "Vendored {} {} into {}",
+                info.pkgbase,
+                info.full_version(),
+                dest.display()
+            );
+            println!("  depends     : {}", dep_names(&info.depends).join(", "));
+            println!("  makedepends : {}", dep_names(&info.makedepends).join(", "));
+            println!();
+            println!("Review {} before building: PKGBUILDs are shell scripts run by makepkg.", dest.join("PKGBUILD").display());
+            println!("Then add to your .graft file:");
+            println!();
+            println!("  import arch from registry.arch {{}}");
+            println!(
+                "  let {} = pkgbuild {{ src = ./{}, registry = arch }}",
+                info.pkgnames[0].replace(['-', '.', '+', '@'], "_"),
+                dest.display()
+            );
+            if matches!(src, RecipeSource::Aur(_)) {
+                println!();
+                println!("AUR dependencies are not in the Arch repos: vendor them as recipes too, or drop them with `exclude = [...]`.");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        PkgbuildAction::List { dir } => {
+            let root = dir.unwrap_or_else(|| PathBuf::from("pkgbuilds"));
+            let recipes = list_recipes(&root, carch);
+            if recipes.is_empty() {
+                println!("No vendored recipes under {}", root.display());
+            }
+            for (name, r) in recipes {
+                match r {
+                    Ok(i) => println!(
+                        "  {:<28} {:<20} deps: {}",
+                        name,
+                        i.full_version(),
+                        dep_names(&i.depends)
+                            .into_iter()
+                            .chain(dep_names(&i.makedepends))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    Err(e) => println!("  {:<28} ! {}", name, e),
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
 fn run_repl(file: Option<PathBuf>) -> Result<ExitCode, String> {
     use graft::lang::repl::{Outcome, Session};
     use std::io::{BufRead, IsTerminal, Write};
@@ -2578,6 +2642,7 @@ p:cmd:jq=1.7.1-r0
             provider: "alpine".into(),
             release: "3.21".into(),
             arch: "x86_64".into(),
+            repos: Default::default(),
         };
         let mut idx = registry::RegistryIndex::new(domain);
         registry::alpine::parse_apkindex(fake_index, "https://example.com", &mut idx);
@@ -2611,6 +2676,7 @@ Description: Pattern scanning and text processing language
             provider: "debian".into(),
             release: "bookworm".into(),
             arch: "x86_64".into(),
+            repos: Default::default(),
         };
         let mut idx = registry::RegistryIndex::new(domain);
         registry::debian::parse_debian_packages(fake_deb, "https://deb.debian.org/debian", &mut idx);
@@ -2753,6 +2819,7 @@ oniguruma
                     provider: "debian".into(),
                     release: "trixie".into(),
                     arch: default_arch().into(),
+                    repos: Default::default(),
                 },
                 packages: vec!["jq".into()],
             }
@@ -2767,6 +2834,7 @@ oniguruma
                     provider: "alpine".into(),
                     release: "3.21".into(),
                     arch: default_arch().into(),
+                    repos: Default::default(),
                 },
                 packages: vec!["jq".into()],
             }
@@ -2780,6 +2848,7 @@ oniguruma
                     provider: "debian".into(),
                     release: "trixie".into(),
                     arch: "aarch64".into(),
+                    repos: Default::default(),
                 },
                 packages: vec!["mawk".into(), "jq".into()],
             }
@@ -2793,6 +2862,7 @@ oniguruma
                     provider: "arch".into(),
                     release: "latest".into(),
                     arch: default_arch().into(),
+                    repos: Default::default(),
                 },
                 packages: vec!["ripgrep".into()],
             }
