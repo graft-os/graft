@@ -269,6 +269,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<StoreAction>,
     },
+    /// Generate shell completion scripts for bash, zsh, or fish
+    Completions {
+        /// Target shell (`bash`, `zsh`, or `fish`)
+        shell: String,
+    },
     /// Internal entrypoint used by `isolate(...)` shim wrappers
     #[command(name = "__exec-rootfs", hide = true)]
     ExecRootfs {

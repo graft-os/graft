@@ -609,3 +609,93 @@ pub fn run_tree(
     }
     Ok(())
 }
+
+pub fn render_completions(shell: &str) -> Result<String, String> {
+    match shell.to_ascii_lowercase().as_str() {
+        "bash" => Ok(r#"_graft_completions() {
+    local cur prev words cword
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local cmds="check eval lock develop run shell build install upgrade remove search info doctor init tree self-install profile home gc store completions"
+    if [ "$COMP_CWORD" -eq 1 ]; then
+        COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
+        return 0
+    fi
+    case "${COMP_WORDS[1]}" in
+        profile)
+            COMPREPLY=( $(compgen -W "list upgrade remove diff prune rollback" -- "$cur") )
+            ;;
+        home)
+            COMPREPLY=( $(compgen -W "switch generations rollback diff prune" -- "$cur") )
+            ;;
+        store)
+            COMPREPLY=( $(compgen -W "verify clean-cache --json" -- "$cur") )
+            ;;
+        completions)
+            COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
+            ;;
+        *)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            ;;
+    esac
+}
+complete -F _graft_completions graft
+"#
+        .to_string()),
+        "zsh" => Ok(r#"#compdef graft
+
+_graft() {
+  local -a commands
+  commands=(
+    'check:Type-check one or more .graft files'
+    'eval:Evaluate a .graft file'
+    'lock:Resolve and write graft.lock'
+    'develop:Enter an interactive development shell'
+    'run:Run a Build, App, Pkg, or command'
+    'shell:Alias for graft develop'
+    'build:Execute a declarative build recipe'
+    'install:Install a package or build into ~/.graft/profile/bin'
+    'upgrade:Upgrade installed profile packages'
+    'remove:Remove an installed profile package'
+    'search:Search upstream distro registries'
+    'info:Show metadata and closure size for a registry package'
+    'doctor:Check local Graft environment health'
+    'init:Scaffold a Debian Trixie graft.graft template'
+    'tree:Inspect dependency closure without downloading'
+    'self-install:Install graft itself into ~/.graft/profile/bin'
+    'profile:Manage atomic profile generations'
+    'home:Manage declarative home generations'
+    'gc:Garbage-collect unreferenced CAS objects'
+    'store:Inspect or verify the local CAS store'
+    'completions:Generate shell completion scripts'
+  )
+  if (( CURRENT == 2 )); then
+    _describe 'command' commands
+    return
+  fi
+  case "$words[2]" in
+    profile) _values 'profile' list upgrade remove diff prune rollback ;;
+    home) _values 'home' switch generations rollback diff prune ;;
+    store) _values 'store' verify clean-cache ;;
+    completions) _values 'shell' bash zsh fish ;;
+    *) _files ;;
+  esac
+}
+
+compdef _graft graft
+"#
+        .to_string()),
+        "fish" => Ok(r#"set -l graft_cmds check eval lock develop run shell build install upgrade remove search info doctor init tree self-install profile home gc store completions
+complete -c graft -n "not __fish_seen_subcommand_from $graft_cmds" -a "$graft_cmds"
+complete -c graft -n "__fish_seen_subcommand_from profile" -a "list upgrade remove diff prune rollback"
+complete -c graft -n "__fish_seen_subcommand_from home" -a "switch generations rollback diff prune"
+complete -c graft -n "__fish_seen_subcommand_from store" -a "verify clean-cache"
+complete -c graft -n "__fish_seen_subcommand_from completions" -a "bash zsh fish"
+"#
+        .to_string()),
+        other => Err(format!(
+            "unsupported shell '{}' for completions (supported: bash, zsh, fish)",
+            other
+        )),
+    }
+}

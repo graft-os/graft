@@ -112,6 +112,15 @@ impl HomeManager {
         } else {
             self.gen_dir(next_id)
         };
+        struct DirGuard(Option<PathBuf>);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                if let Some(ref p) = self.0 {
+                    let _ = fs::remove_dir_all(p);
+                }
+            }
+        }
+        let mut gen_guard = DirGuard(Some(gen_dir.clone()));
         let bin_dir = gen_dir.join("bin");
         let files_dir = gen_dir.join("files");
         fs::create_dir_all(&bin_dir).map_err(|e| format!("mkdir home bin: {}", e))?;
@@ -271,8 +280,10 @@ impl HomeManager {
             fs::write(gen_dir.join("manifest.json"), json + "\n")
                 .map_err(|e| format!("write home manifest: {}", e))?;
             self.switch_atomic(next_id)?;
+            gen_guard.0 = None;
         } else {
             let _ = fs::remove_dir_all(&gen_dir);
+            gen_guard.0 = None;
         }
 
         Ok(HomeSwitchResult {

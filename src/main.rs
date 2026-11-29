@@ -17,7 +17,10 @@ use graft::runtime;
 use graft::runtime::IsolationBackend;
 use graft::store::lockfile::{LockedEnv, Lockfile};
 use graft::store::Store;
-use inspect::{collect_build_toolchains, run_doctor, run_info, run_init, run_search, run_tree};
+use inspect::{
+    collect_build_toolchains, render_completions, run_doctor, run_info, run_init, run_search,
+    run_tree,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -724,6 +727,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     stats.index_cache_bytes as f64 / (1024.0 * 1024.0)
                 );
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Completions { shell } => {
+            print!("{}", render_completions(&shell)?);
             Ok(ExitCode::SUCCESS)
         }
         Commands::ExecRootfs {

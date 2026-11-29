@@ -498,5 +498,21 @@ let default = home {{
     assert!(pr2.status.success(), "{}", String::from_utf8_lossy(&pr2.stderr));
     assert!(String::from_utf8_lossy(&pr2.stdout).contains("Pruned 1 home generation(s): [1]"));
 
+    // Verify `graft completions` for bash, zsh, fish and error on unknown shell
+    for sh in ["bash", "zsh", "fish"] {
+        let comp = Command::new(graft_bin())
+            .args(["completions", sh])
+            .output()
+            .unwrap();
+        assert!(comp.status.success(), "completions {} failed", sh);
+        let out = String::from_utf8_lossy(&comp.stdout);
+        assert!(out.contains("develop") && out.contains("upgrade"), "{}", out);
+    }
+    let bad_comp = Command::new(graft_bin())
+        .args(["completions", "tcsh"])
+        .output()
+        .unwrap();
+    assert!(!bad_comp.status.success());
+
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -124,6 +124,15 @@ impl ProfileManager {
             .map(|g| self.root.join(g.to_string()));
 
         let new_gen_dir = self.root.join(next_gen.to_string());
+        struct DirGuard(Option<PathBuf>);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                if let Some(ref p) = self.0 {
+                    let _ = fs::remove_dir_all(p);
+                }
+            }
+        }
+        let mut gen_guard = DirGuard(Some(new_gen_dir.clone()));
         let new_bin_dir = new_gen_dir.join("bin");
         fs::create_dir_all(&new_bin_dir).map_err(|e| format!("mkdir profile bin: {}", e))?;
 
@@ -201,6 +210,7 @@ impl ProfileManager {
             .map_err(|e| format!("write profile manifest: {}", e))?;
 
         self.switch_atomic(next_gen)?;
+        gen_guard.0 = None;
         Ok((next_gen, installed_bins))
     }
 
@@ -219,6 +229,15 @@ impl ProfileManager {
             .map(|g| self.root.join(g.to_string()));
 
         let new_gen_dir = self.root.join(next_gen.to_string());
+        struct DirGuard(Option<PathBuf>);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                if let Some(ref p) = self.0 {
+                    let _ = fs::remove_dir_all(p);
+                }
+            }
+        }
+        let mut gen_guard = DirGuard(Some(new_gen_dir.clone()));
         let new_bin_dir = new_gen_dir.join("bin");
         fs::create_dir_all(&new_bin_dir).map_err(|e| format!("mkdir profile bin: {}", e))?;
 
@@ -252,6 +271,7 @@ impl ProfileManager {
             .map_err(|e| format!("write profile manifest: {}", e))?;
 
         self.switch_atomic(next_gen)?;
+        gen_guard.0 = None;
         Ok((next_gen, removed.bins))
     }
 
