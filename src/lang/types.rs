@@ -452,9 +452,10 @@ impl TypeChecker {
                     value,
                     span,
                 } => {
-                    let inferred = self.check_expr(value, None, None)?;
+                    let mut inferred = self.check_expr(value, None, None)?;
                     if let Some(annot) = ty {
                         let expected = self.resolve_type_expr(annot)?;
+                        inferred = self.check_against_fn_annotation(value, inferred, &expected)?;
                         if !is_assignable(&inferred, &expected) {
                             return Err(Diagnostic::new(
                                 DiagnosticKind::TypeError,
@@ -477,6 +478,27 @@ impl TypeChecker {
             }
         }
         Ok(())
+    }
+
+    /// `let f: fn(Int, Int) -> Int = \\a, b -> ...`: re-check an unannotated lambda's body
+    /// with the annotated parameter types, so the body is verified (and the binding gets the
+    /// declared type) instead of comparing `fn(Any, Any) -> ...` against the annotation.
+    fn check_against_fn_annotation(
+        &mut self,
+        value: &Expr,
+        inferred: Type,
+        expected: &Type,
+    ) -> Result<Type, Diagnostic> {
+        if let (Type::Fn(params, _), ExprKind::Lambda { params: lparams, .. }) =
+            (expected, &value.kind)
+        {
+            if params.len() == lparams.len() {
+                if let Some(ret) = self.specialize_fn_arg(value, params, value.span)? {
+                    return Ok(Type::Fn(params.clone(), Box::new(ret)));
+                }
+            }
+        }
+        Ok(inferred)
     }
 
     fn extract_domain(
@@ -788,9 +810,10 @@ impl TypeChecker {
                 value,
                 body,
             } => {
-                let vty = self.check_expr(value, self_ty, super_ty)?;
+                let mut vty = self.check_expr(value, self_ty, super_ty)?;
                 if let Some(annot) = ty {
                     let expected = self.resolve_type_expr(annot)?;
+                    vty = self.check_against_fn_annotation(value, vty, &expected)?;
                     if !is_assignable(&vty, &expected) {
                         return Err(Diagnostic::new(
                             DiagnosticKind::TypeError,
@@ -1952,6 +1975,12 @@ fn is_assignable(actual: &Type, expected: &Type) -> bool {
     }
     match (actual, expected) {
         (Type::List(a), Type::List(e)) => is_assignable(a, e),
+        // Parameters are contravariant, results covariant.
+        (Type::Fn(ap, ar), Type::Fn(ep, er)) => {
+            ap.len() == ep.len()
+                && ep.iter().zip(ap).all(|(e, a)| is_assignable(e, a))
+                && is_assignable(ar, er)
+        }
         (
             Type::Record { fields: af, .. },
             Type::Record {
@@ -2162,4 +2191,19 @@ let t = tail(pkgs)
         assert_eq!(types["ys"].to_string(), "List<List<Int>>");
         assert_eq!(types["zs"].to_string(), "List<Int>");
     }
+
+    #[test]
+    fn lambdas_are_checked_against_function_annotations() {
+        use crate::lang::check_only;
+        let types = check_only("let add: fn(Int, Int) -> Int = \\a, b -> a + b\nlet n = add(1, 2)").unwrap();
+        assert_eq!(types["add"].to_string(), "fn(Int, Int) -> Int");
+        let err = check_only("let f: fn(Int, Int) -> Int = \\a, b -> a ++ b").unwrap_err();
+        assert!(err.message.contains("cannot concatenate"), "{}", err.message);
+        let err = check_only("let f: fn(Int) -> String = \\a -> a + 1").unwrap_err();
+        assert!(err.message.contains("annotation expects fn(Int) -> String"), "{}", err.message);
+        let err = check_only("let w: fn(Int) -> Int = \\a -> a\nlet bad = w(\"s\")").unwrap_err();
+        assert!(err.message.contains("argument 1 has type String"), "{}", err.message);
+        assert!(check_only("let u = let g: fn(String) -> String = \\s -> upper s in g(\"x\")").is_ok());
+    }
 }
+

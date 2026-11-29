@@ -598,3 +598,28 @@ fn cli_check_emits_json_and_github_annotations() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Every ```ml block in docs/language.md must type-check and evaluate.
+#[test]
+fn language_reference_examples_evaluate() {
+    let doc = fs::read_to_string(manifest_dir().join("docs/language.md")).unwrap();
+    let dir = temp_dir("doc-examples");
+    fs::copy(manifest_dir().join("examples/common.graft"), dir.join("common.graft")).unwrap();
+    let mut count = 0;
+    for (i, block) in doc.split("```ml\n").skip(1).enumerate() {
+        let code = block.split("```").next().unwrap();
+        let file = dir.join(format!("block{}.graft", i));
+        fs::write(&file, code).unwrap();
+        let out = Command::new(graft_bin()).arg("eval").arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "docs/language.md block {} failed:\n{}\n{}",
+            i,
+            code,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        count += 1;
+    }
+    assert!(count >= 5, "expected the reference to contain examples");
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,166 @@
+# The Graft language
+
+Graft files (`*.graft`) are a statically typed, purely functional, lazily evaluated
+configuration language. A file is a sequence of top-level items; every `let` becomes a
+field of the file's module (what `import x from "./file.graft"` returns).
+
+```ml
+-- comments start with `--` (or `#`) and run to the end of the line
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
+import common from "./common.graft"
+
+let name = "demo"
+let default = shell { env = compose debian.{ bash, jq } }
+```
+
+Run `graft check file.graft` to type-check, `graft eval file.graft` to evaluate,
+`graft fmt file.graft` to format, and `graft repl` to experiment.
+
+## Values and types
+
+| Type | Literals / producers |
+| --- | --- |
+| `Int` | `42`, `-7` (64-bit; overflow is an error) |
+| `Bool` | `true`, `false` |
+| `String` | `"text ${expr}"`, multiline `"""..."""` (dedented, raw) |
+| `Path` | `./src`, `../data.json` (relative to the file) |
+| `Cmd` | `cmd "make -C ${src}"` — a command template that tracks referenced packages |
+| `List<T>` | `[1, 2, 3]` (elements must share a type) |
+| `{ a: T, .. }` | records `{ a = 1, b.c = 2 }` (`b.c = 2` is `b = { c = 2 }`) |
+| `fn(A, B) -> C` | `\x, y -> x + y`, `fn(x: Int) -> x * 2` |
+| `Pkg<Domain>` | `debian.jq`, `debian."libstdc++6"` |
+| `Env<Domain>` | `compose [debian.bash, debian.jq]`, `compose debian.{ bash, jq }` |
+| `App` | `isolate arch.neovim` (domain-erased shim; mixes freely) |
+| `Shell`, `Build`, `System`, `Home` | `shell { ... }`, `build { ... }`, `system { ... }`, `home { ... }` |
+
+Annotations are optional: `let port: Int = 8080`, `fn(name: String, n: Int) -> ...`.
+Unannotated lambdas are checked at every call site, so `map(\x -> x ++ "!", [1])` is a
+compile-time error.
+
+**ABI domains.** A package's type carries its registry (`debian:trixie:x86_64`). `compose`
+and `&` on environments reject mixing domains at type-check time; wrap foreign tools in
+`isolate` to run them side by side.
+
+## Expressions
+
+```ml
+let a = 1 + 2 * 3 - 4 / 2 % 3      -- Int arithmetic (`%` is Euclidean modulo)
+let b = "graft" ++ "-" ++ "os"     -- string / list concatenation
+let c = a >= 3 && !(b == "x") || false
+let d = if a > 3 then "big" else "small"
+let e = let x = 10 in x * x        -- local binding
+let f = match a {                  -- patterns: literals, `_`, or a name
+  0 -> "zero",
+  1 -> "one",
+  n -> "many: ${toString n}",
+}
+```
+
+**Calls.** `f(x, y)`, or juxtaposition with a single argument that starts on the same
+line: `toString 5`, `upper name`, `shell { ... }`, `compose [ ... ]`, `isolate arch.jq`.
+
+**Pipelines.** `x |> f(a)` is `f(a, x)` and `x |> f` is `f(x)`. They type-check and hash
+exactly like the nested call, and suit the data-last builtins:
+
+```ml
+let tools = ["jq", "curl", "git", "bat"]
+  |> filter(\t -> t != "bat")
+  |> map(\t -> upper t)
+  |> sort
+```
+
+## Records, `self`, `super` and `&`
+
+Records are lazy and open. Inside a record, `self` is the *final* record (after every
+override) and `super` is the record being overridden. `a & b` deep-merges `b` over `a`:
+
+```ml
+let base = {
+  name = "ripgrep",
+  version = "14.1.0",
+  tag = "${self.name}-${self.version}",
+  flags = ["--release"],
+}
+let next = base & {
+  version = "15.0.0",                 -- `tag` becomes "ripgrep-15.0.0"
+  flags = super.flags ++ ["--locked"],
+}
+```
+
+`r.field` reads a field (a typo is a compile error with a suggestion); `r.{ a, b }` is the
+list `[r.a, r.b]` — the idiom for `debian.{ bash, coreutils }`. Keys that are not
+identifiers are quoted: `{ "/etc/motd" = "hi" }`.
+
+## Builtins
+
+Lists:
+
+| Builtin | Meaning |
+| --- | --- |
+| `map(f, xs)` | apply `f` to each element |
+| `filter(p, xs)` | keep elements where `p` is true |
+| `any(p, xs)`, `all(p, xs)` | short-circuiting tests |
+| `foldl(f, init, xs)` | `f(f(init, x0), x1)...` |
+| `range(a, b)` | `[a, a+1, ..., b-1]` |
+| `len(xs)` | length of a list or string |
+| `head(xs)`, `tail(xs)` | first element / the rest (empty list is an error for `head`) |
+| `sort(xs)`, `reverse(xs)`, `unique(xs)` | `sort` works on `Int` or `String` lists |
+| `flatten(xss)` | concatenate a list of lists |
+| `contains(xs, x)` | membership (also substring for strings) |
+| `optionals(cond, xs)` | `xs` if `cond`, else `[]` |
+
+Records:
+
+| Builtin | Meaning |
+| --- | --- |
+| `keys(r)`, `values(r)` | field names / values, sorted by name |
+| `has(r, "f")` | whether a field exists |
+| `getOr(r, "f", default)` | field or a default |
+| `mapValues(f, r)` | `f(name, value)` for every field, same keys |
+| `fromEntries([{ name, value }])` | build a record from data (duplicate names are an error) |
+
+Strings:
+
+| Builtin | Meaning |
+| --- | --- |
+| `toString(x)` | render any value |
+| `split(sep, s)`, `join(sep, xs)` | |
+| `replace(from, to, s)`, `trim(s)` | |
+| `upper(s)`, `lower(s)` | |
+| `startsWith(prefix, s)`, `endsWith(suffix, s)` | |
+
+Other: `assert(cond, "message")` fails evaluation with the message when `cond` is false.
+
+Package-level builtins: `compose`, `isolate`, `shell`, `build`, `home` (graft) and `system`
+(GraftOS). See the [README](../README.md) and the `examples/` directory for their fields.
+
+## Generating configuration from data
+
+```ml
+let gettys = range(1, 4)
+  |> map(\n -> {
+    name = "getty-tty${toString n}",
+    value = { exec = cmd "agetty tty${toString n}", restart = "always" },
+  })
+  |> fromEntries
+
+let ports = { http = 80, https = 443 }
+let labels = ports |> mapValues(\name, port -> "${name}:${toString port}")
+```
+
+## Modules
+
+`import common from "./common.graft"` evaluates that file and binds its `let`s as a record
+(`common.cflagsFor("release")`). Import cycles are reported as errors.
+Registries are imported with `import <alias> from registry.<debian|arch|alpine> { release, arch }`;
+`release = "trixie@20251101T000000Z"` pins a Debian snapshot.
+
+## Tooling
+
+- `graft check [--format human|json|github] files...` — every type error, or every syntax
+  error, per file; `github` prints PR annotations.
+- `graft fmt [--check | --diff] files...` — comment-preserving formatter that verifies each
+  item still parses to the same AST; `graft fmt -` formats stdin.
+- `graft eval --hashes` — canonical AST hashes that ignore comments, layout and local
+  variable names.
+- `graft repl` — `:t expr`, `:env`, `:load file`, `:reset`, `:q`.

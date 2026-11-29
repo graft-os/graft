@@ -18,6 +18,8 @@ Nix proved that purely functional, declarative environments are the right founda
 - **Debian-first binary siphoning (no recompiling the world).** Pull prebuilt binaries from **Debian 13 (`trixie`)** (with automatic `-updates` & `-security` support, plus optional **Arch Linux** and **Alpine Linux** providers) into a kernel-enforced read-only, file-level deduplicated CAS store pinned by `graft.lock`.
 - **Compile-time ABI Domain Safety (`Pkg<Domain>`).** Mixing incompatible ecosystems (e.g., Debian `glibc` + Arch `glibc` or Alpine `musl`) in the same FHS environment (`compose [...]`) is rejected **at type-check time**. Wrapping foreign CLI tools with `isolate(...)` produces a domain-erased `App` shim so CLI tools run side-by-side with **zero `patchelf`** (for GPU/Mesa/GUI apps, stay within your primary ABI domain or build with your primary toolchain).
 
+📖 **Language reference:** [docs/language.md](docs/language.md) — syntax, types, records/`self`/`super`, every builtin, and tooling.
+
 ---
 
 ## Architecture
