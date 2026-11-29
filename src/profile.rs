@@ -1,4 +1,4 @@
-use crate::store::{sha256_hex, Store};
+use crate::store::{sha256_hex, Store, StoreLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -116,6 +116,7 @@ impl ProfileManager {
         src_bin_dir: &Path,
         roots: InstallRoots,
     ) -> Result<(u64, Vec<String>), String> {
+        let _lock = StoreLock::acquire(self.root.join(".profile.lock"))?;
         let mut manifest = self.load_current_manifest();
         let next_gen = self.next_gen_id();
         let prev_gen_dir = self
@@ -206,6 +207,7 @@ impl ProfileManager {
     /// Atomically remove an installed package from the active profile by creating a new
     /// generation without that package's binaries (previous generations remain for rollback).
     pub fn remove_package(&self, pkg_name: &str) -> Result<(u64, Vec<String>), String> {
+        let _lock = StoreLock::acquire(self.root.join(".profile.lock"))?;
         let mut manifest = self.load_current_manifest();
         let Some(removed) = manifest.installed.remove(pkg_name) else {
             return Err(format!("package '{}' is not installed in active profile", pkg_name));
@@ -375,6 +377,7 @@ impl ProfileManager {
     }
 
     pub fn rollback(&self, target: Option<u64>) -> Result<u64, String> {
+        let _lock = StoreLock::acquire(self.root.join(".profile.lock"))?;
         let gens = self.list_generations();
         let cur = self.current_generation().unwrap_or(0);
         let chosen = match target {
@@ -398,6 +401,11 @@ impl ProfileManager {
     /// Prunes old profile generations while ALWAYS keeping the active generation plus the
     /// newest `keep` generations (so `graft gc` can reclaim space from removed/upgraded packages).
     pub fn prune_generations(&self, keep: usize, dry_run: bool) -> Result<Vec<u64>, String> {
+        let _lock = if !dry_run {
+            Some(StoreLock::acquire(self.root.join(".profile.lock"))?)
+        } else {
+            None
+        };
         let gens = self.list_generations();
         let cur = self.current_generation();
         let mut keep_ids: BTreeSet<u64> = gens
@@ -526,6 +534,31 @@ mod tests {
         assert_eq!(rep2.removed_builds, 2);
         assert!(!store.root.join("builds/livebuild123").exists());
         assert!(!store.root.join("builds/depbuild456").exists());
+
+        // Verify StoreLock reclaims stale PID locks and serializes concurrent installs
+        let lock_file = pm.root.join(".profile.lock");
+        fs::write(&lock_file, "99999999\n").unwrap(); // non-existent PID
+        let bin_a = base.join("bin_a");
+        let bin_b = base.join("bin_b");
+        fs::create_dir_all(&bin_a).unwrap();
+        fs::create_dir_all(&bin_b).unwrap();
+        fs::write(bin_a.join("tool-a"), "#!/bin/sh\necho a\n").unwrap();
+        fs::write(bin_b.join("tool-b"), "#!/bin/sh\necho b\n").unwrap();
+        std::thread::scope(|s| {
+            let pm1 = &pm;
+            let pm2 = &pm;
+            let ba = &bin_a;
+            let bb = &bin_b;
+            let h1 = s.spawn(move || pm1.install_from_bin_dir("pkg-a", "hash-a", ba).unwrap());
+            let h2 = s.spawn(move || pm2.install_from_bin_dir("pkg-b", "hash-b", bb).unwrap());
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+        let final_m = pm.load_current_manifest();
+        assert!(final_m.installed.contains_key("pkg-a"));
+        assert!(final_m.installed.contains_key("pkg-b"));
+        assert!(pm.active_bin_dir().join("tool-a").exists());
+        assert!(pm.active_bin_dir().join("tool-b").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -3,7 +3,7 @@ use crate::lang::eval::{EnvSpec, HomeSpec};
 use crate::registry::{self, solver};
 use crate::runtime;
 use crate::store::lockfile::LockedEnv;
-use crate::store::{sha256_hex, Store};
+use crate::store::{sha256_hex, Store, StoreLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -101,6 +101,11 @@ impl HomeManager {
         base_dir: &Path,
         dry_run: bool,
     ) -> Result<HomeSwitchResult, String> {
+        let _lock = if !dry_run {
+            Some(StoreLock::acquire(self.root.join(".home.lock"))?)
+        } else {
+            None
+        };
         let next_id = self.next_gen_id();
         let gen_dir = if dry_run {
             self.root.join(format!(".dry-run-{}", std::process::id()))
@@ -279,6 +284,7 @@ impl HomeManager {
     }
 
     pub fn rollback(&self, target: Option<u64>) -> Result<u64, String> {
+        let _lock = StoreLock::acquire(self.root.join(".home.lock"))?;
         let gens = self.list_generations();
         let cur = self.current_generation().unwrap_or(0);
         let chosen = match target {
@@ -310,6 +316,11 @@ impl HomeManager {
     /// Prunes old home generations while ALWAYS preserving the active generation plus the
     /// newest `keep` generations so `graft gc` can reclaim unused builds and packages.
     pub fn prune_generations(&self, keep: usize, dry_run: bool) -> Result<Vec<u64>, String> {
+        let _lock = if !dry_run {
+            Some(StoreLock::acquire(self.root.join(".home.lock"))?)
+        } else {
+            None
+        };
         let gens = self.list_generations();
         let cur = self.current_generation();
         let mut keep_ids: BTreeSet<u64> = gens

@@ -35,6 +35,88 @@ fn next_tmp_tag() -> String {
 /// Packages unpacked by an older format are transparently re-fetched.
 pub const PACKAGE_FORMAT: u32 = 2;
 
+static LOCK_RECLAIM_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// RAII multi-process advisory lockfile using atomic `hard_link` (so the PID is always present
+/// before the lockfile appears) with automatic stale-PID recovery.
+pub struct StoreLock {
+    path: PathBuf,
+}
+
+impl StoreLock {
+    pub fn acquire(lock_path: PathBuf) -> Result<Self, String> {
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir lock dir: {}", e))?;
+        }
+        let pid = std::process::id();
+        let tmp_path = lock_path.with_extension(format!("lock-tmp-{}", next_tmp_tag()));
+        fs::write(&tmp_path, format!("{}\n", pid))
+            .map_err(|e| format!("failed staging lock {}: {}", tmp_path.display(), e))?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match fs::hard_link(&tmp_path, &lock_path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    {
+                        let _guard = LOCK_RECLAIM_GUARD
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if is_lock_stale(&lock_path) {
+                            let _ = fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(format!(
+                            "timed out waiting for store lock {} (another graft process is active)",
+                            lock_path.display()
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "failed acquiring lock {}: {}",
+                        lock_path.display(),
+                        e
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn is_lock_stale(path: &Path) -> bool {
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    let trimmed = content.trim();
+    if let Ok(pid) = trimmed.parse::<u32>() {
+        if pid == std::process::id() {
+            return false;
+        }
+        return Path::new("/proc").is_dir() && !Path::new(&format!("/proc/{}", pid)).exists();
+    }
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mt| mt.elapsed().ok())
+        .map(|age| age > std::time::Duration::from_secs(5))
+        .unwrap_or(false)
+}
+
 /// Names of per-package metadata entries that must never be linked into a rootfs.
 pub fn is_graft_metadata_name(name: &std::ffi::OsStr) -> bool {
     name.to_string_lossy().starts_with(".graft-")
@@ -1078,6 +1160,11 @@ impl Store {
         dry_run: bool,
     ) -> Result<GcReport, String> {
         use std::os::unix::fs::MetadataExt;
+        let _lock = if !dry_run {
+            Some(StoreLock::acquire(self.root.join(".gc.lock"))?)
+        } else {
+            None
+        };
         let mut report = GcReport::default();
 
         // 1. Remove unreferenced materialized FHS envs
@@ -1149,12 +1236,22 @@ impl Store {
             }
         }
         if !dry_run {
+            let stale_cutoff = std::time::Duration::from_secs(120);
             for sub in ["packages", "envs", "builds"] {
                 if let Ok(rd) = fs::read_dir(self.root.join(sub)) {
                     for entry in rd.flatten() {
                         let name = entry.file_name().to_string_lossy().to_string();
                         if name.starts_with(".tmp-") {
-                            remove_any(&entry.path());
+                            let is_stale = entry
+                                .metadata()
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|mt| mt.elapsed().ok())
+                                .map(|age| age > stale_cutoff)
+                                .unwrap_or(false);
+                            if is_stale {
+                                remove_any(&entry.path());
+                            }
                         }
                     }
                 }
