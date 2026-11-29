@@ -39,9 +39,26 @@ impl Parser {
         }
     }
 
+    /// The next token is a `let` / `import` at the beginning of a line (error recovery point).
+    fn at_item_start(&self) -> bool {
+        self.at_line_start() && matches!(self.peek().kind, TokenKind::Let | TokenKind::Import)
+    }
+
     /// The next token starts a new line (juxtaposed arguments must not).
     fn at_line_start(&self) -> bool {
         self.starts_line.get(self.pos).copied().unwrap_or(false)
+    }
+
+    /// Like [`Parser::parse_source`] but reports every syntax error (lex errors stay fatal).
+    pub fn parse_source_all(src: &str) -> Result<Program, Vec<Diagnostic>> {
+        let tokens = Lexer::new(src).tokenize().map_err(|d| vec![d])?;
+        let mut p = Self::from_tokens(tokens, src, 0);
+        let (program, diags) = p.parse_program_recovering();
+        if diags.is_empty() {
+            Ok(program)
+        } else {
+            Err(diags)
+        }
     }
 
     pub fn parse_source(src: &str) -> Result<Program, Diagnostic> {
@@ -70,7 +87,7 @@ impl Parser {
             let tok = p.peek().clone();
             return Err(Diagnostic::new(
                 DiagnosticKind::ParseError,
-                format!("unexpected trailing token {:?}", tok.kind),
+                format!("unexpected trailing token {}", tok.kind),
                 tok.span,
             ));
         }
@@ -153,7 +170,19 @@ impl Parser {
     }
 
     fn parse_program(&mut self) -> Result<Program, Diagnostic> {
+        let (program, mut diags) = self.parse_program_recovering();
+        if diags.is_empty() {
+            Ok(program)
+        } else {
+            Err(diags.remove(0))
+        }
+    }
+
+    /// Parses every top-level item; after a syntax error, skips to the next `let` /
+    /// `import` that begins a line and keeps going, so all errors are reported at once.
+    fn parse_program_recovering(&mut self) -> (Program, Vec<Diagnostic>) {
         let mut items = Vec::new();
+        let mut diags = Vec::new();
         while !self.is_eof() {
             // Skip optional semicolons between top-level items
             while matches!(self.peek().kind, TokenKind::Semicolon) {
@@ -164,36 +193,16 @@ impl Parser {
             }
             let first_tok = self.pos;
             let before = items.len();
-            match &self.peek().kind {
-                TokenKind::Import => items.push(self.parse_import()?),
-                TokenKind::Let => {
-                    // Distinguish top-level `let x = e` vs expression `let x = e in body`
-                    let saved = self.pos;
-                    let start = self.bump().span;
-                    let (name, _) = self.expect_ident("variable name")?;
-                    let ty = if matches!(self.peek().kind, TokenKind::Colon) {
-                        self.bump();
-                        Some(self.parse_type_expr()?)
-                    } else {
-                        None
-                    };
-                    self.expect(TokenKind::Eq, "'='")?;
-                    let value = self.parse_expr()?;
-                    if matches!(self.peek().kind, TokenKind::In) {
-                        // Backtrack and parse as expression
-                        self.pos = saved;
-                        items.push(Item::Expr(self.parse_expr()?));
-                    } else {
-                        let span = start.merge(value.span);
-                        items.push(Item::Let {
-                            name,
-                            ty,
-                            value,
-                            span,
-                        });
-                    }
+            if let Err(d) = self.parse_item(&mut items) {
+                diags.push(d);
+                items.truncate(before);
+                if self.pos == first_tok {
+                    self.bump();
                 }
-                _ => items.push(Item::Expr(self.parse_expr()?)),
+                while !self.is_eof() && !self.at_item_start() {
+                    self.bump();
+                }
+                continue;
             }
             if items.len() > before && self.pos > first_tok {
                 let start = self.tokens[first_tok].span.start;
@@ -201,7 +210,42 @@ impl Parser {
                 self.item_extents.push((start, end));
             }
         }
-        Ok(Program { items })
+        (Program { items }, diags)
+    }
+
+    fn parse_item(&mut self, items: &mut Vec<Item>) -> Result<(), Diagnostic> {
+        match &self.peek().kind {
+            TokenKind::Import => items.push(self.parse_import()?),
+            TokenKind::Let => {
+                // Distinguish top-level `let x = e` vs expression `let x = e in body`
+                let saved = self.pos;
+                let start = self.bump().span;
+                let (name, _) = self.expect_ident("variable name")?;
+                let ty = if matches!(self.peek().kind, TokenKind::Colon) {
+                    self.bump();
+                    Some(self.parse_type_expr()?)
+                } else {
+                    None
+                };
+                self.expect(TokenKind::Eq, "'='")?;
+                let value = self.parse_expr()?;
+                if matches!(self.peek().kind, TokenKind::In) {
+                    // Backtrack and parse as expression
+                    self.pos = saved;
+                    items.push(Item::Expr(self.parse_expr()?));
+                } else {
+                    let span = start.merge(value.span);
+                    items.push(Item::Let {
+                        name,
+                        ty,
+                        value,
+                        span,
+                    });
+                }
+            }
+            _ => items.push(Item::Expr(self.parse_expr()?)),
+        }
+        Ok(())
     }
 
     /// `import alpine from registry.alpine { release = "3.21", arch = "x86_64" }`
@@ -927,7 +971,7 @@ impl Parser {
             }
             other => Err(Diagnostic::new(
                 DiagnosticKind::ParseError,
-                format!("unexpected token {:?}", other),
+                format!("expected an expression, found {}", other),
                 tok.span,
             )),
         }
@@ -1069,5 +1113,17 @@ mod tests {
         assert_eq!(p.items.len(), 2);
         // Multi-line arguments that *start* on the callee's line still work.
         assert!(Parser::parse_source("let s = shell {\n  vars = {},\n}").is_ok());
+    }
+
+    #[test]
+    fn recovers_to_report_every_syntax_error() {
+        let src = "let a = [\n  1\n  2\n]\nlet ok = 3\nlet r = {\n  x = 1\n  y = 2\n}\nlet b = (1 +\nlet c = 4\n";
+        let errs = Parser::parse_source_all(src).unwrap_err();
+        let lines: Vec<usize> = errs.iter().map(|d| src[..d.span.start].matches('\n').count() + 1).collect();
+        assert_eq!(lines, vec![3, 8, 11], "{:?}", errs);
+        assert_eq!(errs[2].message, "expected an expression, found 'let'");
+        // The first error is still what parse_source reports.
+        assert_eq!(Parser::parse_source(src).unwrap_err().message, errs[0].message);
+        assert!(Parser::parse_source_all("let a = 1\nlet b = a").is_ok());
     }
 }

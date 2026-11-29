@@ -197,7 +197,7 @@ impl Session {
 /// True when a parse error is caused by the input ending early (open bracket/string).
 fn is_incomplete(d: &Diagnostic, input: &str) -> bool {
     let at_end = d.span.start >= input.trim_end().len();
-    at_end || d.message.contains("Eof") || d.message.contains("unterminated")
+    at_end || d.message.contains("end of file") || d.message.contains("unterminated")
 }
 
 #[cfg(test)]
