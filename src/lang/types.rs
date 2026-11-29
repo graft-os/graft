@@ -148,6 +148,8 @@ impl TypeChecker {
         env.insert("any".to_string(), Type::Any);
         env.insert("all".to_string(), Type::Any);
         env.insert("values".to_string(), Type::Any);
+        env.insert("fromEntries".to_string(), Type::Any);
+        env.insert("mapValues".to_string(), Type::Any);
         env.insert("contains".to_string(), Type::Any);
         env.insert("len".to_string(), Type::Any);
         env.insert("keys".to_string(), Type::Any);
@@ -1646,6 +1648,98 @@ impl TypeChecker {
                             DiagnosticKind::TypeError,
                             format!("keys expects a Record, found {}", other),
                             args[0].span,
+                        )),
+                    };
+                }
+                "fromEntries" => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "fromEntries expects 1 argument: (list of { name, value })",
+                            span,
+                        ));
+                    }
+                    let lty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    let entry_ok = |t: &Type| match t {
+                        Type::Record { fields, .. } => {
+                            matches!(fields.get("name"), Some(Type::Str | Type::Any))
+                                && fields.contains_key("value")
+                        }
+                        Type::Any => true,
+                        _ => false,
+                    };
+                    return match &lty {
+                        Type::List(elem) if entry_ok(elem) => {
+                            // Keys are only known at evaluation time: an open record.
+                            Ok(Type::Record {
+                                fields: BTreeMap::new(),
+                                open: true,
+                            })
+                        }
+                        Type::Any => Ok(Type::Record {
+                            fields: BTreeMap::new(),
+                            open: true,
+                        }),
+                        other => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!(
+                                "fromEntries expects List<{{ name: String, value: T }}>, found {}",
+                                other
+                            ),
+                            args[0].span,
+                        )),
+                    };
+                }
+                "mapValues" => {
+                    if args.len() != 2 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "mapValues expects 2 arguments: (fn(name, value), record)",
+                            span,
+                        ));
+                    }
+                    let fty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    let rty = self.check_expr(&args[1], self_ty, super_ty)?;
+                    if let Type::Fn(ps, _) = &fty {
+                        if ps.len() != 2 {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!(
+                                    "mapValues function must take 2 parameters (name, value), found {}",
+                                    ps.len()
+                                ),
+                                args[0].span,
+                            ));
+                        }
+                    }
+                    let ret = match &fty {
+                        Type::Fn(_, ret) => (**ret).clone(),
+                        _ => Type::Any,
+                    };
+                    return match rty {
+                        Type::Record { fields, open } => {
+                            let mut out = BTreeMap::new();
+                            for (k, ft) in fields {
+                                let t = match self.specialize_fn_arg(
+                                    &args[0],
+                                    &[Type::Str, ft],
+                                    args[0].span,
+                                )? {
+                                    Some(t) => t,
+                                    None => ret.clone(),
+                                };
+                                out.insert(k, t);
+                            }
+                            Ok(Type::Record { fields: out, open })
+                        }
+                        Type::Any => Ok(Type::Record {
+                            fields: BTreeMap::new(),
+                            open: true,
+                        }),
+                        other => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("mapValues expects a Record as second argument, found {}", other),
+                            args[1].span,
                         )),
                     };
                 }

@@ -199,6 +199,21 @@ pub enum Value {
 
 pub type Env = BTreeMap<String, Value>;
 
+/// A record whose fields are already-evaluated values (built by `fromEntries`/`mapValues`).
+fn record_from_values(values: BTreeMap<String, Value>) -> Value {
+    let mut fields = BTreeMap::new();
+    let mut closure_env = Env::new();
+    for (i, (k, v)) in values.into_iter().enumerate() {
+        // NUL-prefixed names can never collide with identifiers in source.
+        let var = format!("\0field{}", i);
+        fields.insert(k, Expr::new(ExprKind::Var(var.clone()), Span::new(0, 0)));
+        closure_env.insert(var, v);
+    }
+    Value::Record(OpenRecord {
+        layers: vec![RecordLayer { fields, closure_env }],
+    })
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -441,6 +456,8 @@ impl Evaluator {
             "any",
             "all",
             "values",
+            "fromEntries",
+            "mapValues",
             "contains",
             "len",
             "toString",
@@ -1931,6 +1948,58 @@ impl Evaluator {
                 }
                 Ok(Value::Bool(want_all))
             }
+            "fromEntries" => {
+                let Some(Value::List(items)) = args.into_iter().next() else {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "fromEntries expects a list of { name, value } records",
+                        span,
+                    ));
+                };
+                let mut map = BTreeMap::new();
+                for item in items {
+                    let Value::Record(rec) = item else {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            format!("fromEntries entry must be {{ name, value }}, got {}", item),
+                            span,
+                        ));
+                    };
+                    let mut entry = self.force_record_to_map(&rec)?;
+                    let (Some(Value::Str(name)), Some(value)) = (entry.remove("name"), entry.remove("value"))
+                    else {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            "fromEntries entry must have a String `name` and a `value`",
+                            span,
+                        ));
+                    };
+                    if map.insert(name.clone(), value).is_some() {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            format!("fromEntries: duplicate name '{}'", name),
+                            span,
+                        ));
+                    }
+                }
+                Ok(record_from_values(map))
+            }
+            "mapValues" => {
+                let mut it = args.into_iter();
+                let (Some(func), Some(Value::Record(rec))) = (it.next(), it.next()) else {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "mapValues expects 2 arguments: (fn(name, value), record)",
+                        span,
+                    ));
+                };
+                let mut out = BTreeMap::new();
+                for (k, v) in self.force_record_to_map(&rec)? {
+                    let nv = self.apply(func.clone(), vec![Value::Str(k.clone()), v], span)?;
+                    out.insert(k, nv);
+                }
+                Ok(record_from_values(out))
+            }
             "values" => match args.into_iter().next() {
                 Some(Value::Record(rec)) => {
                     let map = self.force_record_to_map(&rec)?;
@@ -2836,5 +2905,33 @@ mod tests {
         assert!(err.message.contains("any predicate must return Bool"), "{}", err.message);
         let err = check_and_eval("let z = 1 % 0").unwrap_err();
         assert!(err.message.contains("modulo by zero"), "{}", err.message);
+    }
+
+    #[test]
+    fn from_entries_and_map_values_build_records() {
+        let src = r#"
+            let svcs = range(1, 3)
+              |> map(\n -> { name = "tty${toString n}", value = { exec = cmd "getty tty${toString n}" } })
+              |> fromEntries
+            let names = keys(svcs)
+            let ports = { http = 80, https = 443 }
+            let labels = ports |> mapValues(\k, p -> "${k}:${toString p}")
+            let merged = svcs & { tty1 = { restart = "always" } }
+            let r = merged.tty1.restart
+        "#;
+        let (types, out) = check_and_eval(src).expect("should eval");
+        let j = |k: &str| out.bindings[k].to_json().unwrap();
+        assert_eq!(j("names"), serde_json::json!(["tty1", "tty2"]));
+        assert_eq!(j("labels"), serde_json::json!({ "http": "http:80", "https": "https:443" }));
+        assert_eq!(j("r"), serde_json::json!("always"));
+        assert_eq!(types["labels"].to_string(), "{ http: String, https: String }");
+
+        let dup = check_and_eval(r#"let d = fromEntries([{ name = "a", value = 1 }, { name = "a", value = 2 }])"#)
+            .unwrap_err();
+        assert!(dup.message.contains("duplicate name 'a'"), "{}", dup.message);
+        let bad = check_only(r#"let d = fromEntries([{ key = "a", value = 1 }])"#).unwrap_err();
+        assert!(bad.message.contains("fromEntries expects"), "{}", bad.message);
+        let bad = check_only(r#"let d = mapValues(\k, v -> v ++ "x", { a = 1 })"#).unwrap_err();
+        assert!(bad.message.contains("cannot concatenate"), "{}", bad.message);
     }
 }
