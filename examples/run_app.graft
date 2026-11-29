@@ -13,7 +13,15 @@ let default = build {
   name = "greeter",
   main = "greet",
   toolchain = compose debian.{ bash, coreutils },
-  run = cmd "mkdir -p \"$OUT/bin\" && printf '#!/bin/sh\\nname=\"$1\"\\n[ -n \"$name\" ] || name=Graft\\necho \"Hello, $name!\"\\n' > \"$OUT/bin/greet\" && chmod +x \"$OUT/bin/greet\"",
+  run = cmd """
+    mkdir -p "$OUT/bin"
+    cat > "$OUT/bin/greet" <<'EOF'
+    #!/bin/sh
+    name="\${1:-Graft}"
+    echo "Hello, $name!"
+    EOF
+    chmod +x "$OUT/bin/greet"
+  """,
 }
 
 -- Direct runnable package (`graft run examples/run_app.graft#jq -- --version`)

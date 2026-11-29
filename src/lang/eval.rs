@@ -317,8 +317,23 @@ impl Evaluator {
     pub fn with_base_dir(base_dir: Option<PathBuf>) -> Self {
         let mut globals = BTreeMap::new();
         for name in [
-            "compose", "isolate", "shell", "build", "system", "home", "map", "filter", "contains",
-            "len", "toString",
+            "compose",
+            "isolate",
+            "shell",
+            "build",
+            "system",
+            "home",
+            "map",
+            "filter",
+            "contains",
+            "len",
+            "toString",
+            "split",
+            "join",
+            "replace",
+            "trim",
+            "startsWith",
+            "endsWith",
         ] {
             globals.insert(name.to_string(), Value::Builtin(name.to_string()));
         }
@@ -1787,6 +1802,83 @@ impl Evaluator {
                 Some(v) => Ok(Value::Str(value_to_plain_string(&v))),
                 None => Ok(Value::Str(String::new())),
             },
+            "split" => {
+                let mut it = args.into_iter();
+                match (it.next(), it.next()) {
+                    (Some(Value::Str(sep)), Some(Value::Str(s))) => Ok(Value::List(
+                        s.split(&sep)
+                            .map(|part| Value::Str(part.to_string()))
+                            .collect(),
+                    )),
+                    _ => Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "split expects 2 strings: (sep, text)",
+                        span,
+                    )),
+                }
+            }
+            "join" => {
+                let mut it = args.into_iter();
+                match (it.next(), it.next()) {
+                    (Some(Value::Str(sep)), Some(Value::List(items))) => {
+                        let parts: Vec<String> =
+                            items.iter().map(value_to_plain_string).collect();
+                        Ok(Value::Str(parts.join(&sep)))
+                    }
+                    _ => Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "join expects (sep: String, list: List<String>)",
+                        span,
+                    )),
+                }
+            }
+            "replace" => {
+                let mut it = args.into_iter();
+                match (it.next(), it.next(), it.next()) {
+                    (Some(Value::Str(from)), Some(Value::Str(to)), Some(Value::Str(s))) => {
+                        Ok(Value::Str(s.replace(&from, &to)))
+                    }
+                    _ => Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "replace expects 3 strings: (from, to, text)",
+                        span,
+                    )),
+                }
+            }
+            "trim" => match args.into_iter().next() {
+                Some(Value::Str(s)) => Ok(Value::Str(s.trim().to_string())),
+                _ => Err(Diagnostic::new(
+                    DiagnosticKind::EvalError,
+                    "trim expects 1 string",
+                    span,
+                )),
+            },
+            "startsWith" => {
+                let mut it = args.into_iter();
+                match (it.next(), it.next()) {
+                    (Some(Value::Str(prefix)), Some(Value::Str(s))) => {
+                        Ok(Value::Bool(s.starts_with(&prefix)))
+                    }
+                    _ => Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "startsWith expects 2 strings: (prefix, text)",
+                        span,
+                    )),
+                }
+            }
+            "endsWith" => {
+                let mut it = args.into_iter();
+                match (it.next(), it.next()) {
+                    (Some(Value::Str(suffix)), Some(Value::Str(s))) => {
+                        Ok(Value::Bool(s.ends_with(&suffix)))
+                    }
+                    _ => Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "endsWith expects 2 strings: (suffix, text)",
+                        span,
+                    )),
+                }
+            }
             other => Err(Diagnostic::new(
                 DiagnosticKind::EvalError,
                 format!("unknown builtin '{}'", other),
@@ -2199,5 +2291,40 @@ mod tests {
             Some(Value::List(xs)) => assert_eq!(xs.len(), 3),
             other => panic!("expected 3-item list, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn multiline_strings_and_string_builtins_work() {
+        let src = r#"
+            let tool = "graft"
+            let script = cmd """
+                #!/bin/sh
+                set -eu
+                name="\${1:-${tool}}"
+                echo "hello $name"
+            """
+            let parts = map(trim, split(",", " a , b , c "))
+            let joined = join("-", parts)
+            let replaced = replace("trixie", "sid", "debian:trixie")
+            let sw = startsWith("debian:", replaced)
+            let ew = endsWith(":sid", replaced)
+        "#;
+        let (_, out) = check_and_eval(src).expect("multiline + string builtins must eval");
+        match out.bindings.get("script") {
+            Some(Value::Cmd(c)) => {
+                assert_eq!(
+                    c.rendered,
+                    "#!/bin/sh\nset -eu\nname=\"${1:-graft}\"\necho \"hello $name\"\n"
+                );
+            }
+            other => panic!("expected Cmd, got {:?}", other),
+        }
+        assert!(matches!(out.bindings.get("joined"), Some(Value::Str(s)) if s == "a-b-c"));
+        assert!(matches!(out.bindings.get("replaced"), Some(Value::Str(s)) if s == "debian:sid"));
+        assert!(matches!(out.bindings.get("sw"), Some(Value::Bool(true))));
+        assert!(matches!(out.bindings.get("ew"), Some(Value::Bool(true))));
+
+        // Static type error when passing Int to trim
+        assert!(check_only("let bad = trim(42)").is_err());
     }
 }

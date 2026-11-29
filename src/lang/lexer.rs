@@ -246,7 +246,13 @@ impl<'a> Lexer<'a> {
                         ));
                     }
                 }
-                '"' => self.lex_string()?,
+                '"' => {
+                    if self.src[self.pos..].starts_with("\"\"\"") {
+                        self.lex_multiline_string()?
+                    } else {
+                        self.lex_string()?
+                    }
+                }
                 c if c.is_ascii_digit() => self.lex_int()?,
                 c if is_ident_start(c) => self.lex_ident_or_kw(),
                 other => {
@@ -320,7 +326,7 @@ impl<'a> Lexer<'a> {
                         closed = true;
                         break;
                     }
-                    self.pos += 1;
+                    self.pos += self.peek().map(|c| c.len_utf8()).unwrap_or(1);
                 }
                 if !closed {
                     return Err(Diagnostic::new(
@@ -492,6 +498,187 @@ impl<'a> Lexer<'a> {
             Span::new(self.base_offset + start, self.base_offset + self.pos),
         ))
     }
+
+    /// Triple-quoted raw/indented multiline string (`"""..."""`), designed for clean shell
+    /// scripts (`cmd """..."""`) and dotfiles (`home.files`):
+    /// - Single `"` and `""` need no escaping
+    /// - Backslashes are preserved verbatim (so bash `\n`, `\t`, `sed` patterns work naturally),
+    ///   except `\${` -> literal `${` and `\"""` -> literal `"""`
+    /// - Supports `${...}` interpolation
+    /// - Strips an immediately following newline after opening `"""` and dedents common leading
+    ///   indentation across non-empty lines
+    fn lex_multiline_string(&mut self) -> Result<TokenKind, Diagnostic> {
+        let start = self.pos;
+        self.pos += 3; // opening `"""`
+        if self.src[self.pos..].starts_with("\r\n") {
+            self.pos += 2;
+        } else if self.src[self.pos..].starts_with('\n') {
+            self.pos += 1;
+        }
+
+        let mut chunks = Vec::new();
+        let mut current = String::new();
+
+        while self.pos < self.bytes.len() {
+            if self.src[self.pos..].starts_with("\"\"\"") {
+                self.pos += 3;
+                if !current.is_empty() || chunks.is_empty() {
+                    chunks.push(RawStringChunk::Lit(current));
+                }
+                return Ok(TokenKind::StringParts(dedent_string_chunks(chunks)));
+            }
+            if self.src[self.pos..].starts_with("\\${") {
+                current.push_str("${");
+                self.pos += 3;
+                continue;
+            }
+            if self.src[self.pos..].starts_with("\\\"\"\"") {
+                current.push_str("\"\"\"");
+                self.pos += 4;
+                continue;
+            }
+            if self.src[self.pos..].starts_with("${") {
+                if !current.is_empty() {
+                    chunks.push(RawStringChunk::Lit(std::mem::take(&mut current)));
+                }
+                self.pos += 2; // skip `${`
+                let interp_start = self.pos;
+                let mut depth = 1usize;
+                let mut in_str = false;
+                while self.pos < self.bytes.len() && depth > 0 {
+                    let ic = self.peek().unwrap();
+                    if in_str && ic == '\\' {
+                        self.pos += 1;
+                        if let Some(esc) = self.peek() {
+                            self.pos += esc.len_utf8();
+                        }
+                    } else if ic == '"' {
+                        in_str = !in_str;
+                        self.pos += 1;
+                    } else if !in_str && ic == '{' {
+                        depth += 1;
+                        self.pos += 1;
+                    } else if !in_str && ic == '}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        self.pos += 1;
+                    } else {
+                        self.pos += ic.len_utf8();
+                    }
+                }
+                if depth != 0 {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::LexError,
+                        "unterminated string interpolation '${...}'",
+                        Span::new(self.base_offset + interp_start, self.base_offset + self.pos),
+                    ));
+                }
+                let expr_src = self.src[interp_start..self.pos].to_string();
+                chunks.push(RawStringChunk::Interp(
+                    expr_src,
+                    self.base_offset + interp_start,
+                ));
+                self.pos += 1; // closing `}`
+                continue;
+            }
+            let c = self.peek().unwrap();
+            current.push(c);
+            self.pos += c.len_utf8();
+        }
+
+        Err(Diagnostic::new(
+            DiagnosticKind::LexError,
+            "unterminated multiline string literal `\"\"\"`",
+            Span::new(self.base_offset + start, self.base_offset + self.pos),
+        ))
+    }
+}
+
+fn dedent_string_chunks(mut chunks: Vec<RawStringChunk>) -> Vec<RawStringChunk> {
+    // Strip trailing indentation on the closing `"""` line (spaces/tabs after final `\n`)
+    if let Some(RawStringChunk::Lit(last)) = chunks.last_mut() {
+        if let Some(nl_idx) = last.rfind('\n') {
+            if last[nl_idx + 1..].chars().all(|c| c == ' ' || c == '\t') {
+                last.truncate(nl_idx + 1);
+            }
+        }
+    }
+
+    // Pass 1: find minimum leading space/tab count across all non-empty lines
+    let mut min_indent: Option<usize> = None;
+    let mut at_line_start = true;
+    let mut cur_indent = 0usize;
+    let mut line_has_content = false;
+
+    for chunk in &chunks {
+        match chunk {
+            RawStringChunk::Lit(s) => {
+                for c in s.chars() {
+                    if c == '\n' {
+                        if line_has_content {
+                            min_indent = Some(min_indent.map_or(cur_indent, |m| m.min(cur_indent)));
+                        }
+                        at_line_start = true;
+                        cur_indent = 0;
+                        line_has_content = false;
+                    } else if at_line_start && (c == ' ' || c == '\t') {
+                        cur_indent += 1;
+                    } else {
+                        at_line_start = false;
+                        if c != '\r' {
+                            line_has_content = true;
+                        }
+                    }
+                }
+            }
+            RawStringChunk::Interp(_, _) => {
+                at_line_start = false;
+                line_has_content = true;
+            }
+        }
+    }
+    if line_has_content {
+        min_indent = Some(min_indent.map_or(cur_indent, |m| m.min(cur_indent)));
+    }
+
+    let indent = min_indent.unwrap_or(0);
+    if indent == 0 {
+        return chunks;
+    }
+
+    // Pass 2: strip up to `indent` leading spaces/tabs from each line start
+    let mut out = Vec::with_capacity(chunks.len());
+    let mut remaining_strip = indent;
+    let mut at_start = true;
+
+    for chunk in chunks {
+        match chunk {
+            RawStringChunk::Lit(s) => {
+                let mut stripped = String::with_capacity(s.len());
+                for c in s.chars() {
+                    if c == '\n' {
+                        stripped.push('\n');
+                        at_start = true;
+                        remaining_strip = indent;
+                    } else if at_start && remaining_strip > 0 && (c == ' ' || c == '\t') {
+                        remaining_strip -= 1;
+                    } else {
+                        at_start = false;
+                        stripped.push(c);
+                    }
+                }
+                out.push(RawStringChunk::Lit(stripped));
+            }
+            RawStringChunk::Interp(expr, off) => {
+                at_start = false;
+                out.push(RawStringChunk::Interp(expr, off));
+            }
+        }
+    }
+
+    out
 }
 
 fn is_ident_start(c: char) -> bool {
@@ -500,4 +687,34 @@ fn is_ident_start(c: char) -> bool {
 
 fn is_ident_continue(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_comment_handles_multibyte_utf8() {
+        let toks = Lexer::new("/* 한국어 블록 주석 🚀 */ let x = 1")
+            .tokenize()
+            .expect("multibyte block comment must not panic");
+        assert!(matches!(toks[0].kind, TokenKind::Let));
+    }
+
+    #[test]
+    fn multiline_string_dedents_and_preserves_shell_escapes() {
+        let src = "let s = \"\"\"\n    echo \"hi ${name}\"\n    echo \"\\${HOME:-/tmp}\\n\"\n  \"\"\"";
+        let toks = Lexer::new(src).tokenize().expect("should lex multiline");
+        let parts = match &toks[3].kind {
+            TokenKind::StringParts(p) => p,
+            other => panic!("expected StringParts, got {:?}", other),
+        };
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], RawStringChunk::Lit("echo \"hi ".into()));
+        assert!(matches!(&parts[1], RawStringChunk::Interp(e, _) if e == "name"));
+        assert_eq!(
+            parts[2],
+            RawStringChunk::Lit("\"\necho \"${HOME:-/tmp}\\n\"\n".into())
+        );
+    }
 }

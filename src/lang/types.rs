@@ -133,6 +133,36 @@ impl TypeChecker {
             "toString".to_string(),
             Type::Fn(vec![Type::Any], Box::new(Type::Str)),
         );
+        env.insert(
+            "split".to_string(),
+            Type::Fn(
+                vec![Type::Str, Type::Str],
+                Box::new(Type::List(Box::new(Type::Str))),
+            ),
+        );
+        env.insert(
+            "join".to_string(),
+            Type::Fn(
+                vec![Type::Str, Type::List(Box::new(Type::Str))],
+                Box::new(Type::Str),
+            ),
+        );
+        env.insert(
+            "replace".to_string(),
+            Type::Fn(vec![Type::Str, Type::Str, Type::Str], Box::new(Type::Str)),
+        );
+        env.insert(
+            "trim".to_string(),
+            Type::Fn(vec![Type::Str], Box::new(Type::Str)),
+        );
+        env.insert(
+            "startsWith".to_string(),
+            Type::Fn(vec![Type::Str, Type::Str], Box::new(Type::Bool)),
+        );
+        env.insert(
+            "endsWith".to_string(),
+            Type::Fn(vec![Type::Str, Type::Str], Box::new(Type::Bool)),
+        );
         Self {
             env,
             base_dir,
