@@ -646,7 +646,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             let index = registry::load_registry_index(&domain, &store.root, refresh)?;
             let q = query.to_lowercase();
             let mut matches: Vec<(u8, &registry::PackageMeta)> = Vec::new();
-            for (name, _) in &index.packages {
+            for name in index.packages.keys() {
                 let Some(meta) = index.get_latest(name) else {
                     continue;
                 };
@@ -730,7 +730,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 if !meta.upstream_checksum.is_empty() {
                     println!("Checksum     : {}", meta.upstream_checksum);
                 }
-                match solver::resolve(&index, &[meta.name.clone()]) {
+                match solver::resolve(&index, std::slice::from_ref(&meta.name)) {
                     Ok(g) => {
                         let total_bytes: u64 = g.packages.iter().map(|p| p.size).sum();
                         println!(
@@ -1204,6 +1204,20 @@ fn run_init(force: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn collect_build_toolchains(
+    b: &graft::lang::eval::BuildSpec,
+    key: &str,
+    out: &mut Vec<(String, EnvSpec)>,
+) {
+    if let Some(ref tc) = b.toolchain {
+        out.push((key.to_string(), tc.clone()));
+    }
+    for (idx, dep) in b.inputs.iter().enumerate() {
+        let dep_key = format!("input-{}-{}", idx, dep.name);
+        collect_build_toolchains(dep, &dep_key, out);
+    }
+}
+
 fn run_tree(
     installable: Option<&str>,
     target: Option<&str>,
@@ -1244,9 +1258,7 @@ fn run_tree(
                     },
                 )),
                 Value::Build(b) => {
-                    if let Some(tc) = b.toolchain {
-                        envs.push(("toolchain".into(), tc));
-                    }
+                    collect_build_toolchains(&b, "toolchain", &mut envs);
                 }
                 Value::Shell(sh) => {
                     if let Some(e) = sh.env {
@@ -2155,9 +2167,11 @@ fn resolve_and_lock_value_opts(
             }
         }
         Value::Build(b) => {
-            if let Some(tc) = &b.toolchain {
-                let locked = resolve_and_fetch_env_opts(tc, store, refresh, recommends)?;
-                lock.environments.insert("toolchain".to_string(), locked);
+            let mut tcs = Vec::new();
+            collect_build_toolchains(b, "toolchain", &mut tcs);
+            for (key, tc) in tcs {
+                let locked = resolve_and_fetch_env_opts(&tc, store, refresh, recommends)?;
+                lock.environments.insert(key, locked);
             }
         }
         Value::Pkg(pkg) => {

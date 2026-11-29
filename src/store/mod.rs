@@ -425,10 +425,8 @@ impl Store {
         }
         if let Ok(json) = serde_json::to_string_pretty(&map) {
             let tmp = path.with_extension(format!("json.tmp-{}", next_tmp_tag()));
-            if fs::write(&tmp, json + "\n").is_ok() {
-                if fs::rename(&tmp, &path).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                }
+            if fs::write(&tmp, json + "\n").is_ok() && fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
             }
         }
     }
@@ -454,10 +452,8 @@ impl Store {
         map.insert(key, sha256.to_string());
         if let Ok(json) = serde_json::to_string_pretty(&map) {
             let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-            if fs::write(&tmp, json + "\n").is_ok() {
-                if fs::rename(&tmp, &path).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                }
+            if fs::write(&tmp, json + "\n").is_ok() && fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
             }
         }
     }

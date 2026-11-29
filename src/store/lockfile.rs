@@ -31,6 +31,12 @@ pub struct LockedPackage {
     pub depends: Vec<String>,
 }
 
+impl Default for Lockfile {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Lockfile {
     pub fn new() -> Self {
         Self {

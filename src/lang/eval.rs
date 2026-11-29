@@ -168,6 +168,7 @@ pub struct HomeSpec {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Value {
     Int(i64),
     Bool(bool),
@@ -300,6 +301,12 @@ pub struct Evaluator {
     pub base_dir: Option<PathBuf>,
     loading: Vec<PathBuf>,
     active_fields: RefCell<Vec<(usize, String)>>,
+}
+
+impl Default for Evaluator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Evaluator {
@@ -1030,10 +1037,8 @@ impl Evaluator {
                 if let Some(Value::List(swaps)) = map.get("swap") {
                     for sw in swaps {
                         match sw {
-                            Value::Str(s) | Value::Path(s) => {
-                                if !sys.swap.contains(s) {
-                                    sys.swap.push(s.clone());
-                                }
+                            Value::Str(s) | Value::Path(s) if !sys.swap.contains(s) => {
+                                sys.swap.push(s.clone());
                             }
                             Value::Record(sr) => {
                                 let sm = self.force_record_to_map(sr)?;
@@ -1170,7 +1175,7 @@ impl Evaluator {
                     ));
                 }
                 let mut call_env = env;
-                for (p, a) in params.into_iter().zip(args.into_iter()) {
+                for (p, a) in params.into_iter().zip(args) {
                     call_env.insert(p, a);
                 }
                 self.eval_expr(&body, &call_env, None, None)

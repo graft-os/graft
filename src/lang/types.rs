@@ -1,6 +1,6 @@
 use crate::lang::ast::*;
 use crate::lang::parser::Parser;
-use crate::lang::span::{Diagnostic, DiagnosticKind, Span};
+use crate::lang::span::{suggest_similar, Diagnostic, DiagnosticKind, Span};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -102,6 +102,12 @@ pub struct TypeChecker {
     env: BTreeMap<String, Type>,
     base_dir: Option<PathBuf>,
     loading: Vec<PathBuf>,
+}
+
+impl Default for TypeChecker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TypeChecker {
@@ -365,11 +371,16 @@ impl TypeChecker {
                 Ok(Type::Cmd)
             }
             ExprKind::Var(name) => self.env.get(name).cloned().ok_or_else(|| {
-                Diagnostic::new(
+                let mut diag = Diagnostic::new(
                     DiagnosticKind::TypeError,
                     format!("undefined variable '{}'", name),
                     expr.span,
-                )
+                );
+                let hints = suggest_similar(name, self.env.keys().map(String::as_str), 2);
+                if !hints.is_empty() {
+                    diag = diag.with_help(format!("did you mean '{}'?", hints.join("' or '")));
+                }
+                diag
             }),
             ExprKind::SelfRef => Ok(self_ty.cloned().unwrap_or(Type::Record {
                 fields: BTreeMap::new(),
@@ -423,11 +434,16 @@ impl TypeChecker {
                         } else if open {
                             Ok(Type::Any)
                         } else {
-                            Err(Diagnostic::new(
+                            let mut diag = Diagnostic::new(
                                 DiagnosticKind::TypeError,
                                 format!("record has no field '{}'", field),
                                 expr.span,
-                            ))
+                            );
+                            let hints = suggest_similar(field, fields.keys().map(String::as_str), 2);
+                            if !hints.is_empty() {
+                                diag = diag.with_help(format!("did you mean '{}'?", hints.join("' or '")));
+                            }
+                            Err(diag)
                         }
                     }
                     Type::Any => Ok(Type::Any),

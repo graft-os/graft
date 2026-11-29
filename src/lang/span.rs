@@ -75,9 +75,14 @@ impl Diagnostic {
         out.push_str(&format!("{} |\n", pad));
         out.push_str(&format!("{} | {}\n", line, line_text));
 
-        let caret_len = if self.span.end > self.span.start {
-            let slice_end = self.span.end.min(source.len());
-            let slice = &source[self.span.start..slice_end];
+        let start = floor_char_boundary(source, self.span.start.min(source.len()));
+        let caret_len = if self.span.end > start {
+            let slice_end = floor_char_boundary(source, self.span.end.min(source.len()));
+            let slice = if slice_end > start {
+                &source[start..slice_end]
+            } else {
+                ""
+            };
             let first_line_len = slice.split('\n').next().unwrap_or("").chars().count();
             first_line_len.max(1)
         } else {
@@ -99,8 +104,18 @@ impl Diagnostic {
     }
 }
 
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 fn line_col_and_text(source: &str, offset: usize) -> (usize, usize, &str) {
-    let clamped = offset.min(source.len());
+    let clamped = floor_char_boundary(source, offset.min(source.len()));
     let mut line = 1usize;
     let mut line_start = 0usize;
 
@@ -121,4 +136,78 @@ fn line_col_and_text(source: &str, offset: usize) -> (usize, usize, &str) {
 
     let col = source[line_start..clamped].chars().count() + 1;
     (line, col, &source[line_start..line_end])
+}
+
+/// Returns up to `max_results` closest candidate names to `query` using Levenshtein edit distance.
+pub fn suggest_similar<'a, I>(query: &str, candidates: I, max_results: usize) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    if query.is_empty() || max_results == 0 {
+        return Vec::new();
+    }
+    let ql = query.to_lowercase();
+    let max_dist = match ql.chars().count() {
+        0..=2 => 1,
+        3..=6 => 2,
+        _ => 3,
+    };
+    let mut scored: Vec<(usize, &str)> = Vec::new();
+    for cand in candidates {
+        let cl = cand.to_lowercase();
+        let len_diff = ql.len().abs_diff(cl.len());
+        if len_diff > max_dist {
+            continue;
+        }
+        let d = edit_distance(&ql, &cl);
+        if d > 0 && d <= max_dist {
+            scored.push((d, cand));
+        }
+    }
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    scored
+        .into_iter()
+        .take(max_results)
+        .map(|(_, s)| s.to_string())
+        .collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let av: Vec<char> = a.chars().collect();
+    let bv: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=bv.len()).collect();
+    let mut curr = vec![0usize; bv.len() + 1];
+    for (i, &ac) in av.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in bv.iter().enumerate() {
+            let cost = if ac == bc { 0 } else { 1 };
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bv.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_handles_multibyte_utf8_without_panicking() {
+        let src = "-- 한국어 주석\nlet x = 1\n";
+        // Intentionally pass a byte offset inside a multi-byte UTF-8 character
+        let d = Diagnostic::new(DiagnosticKind::TypeError, "bad", Span::new(4, 9));
+        let rendered = d.render("test.graft", src);
+        assert!(rendered.contains("error[type error]: bad"));
+    }
+
+    #[test]
+    fn suggest_similar_finds_typos() {
+        let cands = ["debian", "arch", "alpine", "ripgrep", "jq"];
+        assert_eq!(suggest_similar("deban", cands, 2), vec!["debian"]);
+        assert_eq!(suggest_similar("ripgrepp", cands, 2), vec!["ripgrep"]);
+        assert!(suggest_similar("completely-unrelated", cands, 2).is_empty());
+    }
 }

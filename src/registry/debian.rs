@@ -399,7 +399,7 @@ fn clean_debian_dep_name(raw: &str) -> String {
     };
     let name = name_part.split(':').next().unwrap_or(name_part).trim();
     // Drop build-profile / arch restrictions (`[amd64]`, `<!nocheck>`) if present
-    let name = name.split(|c| c == '[' || c == '<').next().unwrap_or(name).trim();
+    let name = name.split(['[', '<']).next().unwrap_or(name).trim();
     if name.is_empty() {
         return String::new();
     }

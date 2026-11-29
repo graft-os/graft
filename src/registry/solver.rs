@@ -434,7 +434,18 @@ fn diagnose_failure(
     }
 
     if requirer == "<root>" {
-        format!("no package provides '{}' in {}", joined, index.domain)
+        let mut msg = format!("no package provides '{}' in {}", joined, index.domain);
+        if alts.len() == 1 {
+            let hints = crate::lang::span::suggest_similar(
+                &alts[0].name,
+                index.packages.keys().map(String::as_str),
+                3,
+            );
+            if !hints.is_empty() {
+                msg.push_str(&format!(" (did you mean: {}?)", hints.join(", ")));
+            }
+        }
+        msg
     } else {
         format!(
             "while resolving dependency '{}' of '{}': no package satisfies it in {}",

@@ -94,7 +94,7 @@ pub struct Constraint {
 impl Constraint {
     pub fn parse(spec: &str) -> Self {
         let spec = spec.trim().trim_start_matches('!');
-        let idx = spec.find(|c| matches!(c, '<' | '>' | '=' | '~'));
+        let idx = spec.find(['<', '>', '=', '~']);
         match idx {
             None => Constraint {
                 name: spec.to_string(),
