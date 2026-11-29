@@ -129,6 +129,13 @@ impl TypeChecker {
         env.insert("filter".to_string(), Type::Any);
         env.insert("contains".to_string(), Type::Any);
         env.insert("len".to_string(), Type::Any);
+        env.insert("keys".to_string(), Type::Any);
+        env.insert("unique".to_string(), Type::Any);
+        env.insert("flatten".to_string(), Type::Any);
+        env.insert(
+            "assert".to_string(),
+            Type::Fn(vec![Type::Bool, Type::Str], Box::new(Type::Bool)),
+        );
         env.insert(
             "toString".to_string(),
             Type::Fn(vec![Type::Any], Box::new(Type::Str)),
@@ -433,20 +440,33 @@ impl TypeChecker {
                 Ok(Type::List(Box::new(acc)))
             }
             ExprKind::Record(fields) => {
-                // Two-pass inference so `self.field` can resolve sibling field types!
+                // Two-pass inference: infer concrete types for sibling fields without `self` first
+                // so `self.field` references get accurate static types (not just `Any`).
                 let mut map = BTreeMap::new();
                 for f in fields {
                     if f.path.len() == 1 {
-                        // First pass: seed non-self-referential fields as Any if needed
                         map.insert(f.path[0].clone(), Type::Any);
                     }
                 }
+                let mut known = map.clone();
+                for f in fields {
+                    if !expr_uses_self(&f.value) {
+                        let fty = self.check_expr(&f.value, None, super_ty)?;
+                        insert_nested_type(&mut known, &f.path, fty);
+                    }
+                }
                 let preliminary = Type::Record {
-                    fields: map.clone(),
+                    fields: known.clone(),
                     open: true,
                 };
                 for f in fields {
-                    let fty = self.check_expr(&f.value, Some(&preliminary), super_ty)?;
+                    let fty = if expr_uses_self(&f.value) {
+                        self.check_expr(&f.value, Some(&preliminary), super_ty)?
+                    } else if f.path.len() == 1 {
+                        known.get(&f.path[0]).cloned().unwrap_or(Type::Any)
+                    } else {
+                        self.check_expr(&f.value, Some(&preliminary), super_ty)?
+                    };
                     insert_nested_type(&mut map, &f.path, fty);
                 }
                 Ok(Type::Record {
@@ -498,11 +518,20 @@ impl TypeChecker {
                                 Some(t) => t.clone(),
                                 None if open => Type::Any,
                                 None => {
-                                    return Err(Diagnostic::new(
+                                    let mut diag = Diagnostic::new(
                                         DiagnosticKind::TypeError,
                                         format!("record has no field '{}'", f),
                                         expr.span,
-                                    ));
+                                    );
+                                    let hints =
+                                        suggest_similar(f, rfields.keys().map(String::as_str), 2);
+                                    if !hints.is_empty() {
+                                        diag = diag.with_help(format!(
+                                            "did you mean '{}'?",
+                                            hints.join("' or '")
+                                        ));
+                                    }
+                                    return Err(diag);
                                 }
                             };
                             acc = Some(match acc {
@@ -1218,6 +1247,70 @@ impl TypeChecker {
                     let _ = self.check_expr(&args[0], self_ty, super_ty)?;
                     return Ok(Type::Int);
                 }
+                "keys" => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "keys expects 1 record argument",
+                            span,
+                        ));
+                    }
+                    let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    return match arg_ty {
+                        Type::Record { .. } | Type::Any => Ok(Type::List(Box::new(Type::Str))),
+                        other => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("keys expects a Record, found {}", other),
+                            args[0].span,
+                        )),
+                    };
+                }
+                "unique" => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "unique expects 1 list argument",
+                            span,
+                        ));
+                    }
+                    let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    return match arg_ty {
+                        Type::List(inner) => Ok(Type::List(inner)),
+                        Type::Any => Ok(Type::List(Box::new(Type::Any))),
+                        other => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("unique expects a List, found {}", other),
+                            args[0].span,
+                        )),
+                    };
+                }
+                "flatten" => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "flatten expects 1 list-of-lists argument",
+                            span,
+                        ));
+                    }
+                    let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    return match arg_ty {
+                        Type::List(inner) => match *inner {
+                            Type::List(elem) => Ok(Type::List(elem)),
+                            Type::Any => Ok(Type::List(Box::new(Type::Any))),
+                            other => Err(Diagnostic::new(
+                                DiagnosticKind::TypeError,
+                                format!("flatten expects List<List<T>>, found List<{}>", other),
+                                args[0].span,
+                            )),
+                        },
+                        Type::Any => Ok(Type::List(Box::new(Type::Any))),
+                        other => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("flatten expects List<List<T>>, found {}", other),
+                            args[0].span,
+                        )),
+                    };
+                }
                 _ => {}
             }
         }
@@ -1268,6 +1361,38 @@ impl TypeChecker {
 }
 
 /// Crucially enforces ABI domain safety when collecting packages into a list!
+fn expr_uses_self(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::SelfRef => true,
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Path(_) | ExprKind::Var(_)
+        | ExprKind::SuperRef => false,
+        ExprKind::Str(parts) | ExprKind::Cmd(parts) => parts.iter().any(|p| match p {
+            StringPart::Literal(_) => false,
+            StringPart::Interp(e) => expr_uses_self(e),
+        }),
+        ExprKind::List(items) => items.iter().any(expr_uses_self),
+        // Nested records bind their own `self`, so do not descend into them.
+        ExprKind::Record(_) => false,
+        ExprKind::FieldAccess { target, .. } | ExprKind::ProjectList { target, .. } => {
+            expr_uses_self(target)
+        }
+        ExprKind::Lambda { body, .. } => expr_uses_self(body),
+        ExprKind::Call { callee, args } => {
+            expr_uses_self(callee) || args.iter().any(expr_uses_self)
+        }
+        ExprKind::Let { value, body, .. } => expr_uses_self(value) || expr_uses_self(body),
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => expr_uses_self(cond) || expr_uses_self(then_branch) || expr_uses_self(else_branch),
+        ExprKind::Match { scrutinee, arms } => {
+            expr_uses_self(scrutinee) || arms.iter().any(|a| expr_uses_self(&a.body))
+        }
+        ExprKind::Binary { left, right, .. } => expr_uses_self(left) || expr_uses_self(right),
+        ExprKind::Unary { expr: inner, .. } => expr_uses_self(inner),
+    }
+}
 fn unify_list_elem(a: &Type, b: &Type, span: Span) -> Result<Type, Diagnostic> {
     if a == b {
         return Ok(a.clone());

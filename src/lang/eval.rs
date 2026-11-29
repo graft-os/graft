@@ -447,6 +447,10 @@ impl Evaluator {
             "trim",
             "startsWith",
             "endsWith",
+            "keys",
+            "unique",
+            "flatten",
+            "assert",
         ] {
             globals.insert(name.to_string(), Value::Builtin(name.to_string()));
         }
@@ -1992,6 +1996,90 @@ impl Evaluator {
                     )),
                 }
             }
+            "keys" => match args.into_iter().next() {
+                Some(Value::Record(rec)) => {
+                    let map = self.force_record_to_map(&rec)?;
+                    Ok(Value::List(map.into_keys().map(Value::Str).collect()))
+                }
+                Some(Value::Module(m)) => {
+                    Ok(Value::List(m.into_keys().map(Value::Str).collect()))
+                }
+                Some(other) => Err(Diagnostic::new(
+                    DiagnosticKind::EvalError,
+                    format!("keys expects a Record, got {}", other),
+                    span,
+                )),
+                None => Err(Diagnostic::new(
+                    DiagnosticKind::EvalError,
+                    "keys expects 1 record argument",
+                    span,
+                )),
+            },
+            "unique" => match args.into_iter().next() {
+                Some(Value::List(items)) => {
+                    let mut out: Vec<Value> = Vec::with_capacity(items.len());
+                    for item in items {
+                        if !out.iter().any(|existing| values_equal(existing, &item)) {
+                            out.push(item);
+                        }
+                    }
+                    Ok(Value::List(out))
+                }
+                Some(other) => Err(Diagnostic::new(
+                    DiagnosticKind::EvalError,
+                    format!("unique expects a List, got {}", other),
+                    span,
+                )),
+                None => Err(Diagnostic::new(
+                    DiagnosticKind::EvalError,
+                    "unique expects 1 list argument",
+                    span,
+                )),
+            },
+            "flatten" => match args.into_iter().next() {
+                Some(Value::List(outer)) => {
+                    let mut out = Vec::new();
+                    for elem in outer {
+                        match elem {
+                            Value::List(inner) => out.extend(inner),
+                            other => {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::EvalError,
+                                    format!("flatten expects List<List<T>>, got item {}", other),
+                                    span,
+                                ))
+                            }
+                        }
+                    }
+                    Ok(Value::List(out))
+                }
+                Some(other) => Err(Diagnostic::new(
+                    DiagnosticKind::EvalError,
+                    format!("flatten expects List<List<T>>, got {}", other),
+                    span,
+                )),
+                None => Err(Diagnostic::new(
+                    DiagnosticKind::EvalError,
+                    "flatten expects 1 list-of-lists argument",
+                    span,
+                )),
+            },
+            "assert" => {
+                let mut it = args.into_iter();
+                match (it.next(), it.next()) {
+                    (Some(Value::Bool(true)), Some(_)) => Ok(Value::Bool(true)),
+                    (Some(Value::Bool(false)), Some(Value::Str(msg))) => Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        format!("assertion failed: {}", msg),
+                        span,
+                    )),
+                    _ => Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "assert expects (cond: Bool, message: String)",
+                        span,
+                    )),
+                }
+            }
             other => Err(Diagnostic::new(
                 DiagnosticKind::EvalError,
                 format!("unknown builtin '{}'", other),
@@ -2439,5 +2527,42 @@ mod tests {
 
         // Static type error when passing Int to trim
         assert!(check_only("let bad = trim(42)").is_err());
+    }
+
+    #[test]
+    fn self_field_inference_and_collection_builtins_work() {
+        // Static type checking of `self.a` catches Int + String at compile time!
+        let err = check_only("let r = { a = 10, b = self.a + \"oops\" }").unwrap_err();
+        assert!(err.message.contains("requires Int"), "{}", err.message);
+
+        // `ProjectList` missing field gives typo hint
+        let err2 = check_only("let r = { alpha = 1, beta = 2 }\nlet p = r.{ alpa }").unwrap_err();
+        assert!(
+            err2.help.as_deref().unwrap_or("").contains("alpha"),
+            "{:?}",
+            err2
+        );
+
+        let src = r#"
+            let cfg = { b = 2, a = 1 }
+            let ks = keys(cfg)
+            let dedup = unique(["jq", "curl", "jq", "git"])
+            let flat = flatten([[1, 2], [3], [4, 5]])
+            let ok = assert(len(dedup) == 3, "expected 3 unique tools")
+        "#;
+        let (_, out) = check_and_eval(src).expect("builtins should eval");
+        assert_eq!(out.bindings["ks"].to_json().unwrap(), serde_json::json!(["a", "b"]));
+        assert_eq!(
+            out.bindings["dedup"].to_json().unwrap(),
+            serde_json::json!(["jq", "curl", "git"])
+        );
+        assert_eq!(
+            out.bindings["flat"].to_json().unwrap(),
+            serde_json::json!([1, 2, 3, 4, 5])
+        );
+        assert_eq!(out.bindings["ok"].to_json().unwrap(), serde_json::json!(true));
+
+        let fail = check_and_eval("let x = assert(false, \"boom\")").unwrap_err();
+        assert!(fail.message.contains("assertion failed: boom"), "{}", fail.message);
     }
 }
