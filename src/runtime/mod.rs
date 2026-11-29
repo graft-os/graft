@@ -218,15 +218,17 @@ pub fn materialize_shims_filtered(
                     continue;
                 };
 
+                let env_setup = build_shim_env_setup(rootfs, &name);
                 let is_elf = bytes.len() >= 4 && &bytes[..4] == b"\x7fELF";
                 let script_opt = if is_elf && elf_has_interp(&bytes) {
                     let Some(ref ld) = loader_rel else {
                         continue;
                     };
                     Some(format!(
-                        "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\nexec \"$R/{ld}\" --argv0 {argv0} --library-path \"{libs}\" \"$R/{rel}\" \"$@\"\n",
+                        "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\n{env_setup}exec \"$R/{ld}\" --argv0 {argv0} --library-path \"{libs}\" \"$R/{rel}\" \"$@\"\n",
                         env_path = sh_quote(&format!("/graft-envs/{}/rootfs", env_dir_name)),
                         host = host_quoted,
+                        env_setup = env_setup,
                         ld = ld,
                         argv0 = sh_quote(&name),
                         libs = lib_path_expr,
@@ -235,9 +237,10 @@ pub fn materialize_shims_filtered(
                 } else if is_elf {
                     // Static ELF binary: execute directly without passing to ld-linux!
                     Some(format!(
-                        "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\nexec \"$R/{rel}\" \"$@\"\n",
+                        "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\n{env_setup}exec \"$R/{rel}\" \"$@\"\n",
                         env_path = sh_quote(&format!("/graft-envs/{}/rootfs", env_dir_name)),
                         host = host_quoted,
+                        env_setup = env_setup,
                         rel = real_rel,
                     ))
                 } else if bytes.starts_with(b"#!") {
@@ -246,6 +249,7 @@ pub fn materialize_shims_filtered(
                         &bytes,
                         &env_dir_name,
                         &host_quoted,
+                        &env_setup,
                         loader_rel.as_deref(),
                         &lib_path_expr,
                         &real_rel,
@@ -351,6 +355,17 @@ pub fn materialize_build_shims(
                 std::os::unix::fs::symlink(&abs, &dst)
                     .map_err(|e| format!("symlink build bin {}: {}", name, e))?;
             }
+        } else if bytes.starts_with(b"#!") {
+            if let Some(wrapper) =
+                build_host_script_wrapper(tc_rootfs, &abs, &bytes, loader.as_deref(), &lib_path)
+            {
+                fs::write(&dst, wrapper)
+                    .map_err(|e| format!("write build script shim {}: {}", name, e))?;
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
+            } else {
+                std::os::unix::fs::symlink(&abs, &dst)
+                    .map_err(|e| format!("symlink build bin {}: {}", name, e))?;
+            }
         } else {
             std::os::unix::fs::symlink(&abs, &dst)
                 .map_err(|e| format!("symlink build bin {}: {}", name, e))?;
@@ -368,13 +383,107 @@ pub fn materialize_build_shims(
     Ok(exposed)
 }
 
+/// Emits targeted, non-polluting environment variable defaults for host/isolated shims
+/// so multi-file ecosystems (CA bundles, git-core helpers, Python stdlib, terminfo) work
+/// seamlessly on any Linux host without mutating ELF binaries.
+fn build_shim_env_setup(rootfs: &Path, bin_name: &str) -> String {
+    let mut out = String::new();
+    if rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file() {
+        out.push_str(
+            "[ -n \"${SSL_CERT_FILE:-}\" ] || [ ! -f \"$R/etc/ssl/certs/ca-certificates.crt\" ] || export SSL_CERT_FILE=\"$R/etc/ssl/certs/ca-certificates.crt\"\n",
+        );
+    }
+    if rootfs.join("usr/share/terminfo").is_dir() {
+        out.push_str(
+            "[ -n \"${TERMINFO_DIRS:-}\" ] || export TERMINFO_DIRS=\"$R/usr/share/terminfo:/usr/share/terminfo\"\n",
+        );
+    }
+    if bin_name.starts_with("git") && rootfs.join("usr/lib/git-core").is_dir() {
+        out.push_str("[ -n \"${GIT_EXEC_PATH:-}\" ] || export GIT_EXEC_PATH=\"$R/usr/lib/git-core\"\n");
+        if rootfs.join("usr/share/git-core/templates").is_dir() {
+            out.push_str(
+                "[ -n \"${GIT_TEMPLATE_DIR:-}\" ] || export GIT_TEMPLATE_DIR=\"$R/usr/share/git-core/templates\"\n",
+            );
+        }
+    }
+    if bin_name.starts_with("python") && has_python_stdlib(rootfs) {
+        out.push_str("[ -n \"${PYTHONHOME:-}\" ] || export PYTHONHOME=\"$R/usr\"\n");
+    }
+    out
+}
+
+fn has_python_stdlib(rootfs: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(rootfs.join("usr/lib")) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().to_string();
+        name.starts_with("python3.") && e.path().is_dir()
+    })
+}
+
+fn build_host_script_wrapper(
+    tc_rootfs: &Path,
+    script_abs: &Path,
+    bytes: &[u8],
+    loader: Option<&Path>,
+    lib_path: &str,
+) -> Option<String> {
+    let (interp_raw, interp_arg) = parse_shebang(bytes)?;
+    let interp_name = Path::new(&interp_raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sh");
+    // POSIX `/bin/sh` is universally available on Linux hosts; keep plain symlink for simple sh scripts.
+    if interp_raw == "/bin/sh" {
+        return None;
+    }
+    let interp_path = resolve_bin_in_rootfs(tc_rootfs, &interp_raw)?;
+    let interp_bytes = fs::read(&interp_path).ok()?;
+    let interp_is_dyn =
+        interp_bytes.len() >= 4 && &interp_bytes[..4] == b"\x7fELF" && elf_has_interp(&interp_bytes);
+    let extra_arg = interp_arg
+        .map(|a| format!(" {}", sh_quote(&a)))
+        .unwrap_or_default();
+    let root_quoted = sh_quote(&tc_rootfs.display().to_string());
+    let env_setup = build_shim_env_setup(tc_rootfs, interp_name);
+
+    if interp_is_dyn {
+        let ld = loader?;
+        Some(format!(
+            "#!/bin/sh\nR={root}\n{env_setup}exec {ld} --argv0 {argv0} --library-path {libs} {interp}{earg} {script} \"$@\"\n",
+            root = root_quoted,
+            env_setup = env_setup,
+            ld = sh_quote(&ld.display().to_string()),
+            argv0 = sh_quote(interp_name),
+            libs = sh_quote(lib_path),
+            interp = sh_quote(&interp_path.display().to_string()),
+            earg = extra_arg,
+            script = sh_quote(&script_abs.display().to_string()),
+        ))
+    } else {
+        Some(format!(
+            "#!/bin/sh\nR={root}\n{env_setup}exec {interp}{earg} {script} \"$@\"\n",
+            root = root_quoted,
+            env_setup = env_setup,
+            interp = sh_quote(&interp_path.display().to_string()),
+            earg = extra_arg,
+            script = sh_quote(&script_abs.display().to_string()),
+        ))
+    }
+}
+
 fn parse_shebang(bytes: &[u8]) -> Option<(String, Option<String>)> {
     let first_line = bytes.split(|&b| b == b'\n').next()?;
     let line = std::str::from_utf8(first_line).ok()?.strip_prefix("#!")?.trim();
     let mut parts = line.split_whitespace();
     let interp = parts.next()?.to_string();
-    let arg = parts.next().map(str::to_string);
+    let mut arg = parts.next().map(str::to_string);
     if interp.ends_with("/env") {
+        // Skip env options like `-S` (`#!/usr/bin/env -S python3 -u`)
+        while arg.as_deref().map(|a| a.starts_with('-')).unwrap_or(false) {
+            arg = parts.next().map(str::to_string);
+        }
         let real_interp = arg?;
         Some((real_interp, parts.next().map(str::to_string)))
     } else {
@@ -382,11 +491,13 @@ fn parse_shebang(bytes: &[u8]) -> Option<(String, Option<String>)> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_script_shim(
     rootfs: &Path,
     bytes: &[u8],
     env_dir_name: &str,
     host_quoted: &str,
+    env_setup: &str,
     loader_rel: Option<&str>,
     lib_path_expr: &str,
     script_rel: &str,
@@ -405,13 +516,22 @@ fn build_script_shim(
         .map(|a| format!(" {}", sh_quote(&a)))
         .unwrap_or_default();
     let env_path = sh_quote(&format!("/graft-envs/{}/rootfs", env_dir_name));
+    let mut full_setup = env_setup.to_string();
+    let interp_setup = build_shim_env_setup(rootfs, interp_name);
+    for line in interp_setup.lines() {
+        if !full_setup.contains(line) {
+            full_setup.push_str(line);
+            full_setup.push('\n');
+        }
+    }
 
     if interp_is_dyn {
         let ld = loader_rel?;
         Some(format!(
-            "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\nexec \"$R/{ld}\" --argv0 {argv0} --library-path \"{libs}\" \"$R/{irel}\"{earg} \"$R/{srel}\" \"$@\"\n",
+            "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\n{env_setup}exec \"$R/{ld}\" --argv0 {argv0} --library-path \"{libs}\" \"$R/{irel}\"{earg} \"$R/{srel}\" \"$@\"\n",
             env_path = env_path,
             host = host_quoted,
+            env_setup = full_setup,
             ld = ld,
             argv0 = sh_quote(interp_name),
             libs = lib_path_expr,
@@ -421,9 +541,10 @@ fn build_script_shim(
         ))
     } else {
         Some(format!(
-            "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\nexec \"$R/{irel}\"{earg} \"$R/{srel}\" \"$@\"\n",
+            "#!/bin/sh\nR={env_path}\n[ -d \"$R\" ] || R={host}\n{env_setup}exec \"$R/{irel}\"{earg} \"$R/{srel}\" \"$@\"\n",
             env_path = env_path,
             host = host_quoted,
+            env_setup = full_setup,
             irel = interp_rel,
             earg = extra_arg,
             srel = script_rel,
@@ -1355,6 +1476,41 @@ mod tests {
 
         let alias_s = fs::read_to_string(shim_dir.join("dyn-alias")).unwrap();
         assert!(alias_s.contains("--argv0 'dyn-alias'") && alias_s.contains("usr/bin/dyn-tool"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_shebang_handles_env_flags_and_targeted_env_setup() {
+        assert_eq!(
+            parse_shebang(b"#!/usr/bin/env -S python3 -u\nprint(1)\n"),
+            Some(("python3".into(), Some("-u".into())))
+        );
+        assert_eq!(
+            parse_shebang(b"#!/usr/bin/env bash\necho ok\n"),
+            Some(("bash".into(), None))
+        );
+
+        let base = std::env::temp_dir().join(format!("graft-shim-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("etc/ssl/certs")).unwrap();
+        fs::write(base.join("etc/ssl/certs/ca-certificates.crt"), b"CERT").unwrap();
+        fs::create_dir_all(base.join("usr/lib/git-core")).unwrap();
+        fs::create_dir_all(base.join("usr/lib/python3.13")).unwrap();
+
+        let py_env = build_shim_env_setup(&base, "python3");
+        assert!(py_env.contains("PYTHONHOME"), "{}", py_env);
+        assert!(py_env.contains("SSL_CERT_FILE"), "{}", py_env);
+        assert!(!py_env.contains("GIT_EXEC_PATH"), "{}", py_env);
+
+        let git_env = build_shim_env_setup(&base, "git");
+        assert!(git_env.contains("GIT_EXEC_PATH"), "{}", git_env);
+        assert!(!git_env.contains("PYTHONHOME"), "{}", git_env);
+
+        let jq_env = build_shim_env_setup(&base, "jq");
+        assert!(jq_env.contains("SSL_CERT_FILE"), "{}", jq_env);
+        assert!(!jq_env.contains("PYTHONHOME"), "{}", jq_env);
+        assert!(!jq_env.contains("GIT_EXEC_PATH"), "{}", jq_env);
 
         let _ = fs::remove_dir_all(&base);
     }

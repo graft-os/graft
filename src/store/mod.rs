@@ -2,7 +2,7 @@ pub mod lockfile;
 
 use crate::registry::PackageMeta;
 use flate2::bufread::GzDecoder;
-use lockfile::LockedPackage;
+use lockfile::{LockedEnv, LockedPackage};
 use ruzstd::StreamingDecoder;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -141,6 +141,55 @@ impl Store {
         }
         bins.sort();
         bins
+    }
+
+    /// Collects the executable binary names belonging to the requested `locked.roots` packages,
+    /// including binaries literally named after a root metapackage (e.g. Debian `python3` whose
+    /// `/usr/bin/python3` symlink lives in `python3-minimal`, or `vim-tiny` -> `vim` via
+    /// alternatives) while preventing unrelated transitive dependency tools from leaking.
+    pub fn collect_root_bins(&self, locked: &LockedEnv, rootfs: &Path) -> Option<Vec<String>> {
+        let mut bins = Vec::new();
+        for root in &locked.roots {
+            let mut found_for_root = false;
+            for lp in &locked.packages {
+                if &lp.name == root {
+                    for b in self.list_package_bins(&lp.sha256) {
+                        found_for_root = true;
+                        if !bins.contains(&b) {
+                            bins.push(b);
+                        }
+                    }
+                }
+            }
+            // Always expose a binary matching the requested root package name itself if present
+            // in the materialized rootfs (handles Debian metapackages like `python3` -> `python3-minimal`).
+            if rootfs.join("usr/bin").join(root).symlink_metadata().is_ok()
+                || rootfs.join("bin").join(root).symlink_metadata().is_ok()
+            {
+                found_for_root = true;
+                if !bins.contains(root) {
+                    bins.push(root.clone());
+                }
+            }
+            if !found_for_root {
+                if let Some((prefix, _)) = root.split_once('-') {
+                    if rootfs.join("usr/bin").join(prefix).symlink_metadata().is_ok()
+                        || rootfs.join("bin").join(prefix).symlink_metadata().is_ok()
+                    {
+                        let p = prefix.to_string();
+                        if !bins.contains(&p) {
+                            bins.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if bins.is_empty() {
+            None
+        } else {
+            bins.sort();
+            Some(bins)
+        }
     }
 
     /// Download any supported distro package archive (`.apk`, `.deb`, `.pkg.tar.zst`, `.pkg.tar.xz`, `.pkg.tar.gz`),

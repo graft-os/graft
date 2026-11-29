@@ -124,8 +124,8 @@ impl HomeManager {
             for lp in &locked.packages {
                 locked_pkg_shas.insert(lp.sha256.clone());
             }
-            let allow = collect_root_bins(store, &locked);
             let (hash, rootfs) = store.materialize_fhs_env(&locked.domain, &locked.packages)?;
+            let allow = store.collect_root_bins(&locked, &rootfs);
             let shim_dir = store.root.join("envs").join(&hash).join("home-shims");
             runtime::materialize_shims_filtered(&shim_dir, &[(hash.clone(), rootfs, allow)])?;
             link_bin_dir(&shim_dir, &bin_dir, &mut bins_set)?;
@@ -138,8 +138,8 @@ impl HomeManager {
             for lp in &locked.packages {
                 locked_pkg_shas.insert(lp.sha256.clone());
             }
-            let allow = collect_root_bins(store, &locked);
             let (hash, rootfs) = store.materialize_fhs_env(&locked.domain, &locked.packages)?;
+            let allow = store.collect_root_bins(&locked, &rootfs);
             let shim_dir = store.root.join("envs").join(&hash).join("home-shims");
             runtime::materialize_shims_filtered(&shim_dir, &[(hash.clone(), rootfs, allow)])?;
             link_bin_dir(&shim_dir, &bin_dir, &mut bins_set)?;
@@ -451,24 +451,6 @@ fn resolve_and_fetch(env: &EnvSpec, store: &Store) -> Result<LockedEnv, String> 
         roots: resolved.roots,
         packages: locked_pkgs,
     })
-}
-
-fn collect_root_bins(store: &Store, locked: &LockedEnv) -> Option<Vec<String>> {
-    let mut bins = Vec::new();
-    for lp in &locked.packages {
-        if locked.roots.contains(&lp.name) {
-            for b in store.list_package_bins(&lp.sha256) {
-                if !bins.contains(&b) {
-                    bins.push(b);
-                }
-            }
-        }
-    }
-    if bins.is_empty() {
-        None
-    } else {
-        Some(bins)
-    }
 }
 
 fn link_bin_dir(

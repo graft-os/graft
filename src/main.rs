@@ -272,9 +272,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                             }],
                         };
                         let locked = resolve_and_fetch_env(&env, &store, false)?;
-                        let allow = collect_root_bins(&store, &locked);
                         let (hash, rootfs) =
                             store.materialize_fhs_env(&locked.domain, &locked.packages)?;
+                        let allow = store.collect_root_bins(&locked, &rootfs);
                         let shim_dir = store.root.join("envs").join(&hash).join("profile-shims");
                         runtime::materialize_shims_filtered(
                             &shim_dir,
@@ -373,9 +373,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                         }
                         Value::App(app) => {
                             let locked = resolve_and_fetch_env(&app.env, &store, false)?;
-                            let allow = collect_root_bins(&store, &locked);
                             let (hash, rootfs) =
                                 store.materialize_fhs_env(&locked.domain, &locked.packages)?;
+                            let allow = store.collect_root_bins(&locked, &rootfs);
                             let shim_dir =
                                 store.root.join("envs").join(&hash).join("profile-shims");
                             runtime::materialize_shims_filtered(
@@ -411,9 +411,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                                 packages: vec![pkg.clone()],
                             };
                             let locked = resolve_and_fetch_env(&env, &store, false)?;
-                            let allow = collect_root_bins(&store, &locked);
                             let (hash, rootfs) =
                                 store.materialize_fhs_env(&locked.domain, &locked.packages)?;
+                            let allow = store.collect_root_bins(&locked, &rootfs);
                             let shim_dir =
                                 store.root.join("envs").join(&hash).join("profile-shims");
                             runtime::materialize_shims_filtered(
@@ -1207,24 +1207,6 @@ fn run_installable(
     }
 }
 
-fn collect_root_bins(store: &Store, locked: &LockedEnv) -> Option<Vec<String>> {
-    let mut bins = Vec::new();
-    for lp in &locked.packages {
-        if locked.roots.contains(&lp.name) {
-            for b in store.list_package_bins(&lp.sha256) {
-                if !bins.contains(&b) {
-                    bins.push(b);
-                }
-            }
-        }
-    }
-    if bins.is_empty() {
-        None
-    } else {
-        Some(bins)
-    }
-}
-
 fn materialize_env_and_shims(
     lockfile: &Lockfile,
     store: &Store,
@@ -1259,7 +1241,7 @@ fn materialize_env_and_shims(
         }
         if k.starts_with("tool-") {
             let (h, rf) = store.materialize_fhs_env(&env.domain, &env.packages)?;
-            let allow = collect_root_bins(store, env);
+            let allow = store.collect_root_bins(env, &rf);
             isolated_apps.push((h, rf, allow));
         }
     }
