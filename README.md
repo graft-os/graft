@@ -103,6 +103,9 @@ cargo test
 # 2. Evaluate open record overrides & Unison-style canonical AST hashes
 cargo run -- eval examples/override.graft --hashes
 
+# 2b. Interactive REPL (`:t expr`, `:env`, `:load file`, `:reset`, `:q`)
+cargo run -- repl examples/override.graft
+
 # 3. Local module imports + pattern matching
 cargo run -- eval examples/module_match.graft
 

@@ -278,6 +278,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<StoreAction>,
     },
+    /// Interactive REPL: evaluate expressions and build up `let` bindings (`:help` for commands)
+    Repl {
+        /// Optional .graft file to load into the session first
+        file: Option<PathBuf>,
+    },
     /// Generate shell completion scripts for bash, zsh, or fish
     Completions {
         /// Target shell (`bash`, `zsh`, or `fish`)
