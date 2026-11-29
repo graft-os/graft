@@ -103,6 +103,34 @@ pub fn find_package_reference(src: &str, name: &str) -> Option<span::Span> {
     None
 }
 
+/// Finds where a (nested) record field is defined, e.g. `["services", "dns"]` matches the
+/// `dns = ...` key inside the first `services = { ... }`, and `["files", "/etc/motd"]`
+/// matches a quoted key. Falls back to the deepest prefix of `path` that was found.
+pub fn find_field_definition(src: &str, path: &[&str]) -> Option<span::Span> {
+    use lexer::{Lexer, RawStringChunk, TokenKind};
+    let tokens = Lexer::new(src).tokenize().ok()?;
+    let key_at = |i: usize, name: &str| -> bool {
+        let is_name = match &tokens[i].kind {
+            TokenKind::Ident(s) => s == name,
+            TokenKind::StringParts(parts) => {
+                matches!(parts.as_slice(), [RawStringChunk::Lit(s)] if s == name)
+            }
+            _ => false,
+        };
+        is_name && tokens.get(i + 1).is_some_and(|t| t.kind == TokenKind::Eq)
+    };
+    let mut found = None;
+    let mut from = 0;
+    for name in path {
+        let Some(i) = (from..tokens.len()).find(|&i| key_at(i, name)) else {
+            break;
+        };
+        found = Some(tokens[i].span);
+        from = i + 1;
+    }
+    found
+}
+
 /// If `err` is a "no package provides 'x'" resolution error and `x` appears in `src`,
 /// renders it as a source diagnostic pointing at the reference.
 pub fn annotate_resolution_error(err: &str, filename: &str, src: &str) -> Option<String> {
@@ -131,6 +159,18 @@ fn registry_name_only(spec: &str) -> &str {
 #[cfg(test)]
 mod locate_tests {
     use super::*;
+
+    #[test]
+    fn finds_nested_field_definitions() {
+        let src = "let s = system {\n  hostname = \"x\",\n  services = {\n    dns = { after = [\"net\"] },\n  },\n  files = { \"/etc/motd\" = \"hi\" },\n}\n";
+        let at = |p: &[&str]| find_field_definition(src, p).map(|sp| &src[sp.start..sp.end]);
+        assert_eq!(at(&["hostname"]), Some("hostname"));
+        assert_eq!(at(&["services", "dns"]), Some("dns"));
+        assert_eq!(at(&["files", "/etc/motd"]), Some("\"/etc/motd\""));
+        // Unknown leaf: falls back to the parent key.
+        assert_eq!(at(&["services", "nope"]), Some("services"));
+        assert_eq!(at(&["nothing"]), None);
+    }
 
     #[test]
     fn finds_field_and_projection_references() {

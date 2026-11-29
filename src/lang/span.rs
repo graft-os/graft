@@ -33,6 +33,8 @@ pub enum DiagnosticKind {
     ParseError,
     TypeError,
     EvalError,
+    /// Semantic checks on an evaluated value (e.g. `graft-os check` system validation).
+    ValidationError,
 }
 
 impl fmt::Display for DiagnosticKind {
@@ -42,6 +44,7 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::ParseError => write!(f, "parse error"),
             DiagnosticKind::TypeError => write!(f, "type error"),
             DiagnosticKind::EvalError => write!(f, "eval error"),
+            DiagnosticKind::ValidationError => write!(f, "validation error"),
         }
     }
 }
