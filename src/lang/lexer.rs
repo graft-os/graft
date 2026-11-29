@@ -63,6 +63,66 @@ pub enum TokenKind {
     Eof,
 }
 
+impl std::fmt::Display for TokenKind {
+    /// Human-readable token for diagnostics (`found ']'`, `found identifier 'b'`).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use TokenKind::*;
+        let sym = match self {
+            Ident(s) => return write!(f, "identifier '{}'", s),
+            Int(n) => return write!(f, "number {}", n),
+            Path(p) => return write!(f, "path {}", p),
+            StringParts(_) => return write!(f, "string literal"),
+            Eof => return write!(f, "end of file"),
+            Import => "import",
+            From => "from",
+            Let => "let",
+            In => "in",
+            Fn => "fn",
+            If => "if",
+            Then => "then",
+            Else => "else",
+            Match => "match",
+            True => "true",
+            False => "false",
+            SelfKw => "self",
+            SuperKw => "super",
+            CmdKw => "cmd",
+            LParen => "(",
+            RParen => ")",
+            LBrace => "{",
+            RBrace => "}",
+            LBracket => "[",
+            RBracket => "]",
+            Comma => ",",
+            Colon => ":",
+            Semicolon => ";",
+            Dot => ".",
+            DotDot => "..",
+            Arrow => "->",
+            Backslash => "\\",
+            Eq => "=",
+            EqEq => "==",
+            BangEq => "!=",
+            Lt => "<",
+            Le => "<=",
+            Gt => ">",
+            Ge => ">=",
+            Plus => "+",
+            PlusPlus => "++",
+            Minus => "-",
+            Star => "*",
+            Slash => "/",
+            Percent => "%",
+            Amp => "&",
+            AmpAmp => "&&",
+            PipePipe => "||",
+            PipeGt => "|>",
+            Bang => "!",
+        };
+        write!(f, "'{}'", sym)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RawStringChunk {
     Lit(String),

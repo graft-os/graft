@@ -8,6 +8,8 @@ pub struct Parser {
     allow_brace_call: bool,
     /// Exact byte extent (first token start, last token end) of each top-level item.
     item_extents: Vec<(usize, usize)>,
+    /// `starts_line[i]`: a line break separates token `i` from the token before it.
+    starts_line: Vec<bool>,
 }
 
 /// A parsed file plus the layout facts `graft fmt` needs.
@@ -18,26 +20,40 @@ pub struct SourceLayout {
 }
 
 impl Parser {
-    pub fn parse_source(src: &str) -> Result<Program, Diagnostic> {
-        let tokens = Lexer::new(src).tokenize()?;
-        let mut p = Self {
+    fn from_tokens(tokens: Vec<Token>, src: &str, base_offset: usize) -> Self {
+        let mut starts_line = Vec::with_capacity(tokens.len());
+        let mut prev_end = base_offset;
+        for (i, t) in tokens.iter().enumerate() {
+            let gap = src
+                .get(prev_end.saturating_sub(base_offset)..t.span.start.saturating_sub(base_offset))
+                .unwrap_or("");
+            starts_line.push(i > 0 && gap.contains('\n'));
+            prev_end = t.span.end.max(prev_end);
+        }
+        Self {
             tokens,
             pos: 0,
             allow_brace_call: true,
             item_extents: Vec::new(),
-        };
+            starts_line,
+        }
+    }
+
+    /// The next token starts a new line (juxtaposed arguments must not).
+    fn at_line_start(&self) -> bool {
+        self.starts_line.get(self.pos).copied().unwrap_or(false)
+    }
+
+    pub fn parse_source(src: &str) -> Result<Program, Diagnostic> {
+        let tokens = Lexer::new(src).tokenize()?;
+        let mut p = Self::from_tokens(tokens, src, 0);
         p.parse_program()
     }
 
     /// Parses `src`, also returning top-level item extents and comment spans.
     pub fn parse_layout(src: &str) -> Result<SourceLayout, Diagnostic> {
         let (tokens, comments) = Lexer::new(src).tokenize_with_comments()?;
-        let mut p = Self {
-            tokens,
-            pos: 0,
-            allow_brace_call: true,
-            item_extents: Vec::new(),
-        };
+        let mut p = Self::from_tokens(tokens, src, 0);
         let program = p.parse_program()?;
         Ok(SourceLayout {
             program,
@@ -48,12 +64,7 @@ impl Parser {
 
     pub fn parse_expr_from_str(src: &str, base_offset: usize) -> Result<Expr, Diagnostic> {
         let tokens = Lexer::with_offset(src, base_offset).tokenize()?;
-        let mut p = Self {
-            tokens,
-            pos: 0,
-            allow_brace_call: true,
-            item_extents: Vec::new(),
-        };
+        let mut p = Self::from_tokens(tokens, src, base_offset);
         let expr = p.parse_expr()?;
         if !p.is_eof() {
             let tok = p.peek().clone();
@@ -91,11 +102,18 @@ impl Parser {
         if tok.kind == expected {
             Ok(self.bump())
         } else {
-            Err(Diagnostic::new(
+            let mut d = Diagnostic::new(
                 DiagnosticKind::ParseError,
-                format!("expected {}, found {:?}", label, tok.kind),
+                format!("expected {}, found {}", label, tok.kind),
                 tok.span,
-            ))
+            );
+            if matches!(expected, TokenKind::RBracket | TokenKind::RBrace | TokenKind::RParen)
+                && self.at_line_start()
+                && tok.kind != TokenKind::Eof
+            {
+                d = d.with_help("is a ',' missing at the end of the previous line?");
+            }
+            Err(d)
         }
     }
 
@@ -108,7 +126,7 @@ impl Parser {
             TokenKind::From => Ok(("from".to_string(), tok.span)),
             other => Err(Diagnostic::new(
                 DiagnosticKind::ParseError,
-                format!("expected {}, found {:?}", label, other),
+                format!("expected {}, found {}", label, other),
                 tok.span,
             )),
         }
@@ -333,7 +351,7 @@ impl Parser {
             }
             other => Err(Diagnostic::new(
                 DiagnosticKind::ParseError,
-                format!("expected type expression, found {:?}", other),
+                format!("expected type expression, found {}", other),
                 start,
             )),
         }
@@ -397,7 +415,7 @@ impl Parser {
                     TokenKind::Int(n) => Ok(Pattern::Int(-n)),
                     other => Err(Diagnostic::new(
                         DiagnosticKind::ParseError,
-                        format!("expected integer after '-' in pattern, found {:?}", other),
+                        format!("expected integer after '-' in pattern, found {}", other),
                         next.span,
                     )),
                 }
@@ -418,7 +436,7 @@ impl Parser {
             }
             other => Err(Diagnostic::new(
                 DiagnosticKind::ParseError,
-                format!("expected pattern, found {:?}", other),
+                format!("expected pattern, found {}", other),
                 tok.span,
             )),
         }
@@ -784,7 +802,9 @@ impl Parser {
                 // Ergonomic ML-style single-argument application:
                 // e.g. `shell { env = ... }`, `compose [ alpine.jq ]`,
                 // `compose alpine.{ busybox, jq }`, `isolate arch.neovim`
-                TokenKind::LBrace if self.allow_brace_call && is_callable_head(&expr) => {
+                TokenKind::LBrace
+                    if self.allow_brace_call && is_callable_head(&expr) && !self.at_line_start() =>
+                {
                     let arg = self.parse_record()?;
                     let span = expr.span.merge(arg.span);
                     expr = Expr::new(
@@ -795,7 +815,7 @@ impl Parser {
                         span,
                     );
                 }
-                TokenKind::LBracket if is_callable_head(&expr) => {
+                TokenKind::LBracket if is_callable_head(&expr) && !self.at_line_start() => {
                     let arg = self.parse_list()?;
                     let span = expr.span.merge(arg.span);
                     expr = Expr::new(
@@ -813,7 +833,7 @@ impl Parser {
                 | TokenKind::True
                 | TokenKind::False
                 | TokenKind::CmdKw
-                    if is_callable_head(&expr) =>
+                    if is_callable_head(&expr) && !self.at_line_start() =>
                 {
                     let arg = self.parse_primary()?;
                     let span = expr.span.merge(arg.span);
@@ -827,6 +847,7 @@ impl Parser {
                 }
                 TokenKind::Ident(_)
                     if is_callable_head(&expr)
+                        && !self.at_line_start()
                         && !matches!(self.peek_next().kind, TokenKind::Eq) =>
                 {
                     let arg = self.parse_postfix()?;
@@ -891,7 +912,7 @@ impl Parser {
                     }
                     other => Err(Diagnostic::new(
                         DiagnosticKind::ParseError,
-                        format!("expected string literal after 'cmd', found {:?}", other),
+                        format!("expected string literal after 'cmd', found {}", other),
                         str_tok.span,
                     )),
                 }
@@ -1020,4 +1041,33 @@ fn is_callable_head(expr: &Expr) -> bool {
             // Only reachable as a parenthesised `(\x -> ...)` (a bare lambda body is greedy).
             | ExprKind::Lambda { .. }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Parser;
+    use crate::lang::ast::{ExprKind, Item};
+
+    #[test]
+    fn juxtaposition_does_not_cross_line_breaks() {
+        // Same line: `isolate alpine.jq` is a call.
+        let p = Parser::parse_source("let a = [isolate alpine.jq, f x]").unwrap();
+        let Item::Let { value, .. } = &p.items[0] else { panic!() };
+        let ExprKind::List(items) = &value.kind else { panic!() };
+        assert!(items.iter().all(|i| matches!(i.kind, ExprKind::Call { .. })));
+
+        // Missing comma between lines: an error with a hint instead of `alpine.jq(isolate ...)`.
+        let err = Parser::parse_source("let a = [\n  isolate alpine.jq\n  isolate alpine.curl\n]").unwrap_err();
+        assert_eq!(err.message, "expected ']', found identifier 'isolate'");
+        assert_eq!(err.help.as_deref(), Some("is a ',' missing at the end of the previous line?"));
+        let err = Parser::parse_source("let r = {\n  a = f\n  b = 2\n}").unwrap_err();
+        assert!(err.message.contains("found identifier 'b'"), "{}", err.message);
+        assert!(err.help.is_some());
+
+        // A bare expression on the next line is a new item, not an argument.
+        let p = Parser::parse_source("let xs = range(1, 5)\nxs").unwrap();
+        assert_eq!(p.items.len(), 2);
+        // Multi-line arguments that *start* on the callee's line still work.
+        assert!(Parser::parse_source("let s = shell {\n  vars = {},\n}").is_ok());
+    }
 }
