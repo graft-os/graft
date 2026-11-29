@@ -124,8 +124,10 @@ cargo run -- develop debian#jq,curl      # ad-hoc interactive Debian Trixie dev 
 # 7. Mix Debian Trixie mawk + isolated Arch CLI jq in ONE pipeline!
 cargo run -- run examples/cross_distro.graft -- sh -c 'echo "{\"v\":\"cross-distro\"}" | jq -r .v | mawk "{ print toupper(\$0) }"'
 
-# 8. Run a declarative sandboxed build with CA output hashing
+# 8. Run a declarative sandboxed build (or multi-stage CA build DAG with early-cutoff!)
 cargo run -- build examples/custom_build.graft
+cargo run -- build examples/build_dag.graft
+cargo run -- run examples/build_dag.graft
 
 # 9. Scaffold, inspect closures, search, install, remove & roll back packages
 cargo run -- doctor

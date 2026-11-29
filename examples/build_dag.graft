@@ -1,0 +1,31 @@
+-- Multi-stage Content-Addressed Build DAG with Early-Cutoff Invalidation!
+--
+-- Stage 1 (`codegen`) generates a data header / helper binary into `$OUT`.
+-- Stage 2 (`app`) declares `inputs = [ codegen ]`, mounting Stage 1 read-only at
+-- `/inputs/codegen` (`$INPUT_CODEGEN`) and adding `/inputs/codegen/bin` to `$PATH`.
+--
+-- Because Stage 2's cache key hashes Stage 1's CA *output* hash (not its script),
+-- editing `codegen` in a way that emits identical output bytes triggers an instant
+-- early-cutoff cache hit for `app`!
+--
+-- Try:
+--   graft build examples/build_dag.graft
+--   graft run examples/build_dag.graft
+
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
+
+let tc = compose debian.{ bash, coreutils }
+
+let codegen = build {
+  name = "codegen",
+  toolchain = tc,
+  run = cmd "mkdir -p \"$OUT/bin\" \"$OUT/share\" && printf '#!/bin/sh\\necho \"Graft CA DAG v1\"\\n' > \"$OUT/bin/gen-banner\" && chmod +x \"$OUT/bin/gen-banner\" && echo '42' > \"$OUT/share/magic.txt\"",
+}
+
+let default = build {
+  name = "dag-app",
+  main = "dag-app",
+  toolchain = tc,
+  inputs = [ codegen ],
+  run = cmd "mkdir -p \"$OUT/bin\" && BANNER=\"$(gen-banner)\" && MAGIC=\"$(cat \"$INPUT_CODEGEN/share/magic.txt\")\" && printf '#!/bin/sh\\necho \"%s (magic=%s)\"\\n' \"$BANNER\" \"$MAGIC\" > \"$OUT/bin/dag-app\" && chmod +x \"$OUT/bin/dag-app\"",
+}

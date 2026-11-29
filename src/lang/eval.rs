@@ -70,6 +70,8 @@ pub struct BuildSpec {
     pub run: CmdSpec,
     pub main: Option<String>,
     pub vars: BTreeMap<String, String>,
+    /// Upstream `build { ... }` outputs mounted read-only at `/inputs/<name>` (with early-cutoff CA hashing)
+    pub inputs: Vec<BuildSpec>,
     /// Allow network access inside the build sandbox (impure; default `false`).
     pub network: bool,
     /// Directory of the `.graft` file that defined this build (so imported modules resolve `src = ./.` accurately)
@@ -932,6 +934,13 @@ impl Evaluator {
                 if let Some(Value::Bool(n)) = map.get("network") {
                     b.network = *n;
                 }
+                if let Some(Value::List(inps)) = map.get("inputs") {
+                    for inp in inps {
+                        if let Value::Build(dep) = inp {
+                            b.inputs.push(dep.clone());
+                        }
+                    }
+                }
                 if let Some(Value::Record(vr)) = map.get("vars") {
                     for (k, v) in self.force_record_to_map(vr)? {
                         b.vars.insert(k, value_to_plain_string(&v));
@@ -1336,6 +1345,21 @@ impl Evaluator {
                         vars.insert(k, value_to_plain_string(&v));
                     }
                 }
+                let mut inputs = Vec::new();
+                if let Some(Value::List(items)) = rec.get("inputs") {
+                    for it in items {
+                        match it {
+                            Value::Build(dep) => inputs.push(dep.clone()),
+                            other => {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::EvalError,
+                                    format!("build.inputs item must be Build, got {}", other),
+                                    span,
+                                ))
+                            }
+                        }
+                    }
+                }
                 let network = matches!(rec.get("network"), Some(Value::Bool(true)));
                 let run = match rec.get("run") {
                     Some(Value::Cmd(c)) => c.clone(),
@@ -1354,6 +1378,7 @@ impl Evaluator {
                     run,
                     main,
                     vars,
+                    inputs,
                     network,
                     source_dir: self.base_dir.clone(),
                 }))

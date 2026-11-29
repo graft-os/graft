@@ -922,6 +922,18 @@ impl TypeChecker {
                                 ));
                             }
                         }
+                        if let Some(inputs_ty) = fields.get("inputs") {
+                            match inputs_ty {
+                                Type::List(inner) if matches!(**inner, Type::Build | Type::Any) => {}
+                                other => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::TypeError,
+                                        format!("build.inputs must be List<Build>, found {}", other),
+                                        args[0].span,
+                                    ));
+                                }
+                            }
+                        }
                         return Ok(Type::Build);
                     } else {
                         return Err(Diagnostic::new(

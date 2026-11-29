@@ -1,4 +1,5 @@
 use crate::lang::eval::BuildSpec;
+use crate::registry::{self, solver};
 use crate::runtime::{self, IsolationBackend};
 use crate::store::lockfile::LockedEnv;
 use crate::store::{sha256_hex, Store};
@@ -17,12 +18,57 @@ pub struct BuildResult {
     pub cached: bool,
 }
 
-/// Executes a declarative `build { ... }` recipe inside a zero-patch siphoned toolchain FHS,
-/// caches by deterministic input hash, and computes a Content-Addressed (CA) output hash
-/// over all generated artifacts (enabling early-cutoff dependency invalidation).
+/// Executes a declarative `build { ... }` recipe (recursively building any `build.inputs` DAG
+/// dependencies first) inside a zero-patch siphoned toolchain FHS, caching by deterministic input
+/// hash with **Content-Addressed (CA) early-cutoff invalidation**.
 pub fn run_build(
     spec: &BuildSpec,
     toolchain_locked: &LockedEnv,
+    base_dir: &Path,
+    store: &Store,
+    force_backend: Option<IsolationBackend>,
+) -> Result<BuildResult, String> {
+    let mut dep_results = Vec::with_capacity(spec.inputs.len());
+    for dep in &spec.inputs {
+        let dep_tc_locked = if let Some(ref tc) = dep.toolchain {
+            let idx = registry::load_registry_index(&tc.domain, &store.root, false)?;
+            let reqs: Vec<String> = tc.packages.iter().map(|p| p.name.clone()).collect();
+            let resolved = solver::resolve(&idx, &reqs)?;
+            let pkgs = store.fetch_and_store_packages(&resolved.packages, 6)?;
+            LockedEnv {
+                domain: tc.domain.to_string(),
+                provider: tc.domain.provider.clone(),
+                release: tc.domain.release.clone(),
+                arch: tc.domain.arch.clone(),
+                roots: resolved.roots,
+                packages: pkgs,
+            }
+        } else {
+            toolchain_locked.clone()
+        };
+        let dep_base = dep.source_dir.as_deref().unwrap_or(base_dir);
+        let res = run_build(dep, &dep_tc_locked, dep_base, store, force_backend)?;
+        dep_results.push(res);
+    }
+
+    run_build_with_inputs(
+        spec,
+        toolchain_locked,
+        &dep_results,
+        base_dir,
+        store,
+        force_backend,
+    )
+}
+
+/// Executes `spec` given already-built upstream `dep_inputs`.
+/// Downstream cache keys incorporate each dependency's **Content-Addressed output hash**
+/// (`dep.output_ca_hash`), so upstream changes that produce identical artifacts trigger
+/// early-cutoff cache hits without rebuilding downstream consumers.
+pub fn run_build_with_inputs(
+    spec: &BuildSpec,
+    toolchain_locked: &LockedEnv,
+    dep_inputs: &[BuildResult],
     base_dir: &Path,
     store: &Store,
     force_backend: Option<IsolationBackend>,
@@ -43,7 +89,7 @@ pub fn run_build(
         (None, "no-src".to_string())
     };
 
-    // Deterministic input build hash
+    // Deterministic input build hash (uses dep.output_ca_hash for true early-cutoff caching!)
     let mut hasher = Sha256::new();
     hasher.update(b"GRAFT-BUILD-V3\n");
     hasher.update(spec.name.as_bytes());
@@ -53,8 +99,13 @@ pub fn run_build(
     hasher.update(src_hash.as_bytes());
     hasher.update(b"\n");
     hasher.update(spec.run.rendered.as_bytes());
+    for dep in dep_inputs {
+        hasher.update(b"\nINPUT:");
+        hasher.update(dep.name.as_bytes());
+        hasher.update(b"=");
+        hasher.update(dep.output_ca_hash.as_bytes());
+    }
     if spec.network {
-        // Network builds are impure: keep them in a separate cache namespace.
         hasher.update(b"\nNETWORK:1");
     }
     for (k, v) in &spec.vars {
@@ -105,6 +156,15 @@ pub fn run_build(
     let mut vars = spec.vars.clone();
     vars.insert("GRAFT_BUILD_NAME".to_string(), spec.name.clone());
 
+    let mounted_inputs: Vec<(String, String, PathBuf)> = dep_inputs
+        .iter()
+        .map(|d| {
+            let safe_dir = sanitize_input_dir(&d.name);
+            let env_key = format!("INPUT_{}", sanitize_env_ident(&d.name));
+            (safe_dir, env_key, d.output_dir.clone())
+        })
+        .collect();
+
     let backend = force_backend.unwrap_or_else(runtime::detect_backend);
     eprintln!(
         "==> Building '{}' [input:{}] (backend: {})",
@@ -113,6 +173,10 @@ pub fn run_build(
         backend.label()
     );
     eprintln!("    cmd: {}", spec.run.rendered);
+    if !mounted_inputs.is_empty() {
+        let names: Vec<&str> = mounted_inputs.iter().map(|(d, _, _)| d.as_str()).collect();
+        eprintln!("    inputs: {:?} (CA early-cutoff enabled)", names);
+    }
     if spec.network {
         eprintln!("    [warn] network access enabled for this build (impure, `network = true`)");
     }
@@ -122,10 +186,14 @@ pub fn run_build(
             let src_in_sandbox = sandbox_src_path(src_abs.as_deref())?;
             vars.insert("OUT".to_string(), "/out".to_string());
             vars.insert("SRC".to_string(), src_in_sandbox);
+            for (safe_dir, env_key, _) in &mounted_inputs {
+                vars.insert(env_key.clone(), format!("/inputs/{}", safe_dir));
+            }
             run_bwrap_build(
                 &tc_rootfs,
                 &tmp_work,
                 &tmp_out,
+                &mounted_inputs,
                 &spec.run.rendered,
                 &vars,
                 spec.network,
@@ -135,10 +203,14 @@ pub fn run_build(
             let src_in_sandbox = sandbox_src_path(src_abs.as_deref())?;
             vars.insert("OUT".to_string(), "/out".to_string());
             vars.insert("SRC".to_string(), src_in_sandbox);
+            for (safe_dir, env_key, _) in &mounted_inputs {
+                vars.insert(env_key.clone(), format!("/inputs/{}", safe_dir));
+            }
             run_unshare_build(
                 &tc_rootfs,
                 &tmp_work,
                 &tmp_out,
+                &mounted_inputs,
                 &spec.run.rendered,
                 &vars,
                 spec.network,
@@ -159,6 +231,9 @@ pub fn run_build(
                     tmp_work.display().to_string()
                 },
             );
+            for (_, env_key, out_path) in &mounted_inputs {
+                vars.insert(env_key.clone(), out_path.display().to_string());
+            }
             runtime::exec_in_rootfs(
                 &tc_rootfs,
                 "sh",
@@ -198,6 +273,37 @@ pub fn run_build(
         output_dir: out_dir,
         cached: false,
     })
+}
+
+fn sanitize_input_dir(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('_');
+    if trimmed.is_empty() {
+        "input".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sanitize_env_ident(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 fn sandbox_src_path(src_abs: Option<&Path>) -> Result<String, String> {
@@ -260,16 +366,29 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn build_sandbox_path(mounted_inputs: &[(String, String, PathBuf)]) -> String {
+    let mut parts: Vec<String> = mounted_inputs
+        .iter()
+        .map(|(safe_dir, _, _)| format!("/inputs/{}/bin", safe_dir))
+        .collect();
+    parts.extend([
+        "/usr/local/bin".to_string(),
+        "/usr/bin".to_string(),
+        "/bin".to_string(),
+    ]);
+    parts.join(":")
+}
+
 fn run_bwrap_build(
     tc_rootfs: &Path,
     work_dir: &Path,
     out_dir: &Path,
+    mounted_inputs: &[(String, String, PathBuf)],
     script: &str,
     vars: &BTreeMap<String, String>,
     network: bool,
 ) -> Result<std::process::ExitStatus, String> {
     let mut cmd = std::process::Command::new("bwrap");
-    // Hermetic by default: fresh user/pid/ipc/uts/net namespaces, no network unless opted in.
     cmd.arg("--unshare-all").arg("--die-with-parent");
     if network {
         cmd.arg("--share-net");
@@ -292,22 +411,37 @@ fn run_bwrap_build(
         .arg("--chdir")
         .arg("/work");
 
+    for (safe_dir, _, host_out) in mounted_inputs {
+        cmd.arg("--ro-bind")
+            .arg(host_out)
+            .arg(format!("/inputs/{}", safe_dir));
+    }
+
     if network && Path::new("/etc/resolv.conf").exists() {
         cmd.arg("--ro-bind")
             .arg("/etc/resolv.conf")
             .arg("/etc/resolv.conf");
     }
 
+    let guest_path = build_sandbox_path(mounted_inputs);
     cmd.arg("--clearenv")
         .arg("--setenv")
         .arg("PATH")
-        .arg("/usr/local/bin:/usr/bin:/bin")
+        .arg(&guest_path)
         .arg("--setenv")
         .arg("HOME")
         .arg("/tmp")
         .arg("--setenv")
+        .arg("LANG")
+        .arg("C.UTF-8")
+        .arg("--setenv")
         .arg("GRAFT_ENV")
         .arg("1");
+    if tc_rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file() {
+        cmd.arg("--setenv")
+            .arg("SSL_CERT_FILE")
+            .arg("/etc/ssl/certs/ca-certificates.crt");
+    }
     for (k, v) in vars {
         cmd.arg("--setenv").arg(k).arg(v);
     }
@@ -324,6 +458,7 @@ fn run_unshare_build(
     tc_rootfs: &Path,
     work_dir: &Path,
     out_dir: &Path,
+    mounted_inputs: &[(String, String, PathBuf)],
     script: &str,
     vars: &BTreeMap<String, String>,
     network: bool,
@@ -338,6 +473,21 @@ fn run_unshare_build(
         ""
     };
 
+    let mut inputs_mount = String::new();
+    if !mounted_inputs.is_empty() {
+        inputs_mount.push_str("\"$MOUNT\" -t tmpfs tmpfs \"$ROOT/inputs\"\n");
+        for (safe_dir, _, host_out) in mounted_inputs {
+            inputs_mount.push_str(&format!(
+                "mkdir -p \"$ROOT/inputs/{dir}\"\n\
+                 \"$MOUNT\" --bind {src} \"$ROOT/inputs/{dir}\"\n\
+                 \"$MOUNT\" -o remount,bind,ro \"$ROOT/inputs/{dir}\" 2>/dev/null || true\n",
+                dir = safe_dir,
+                src = sh_quote(&host_out.display().to_string()),
+            ));
+        }
+    }
+
+    let guest_path = build_sandbox_path(mounted_inputs);
     let bootstrap = format!(
         "set -e\n\
          ROOT={root}\n\
@@ -352,15 +502,18 @@ fn run_unshare_build(
            if [ -e \"/dev/$n\" ] && [ -e \"$ROOT/dev/$n\" ]; then \"$MOUNT\" --bind \"/dev/$n\" \"$ROOT/dev/$n\" 2>/dev/null || true; fi\n\
          done\n\
          \"$MOUNT\" --rbind /proc \"$ROOT/proc\" 2>/dev/null || true\n\
+         {inputs}\
          {resolv}\
-         export PATH=/usr/local/bin:/usr/bin:/bin\n\
+         export PATH={path}\n\
          exec \"$UNSHARE\" --root=\"$ROOT\" --wd=/work -- /bin/sh -eu -c \"$1\" graft-build\n",
         root = sh_quote(&tc_rootfs.display().to_string()),
         mount = sh_quote(&mount_bin.display().to_string()),
         unshare = sh_quote(&unshare_bin.display().to_string()),
         work = sh_quote(&work_dir.display().to_string()),
         out = sh_quote(&out_dir.display().to_string()),
+        inputs = inputs_mount,
         resolv = resolv_mount,
+        path = sh_quote(&guest_path),
     );
 
     let mut cmd = std::process::Command::new(&unshare_bin);
@@ -380,7 +533,11 @@ fn run_unshare_build(
             std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
         )
         .env("HOME", "/tmp")
+        .env("LANG", "C.UTF-8")
         .env("GRAFT_ENV", "1");
+    if tc_rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file() {
+        cmd.env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt");
+    }
     for (k, v) in vars {
         cmd.env(k, v);
     }
@@ -473,7 +630,6 @@ mod tests {
         let f = dir.join("script.sh");
         fs::write(&f, "#!/bin/sh\necho hi\n").unwrap();
         fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
-        // Broken symlink must not error or escape
         symlink("/nonexistent/target", dir.join("dangling")).unwrap();
 
         let h1 = hash_path_tree(&dir).unwrap();
@@ -487,5 +643,12 @@ mod tests {
         assert_ne!(h2, h3, "symlink target change must change CA output hash");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_input_helpers_are_safe() {
+        assert_eq!(sanitize_input_dir("my-codegen"), "my-codegen");
+        assert_eq!(sanitize_input_dir("../evil/name"), "evil_name");
+        assert_eq!(sanitize_env_ident("my-codegen"), "MY_CODEGEN");
     }
 }

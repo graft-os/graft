@@ -1035,10 +1035,18 @@ impl Store {
         }
 
         // 4. Remove orphaned CAS objects whose hardlink count dropped to 1 (only in objects/)
+        //    and clean up stale `.tmp-*` leftovers from interrupted runs.
         if let Ok(shards) = fs::read_dir(self.root.join("objects")) {
             for shard in shards.flatten() {
                 if let Ok(objs) = fs::read_dir(shard.path()) {
                     for obj in objs.flatten() {
+                        let name = obj.file_name().to_string_lossy().to_string();
+                        if name.starts_with(".tmp-") {
+                            if !dry_run {
+                                let _ = fs::remove_file(obj.path());
+                            }
+                            continue;
+                        }
                         if let Ok(meta) = obj.metadata() {
                             if meta.is_file() && meta.nlink() <= 1 {
                                 report.removed_objects += 1;
@@ -1052,6 +1060,18 @@ impl Store {
                 }
             }
         }
+        if !dry_run {
+            for sub in ["packages", "envs", "builds"] {
+                if let Ok(rd) = fs::read_dir(self.root.join(sub)) {
+                    for entry in rd.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with(".tmp-") {
+                            remove_any(&entry.path());
+                        }
+                    }
+                }
+            }
+        }
 
         Ok(report)
     }
@@ -1059,7 +1079,7 @@ impl Store {
 
 fn ensure_fhs_compat_symlinks(rootfs: &Path) {
     // Mount points used by the bwrap / unshare runtime and builder (`--ro-bind rootfs /` cannot create them)
-    for d in ["work", "out", "tmp", "proc", "dev", "graft-shims", "graft-envs", "graft-out"] {
+    for d in ["work", "out", "tmp", "proc", "dev", "inputs", "graft-shims", "graft-envs", "graft-out"] {
         let p = rootfs.join(d);
         if p.symlink_metadata().is_err() {
             let _ = fs::create_dir_all(&p);
