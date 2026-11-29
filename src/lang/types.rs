@@ -100,9 +100,24 @@ impl fmt::Display for Type {
 
 pub struct TypeChecker {
     env: BTreeMap<String, Type>,
+    /// Named lambdas in scope, re-checked at each call site with the concrete argument
+    /// types of unannotated parameters (catches `f "s"` for `f = \a -> a + 1` statically).
+    lambdas: BTreeMap<String, std::rc::Rc<LambdaDef>>,
+    specialize_depth: usize,
     base_dir: Option<PathBuf>,
     loading: Vec<PathBuf>,
 }
+
+/// A lambda bound to a name, with the scope it was defined in.
+#[derive(Debug)]
+struct LambdaDef {
+    params: Vec<(String, Option<crate::lang::ast::TypeExpr>)>,
+    body: Expr,
+    env: BTreeMap<String, Type>,
+    lambdas: BTreeMap<String, std::rc::Rc<LambdaDef>>,
+}
+
+const MAX_SPECIALIZE_DEPTH: usize = 12;
 
 impl Default for TypeChecker {
     fn default() -> Self {
@@ -172,8 +187,94 @@ impl TypeChecker {
         );
         Self {
             env,
+            lambdas: BTreeMap::new(),
+            specialize_depth: 0,
             base_dir,
             loading: Vec::new(),
+        }
+    }
+
+    /// Remember `name = <lambda>` so calls can be specialized; any other binding shadows it.
+    fn bind_lambda(&mut self, name: &str, value: &Expr) {
+        if let ExprKind::Lambda { params, body } = &value.kind {
+            let def = LambdaDef {
+                params: params.clone(),
+                body: (**body).clone(),
+                env: self.env.clone(),
+                lambdas: self.lambdas.clone(),
+            };
+            self.lambdas.insert(name.to_string(), std::rc::Rc::new(def));
+        } else {
+            self.lambdas.remove(name);
+        }
+    }
+
+    /// Re-check a named lambda's body with the concrete types of the call's arguments.
+    /// Returns `Ok(None)` when specialization adds nothing (no unannotated, typed args).
+    fn specialize_call(
+        &mut self,
+        name: &str,
+        arg_tys: &[Type],
+        span: Span,
+    ) -> Result<Option<Type>, Diagnostic> {
+        let Some(def) = self.lambdas.get(name).cloned() else {
+            return Ok(None);
+        };
+        if def.params.len() != arg_tys.len()
+            || self.specialize_depth >= MAX_SPECIALIZE_DEPTH
+            || !def
+                .params
+                .iter()
+                .zip(arg_tys)
+                .any(|((_, annot), at)| annot.is_none() && !matches!(at, Type::Any))
+        {
+            return Ok(None);
+        }
+        let saved_env = std::mem::replace(&mut self.env, def.env.clone());
+        let saved_lambdas = std::mem::replace(&mut self.lambdas, def.lambdas.clone());
+        self.specialize_depth += 1;
+        let mut result = Ok(());
+        for ((pname, annot), at) in def.params.iter().zip(arg_tys) {
+            let pt = match annot {
+                Some(a) => match self.resolve_type_expr(a) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                },
+                None => at.clone(),
+            };
+            self.env.insert(pname.clone(), pt);
+            self.lambdas.remove(pname);
+        }
+        let ret = result.and_then(|_| self.check_expr(&def.body, None, None));
+        self.specialize_depth -= 1;
+        self.env = saved_env;
+        self.lambdas = saved_lambdas;
+        match ret {
+            Ok(t) => Ok(Some(t)),
+            Err(d) => {
+                let sig = arg_tys
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                // Report at the call site: that is where the offending argument was written.
+                let mut diag = Diagnostic::new(
+                    d.kind,
+                    format!("calling '{}' with ({}): {}", name, sig, d.message),
+                    span,
+                );
+                diag.help = Some(match d.help {
+                    Some(h) => h,
+                    None => format!(
+                        "the body of '{}' does not accept these argument types; annotate its parameters (e.g. `\\x: Int -> ...`) to document the expected types",
+                        name
+                    ),
+                });
+                Err(diag)
+            }
         }
     }
 
@@ -189,6 +290,7 @@ impl TypeChecker {
                 } => {
                     let domain = self.extract_domain(provider, config, *span)?;
                     let ty = Type::Registry(domain);
+                    self.lambdas.remove(alias);
                     self.env.insert(alias.clone(), ty.clone());
                     exported.insert(alias.clone(), ty);
                 }
@@ -230,6 +332,7 @@ impl TypeChecker {
                         fields: sub_types,
                         open: false,
                     };
+                    self.lambdas.remove(alias);
                     self.env.insert(alias.clone(), ty.clone());
                     exported.insert(alias.clone(), ty);
                 }
@@ -253,6 +356,7 @@ impl TypeChecker {
                             ));
                         }
                     }
+                    self.bind_lambda(name, value);
                     self.env.insert(name.clone(), inferred.clone());
                     exported.insert(name.clone(), inferred);
                 }
@@ -551,6 +655,7 @@ impl TypeChecker {
             }
             ExprKind::Lambda { params, body } => {
                 let saved = self.env.clone();
+                let saved_lambdas = self.lambdas.clone();
                 let mut ptypes = Vec::new();
                 for (name, annot) in params {
                     let pt = match annot {
@@ -558,10 +663,13 @@ impl TypeChecker {
                         None => Type::Any,
                     };
                     self.env.insert(name.clone(), pt.clone());
+                    self.lambdas.remove(name);
                     ptypes.push(pt);
                 }
-                let ret = self.check_expr(body, self_ty, super_ty)?;
+                let ret = self.check_expr(body, self_ty, super_ty);
                 self.env = saved;
+                self.lambdas = saved_lambdas;
+                let ret = ret?;
                 Ok(Type::Fn(ptypes, Box::new(ret)))
             }
             ExprKind::Let {
@@ -584,8 +692,11 @@ impl TypeChecker {
                         ));
                     }
                 }
+                let saved_lambdas = self.lambdas.clone();
+                self.bind_lambda(name, value);
                 let saved = self.env.insert(name.clone(), vty);
                 let res = self.check_expr(body, self_ty, super_ty);
+                self.lambdas = saved_lambdas;
                 match saved {
                     Some(prev) => {
                         self.env.insert(name.clone(), prev);
@@ -635,6 +746,7 @@ impl TypeChecker {
                 let mut res_ty: Option<Type> = None;
                 for arm in arms {
                     let saved = self.env.clone();
+                    let saved_lambdas = self.lambdas.clone();
                     match &arm.pat {
                         Pattern::Int(_) if !matches!(st, Type::Int | Type::Any) => {
                             return Err(Diagnostic::new(
@@ -659,11 +771,14 @@ impl TypeChecker {
                         }
                         Pattern::Var(name) => {
                             self.env.insert(name.clone(), st.clone());
+                            self.lambdas.remove(name);
                         }
                         _ => {}
                     }
-                    let arm_ty = self.check_expr(&arm.body, self_ty, super_ty)?;
+                    let arm_ty = self.check_expr(&arm.body, self_ty, super_ty);
                     self.env = saved;
+                    self.lambdas = saved_lambdas;
+                    let arm_ty = arm_ty?;
                     res_ty = Some(match res_ty {
                         None => arm_ty,
                         Some(prev) => {
@@ -1348,6 +1463,14 @@ impl TypeChecker {
                         ));
                     }
                 }
+                if let ExprKind::Var(name) = &callee.kind {
+                    if let Some(specialized) = self.specialize_call(name, &arg_tys, span)? {
+                        // The specialized result is at least as precise as the generic one.
+                        if is_assignable(&specialized, &ret) {
+                            return Ok(specialized);
+                        }
+                    }
+                }
                 Ok(*ret)
             }
             Type::Any => Ok(Type::Any),
@@ -1531,5 +1654,38 @@ pub fn default_release_for_provider(provider: &str) -> &'static str {
         "arch" => "latest",
         "alpine" => "3.21",
         _ => "latest",
+    }
+}
+
+#[cfg(test)]
+mod specialization_tests {
+    use crate::lang::{check_and_eval, check_only};
+
+    #[test]
+    fn literal_juxtaposition_is_application() {
+        let (types, out) = check_and_eval("let g = \\s -> \"${s}!\"\nlet z = g \"hi\"\nlet n = (\\x -> x + 1) 1\n")
+            .unwrap();
+        assert!(!types.contains_key("_"), "no stray top-level expression");
+        assert_eq!(out.bindings["z"].to_string(), "\"hi!\"");
+        assert_eq!(out.bindings["n"].to_string(), "2");
+    }
+
+    #[test]
+    fn unannotated_lambda_is_checked_at_call_site() {
+        let err = check_only("let f = \\a -> a + 1\nlet y = f \"s\"\n").unwrap_err();
+        assert!(err.message.contains("calling 'f' with (String)"), "{}", err.message);
+        // Well-typed calls still pass and get a precise result type.
+        let types = check_only("let wrap = \\x -> [x]\nlet a = wrap 1\n").unwrap();
+        assert_eq!(types["a"].to_string(), "List<Int>");
+    }
+
+    #[test]
+    fn shadowed_lambda_names_are_not_specialized() {
+        // `f` inside the outer lambda is a parameter, not the top-level `f`.
+        let src = "let f = \\a -> a + 1\nlet apply = \\f, x -> f(x)\nlet s = apply(\\v -> v ++ \"!\", \"x\")\n";
+        let types = check_only(src).unwrap();
+        assert!(types.contains_key("s"));
+        let src2 = "let f = \\a -> a + 1\nlet r = let f = \\q -> q ++ \"?\" in f(\"x\")\n";
+        assert!(check_only(src2).is_ok());
     }
 }

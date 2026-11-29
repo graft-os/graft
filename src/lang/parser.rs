@@ -751,6 +751,25 @@ impl Parser {
                         span,
                     );
                 }
+                // Literal arguments: `f "s"`, `f 3`, `f true`, `f ./path`, `f cmd "..."`
+                TokenKind::StringParts(_)
+                | TokenKind::Int(_)
+                | TokenKind::Path(_)
+                | TokenKind::True
+                | TokenKind::False
+                | TokenKind::CmdKw
+                    if is_callable_head(&expr) =>
+                {
+                    let arg = self.parse_primary()?;
+                    let span = expr.span.merge(arg.span);
+                    expr = Expr::new(
+                        ExprKind::Call {
+                            callee: Box::new(expr),
+                            args: vec![arg],
+                        },
+                        span,
+                    );
+                }
                 TokenKind::Ident(_)
                     if is_callable_head(&expr)
                         && !matches!(self.peek_next().kind, TokenKind::Eq) =>
@@ -940,6 +959,10 @@ impl Parser {
 fn is_callable_head(expr: &Expr) -> bool {
     matches!(
         expr.kind,
-        ExprKind::Var(_) | ExprKind::FieldAccess { .. } | ExprKind::Call { .. }
+        ExprKind::Var(_)
+            | ExprKind::FieldAccess { .. }
+            | ExprKind::Call { .. }
+            // Only reachable as a parenthesised `(\x -> ...)` (a bare lambda body is greedy).
+            | ExprKind::Lambda { .. }
     )
 }
