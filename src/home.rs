@@ -160,11 +160,20 @@ impl HomeManager {
             for lp in &tc_locked.packages {
                 locked_pkg_shas.insert(lp.sha256.clone());
             }
+            let (tc_hash, tc_rootfs) =
+                store.materialize_fhs_env(&tc_locked.domain, &tc_locked.packages)?;
             let res = builder::run_build(bspec, &tc_locked, base_dir, store, None)?;
             let out_bin = res.output_dir.join("bin");
             if out_bin.exists() {
-                link_bin_dir(&out_bin, &bin_dir, &mut bins_set)?;
+                let build_shims = store
+                    .root
+                    .join("builds")
+                    .join(&res.input_hash)
+                    .join("host-shims");
+                runtime::materialize_build_shims(&build_shims, &tc_rootfs, &res.output_dir)?;
+                link_bin_dir(&build_shims, &bin_dir, &mut bins_set)?;
             }
+            package_hashes.push((format!("build-tc-{}", bspec.name), tc_hash));
             build_hashes.push((bspec.name.clone(), res.input_hash));
         }
 

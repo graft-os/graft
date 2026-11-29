@@ -281,6 +281,93 @@ pub fn materialize_shims_filtered(
     Ok(exposed)
 }
 
+/// Materializes runnable host wrappers for all executables in a custom build's `$OUT/bin`:
+/// - Dynamic ELFs are wrapped with their toolchain's dynamic loader + library path (so builds
+///   compiled against a Debian/Arch/Alpine toolchain work seamlessly on any Linux host, e.g. NixOS).
+/// - Static ELFs and scripts are symlinked directly to `$OUT/bin/<name>`.
+pub fn materialize_build_shims(
+    shim_dir: &Path,
+    tc_rootfs: &Path,
+    output_dir: &Path,
+) -> Result<Vec<String>, String> {
+    let src_bin_dir = output_dir.join("bin");
+    if !src_bin_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let parent = shim_dir.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir build shim parent: {}", e))?;
+    let tmp_dir = parent.join(format!(".tmp-build-shims-{}", std::process::id()));
+    if tmp_dir.exists() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir tmp build shim dir: {}", e))?;
+
+    let loader = find_dynamic_loader(tc_rootfs);
+    let mut lib_parts = Vec::new();
+    let out_lib = output_dir.join("lib");
+    if out_lib.is_dir() {
+        lib_parts.push(out_lib.display().to_string());
+    }
+    let tc_libs = build_library_path(tc_rootfs);
+    if !tc_libs.is_empty() {
+        lib_parts.push(tc_libs);
+    }
+    let lib_path = lib_parts.join(":");
+
+    let mut exposed = Vec::new();
+    let mut entries: Vec<_> = fs::read_dir(&src_bin_dir)
+        .map_err(|e| format!("read_dir {}: {}", src_bin_dir.display(), e))?
+        .flatten()
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let p = entry.path();
+        let Ok(meta) = fs::metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let abs = fs::canonicalize(&p).unwrap_or(p);
+        let bytes = fs::read(&abs).unwrap_or_default();
+        let is_dyn_elf = bytes.len() >= 4 && &bytes[..4] == b"\x7fELF" && elf_has_interp(&bytes);
+
+        let dst = tmp_dir.join(&name);
+        if is_dyn_elf {
+            if let Some(ref ld) = loader {
+                let script = format!(
+                    "#!/bin/sh\nexec {} --argv0 {} --library-path {} {} \"$@\"\n",
+                    sh_quote(&ld.display().to_string()),
+                    sh_quote(&name),
+                    sh_quote(&lib_path),
+                    sh_quote(&abs.display().to_string()),
+                );
+                fs::write(&dst, script)
+                    .map_err(|e| format!("write build shim {}: {}", name, e))?;
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
+            } else {
+                std::os::unix::fs::symlink(&abs, &dst)
+                    .map_err(|e| format!("symlink build bin {}: {}", name, e))?;
+            }
+        } else {
+            std::os::unix::fs::symlink(&abs, &dst)
+                .map_err(|e| format!("symlink build bin {}: {}", name, e))?;
+        }
+        exposed.push(name);
+    }
+
+    if shim_dir.exists() {
+        let _ = fs::remove_dir_all(shim_dir);
+    }
+    fs::rename(&tmp_dir, shim_dir).map_err(|e| {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        format!("commit build shim dir {}: {}", shim_dir.display(), e)
+    })?;
+    Ok(exposed)
+}
+
 fn parse_shebang(bytes: &[u8]) -> Option<(String, Option<String>)> {
     let first_line = bytes.split(|&b| b == b'\n').next()?;
     let line = std::str::from_utf8(first_line).ok()?.strip_prefix("#!")?.trim();

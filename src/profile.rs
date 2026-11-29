@@ -113,12 +113,22 @@ impl ProfileManager {
         let new_bin_dir = new_gen_dir.join("bin");
         fs::create_dir_all(&new_bin_dir).map_err(|e| format!("mkdir profile bin: {}", e))?;
 
-        // Carry forward existing symlinks from previous generation
+        // Carry forward existing symlinks from previous generation, skipping stale binaries
+        // belonging to an earlier version of `pkg_name` if it is being upgraded.
+        let prev_pkg_bins: BTreeSet<String> = manifest
+            .installed
+            .get(pkg_name)
+            .map(|e| e.bins.iter().cloned().collect())
+            .unwrap_or_default();
         if let Some(prev) = prev_gen_dir {
             let prev_bin = prev.join("bin");
             if let Ok(entries) = fs::read_dir(&prev_bin) {
                 for entry in entries.flatten() {
-                    let dst = new_bin_dir.join(entry.file_name());
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if prev_pkg_bins.contains(&fname) {
+                        continue;
+                    }
+                    let dst = new_bin_dir.join(&fname);
                     if let Ok(target) = fs::read_link(entry.path()) {
                         let _ = symlink(target, &dst);
                     }
@@ -175,6 +185,56 @@ impl ProfileManager {
 
         self.switch_atomic(next_gen)?;
         Ok((next_gen, installed_bins))
+    }
+
+    /// Atomically remove an installed package from the active profile by creating a new
+    /// generation without that package's binaries (previous generations remain for rollback).
+    pub fn remove_package(&self, pkg_name: &str) -> Result<(u64, Vec<String>), String> {
+        let mut manifest = self.load_current_manifest();
+        let Some(removed) = manifest.installed.remove(pkg_name) else {
+            return Err(format!("package '{}' is not installed in active profile", pkg_name));
+        };
+        let removed_bins: BTreeSet<String> = removed.bins.iter().cloned().collect();
+        let next_gen = self.next_gen_id();
+        let prev_gen_dir = self
+            .current_generation()
+            .map(|g| self.root.join(g.to_string()));
+
+        let new_gen_dir = self.root.join(next_gen.to_string());
+        let new_bin_dir = new_gen_dir.join("bin");
+        fs::create_dir_all(&new_bin_dir).map_err(|e| format!("mkdir profile bin: {}", e))?;
+
+        // Keep every binary still owned by another remaining package
+        let still_owned: BTreeSet<String> = manifest
+            .installed
+            .values()
+            .flat_map(|e| e.bins.iter().cloned())
+            .collect();
+
+        if let Some(prev) = prev_gen_dir {
+            let prev_bin = prev.join("bin");
+            if let Ok(entries) = fs::read_dir(&prev_bin) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if removed_bins.contains(&fname) && !still_owned.contains(&fname) {
+                        continue;
+                    }
+                    let dst = new_bin_dir.join(&fname);
+                    if let Ok(target) = fs::read_link(entry.path()) {
+                        let _ = symlink(target, &dst);
+                    }
+                }
+            }
+        }
+
+        manifest.generation = next_gen;
+        let json = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| format!("serialize profile manifest: {}", e))?;
+        fs::write(new_gen_dir.join("manifest.json"), json + "\n")
+            .map_err(|e| format!("write profile manifest: {}", e))?;
+
+        self.switch_atomic(next_gen)?;
+        Ok((next_gen, removed.bins))
     }
 
     pub fn collect_live_roots(
@@ -334,6 +394,16 @@ mod tests {
         assert_eq!(rep.removed_builds, 1);
         assert!(store.root.join("builds/livebuild123/out/bin/mytool").exists());
         assert!(!store.root.join("builds/stalebuild999").exists());
+
+        // Remove package atomically and verify rollback restores it
+        let (gen_rm, removed_bins) = pm.remove_package("mytool").unwrap();
+        assert_eq!(gen_rm, 2);
+        assert_eq!(removed_bins, vec!["mytool"]);
+        assert!(!pm.active_bin_dir().join("mytool").exists());
+
+        let rolled = pm.rollback(None).unwrap();
+        assert_eq!(rolled, 1);
+        assert!(pm.active_bin_dir().join("mytool").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

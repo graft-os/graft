@@ -130,13 +130,43 @@ enum Commands {
         #[arg(long)]
         backend: Option<String>,
     },
-    /// Install a Build, App (`isolate(...)`), or Pkg from a .graft file into `~/.graft/profile/bin`
+    /// Install a Build, App, Pkg, or registry package (e.g. `debian#jq`, `file.graft#target`) into `~/.graft/profile/bin`
     Install {
-        file: PathBuf,
+        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target` or `debian#jq`)
+        installable: Option<String>,
         /// Target binding name (defaults to `default`)
         #[arg(short, long)]
         target: Option<String>,
     },
+    /// Remove an installed package from `~/.graft/profile` (atomic new generation)
+    Remove {
+        /// Package name to remove (as shown by `graft profile list`)
+        name: String,
+    },
+    /// Search upstream distro registries (defaults to Debian Trixie)
+    Search {
+        /// Substring query matched against package names and descriptions
+        query: String,
+        /// Registry specifier (`debian`, `debian:sid`, `arch`, `alpine`, or `provider:release:arch`)
+        #[arg(short, long, default_value = "debian")]
+        registry: String,
+        /// Maximum number of results to display
+        #[arg(short = 'n', long, default_value_t = 25)]
+        limit: usize,
+        /// Force refresh of cached upstream registry indices
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Show detailed metadata and transitive closure size for a registry package (e.g. `debian#jq`)
+    Info {
+        /// Registry package reference (e.g. `debian#jq`, `debian:sid#ripgrep`, `arch#fd`)
+        installable: String,
+        /// Force refresh of cached upstream registry indices
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Check local Graft environment health (isolation backend, keyring/gpgv, CAS store, PATH)
+    Doctor,
     /// Self-host: install `graft` itself into CAS and `~/.graft/profile/bin/graft`
     SelfInstall {
         /// Build a fresh optimized release binary with `cargo build --release` before installing
@@ -178,6 +208,8 @@ enum Commands {
 enum ProfileAction {
     /// Show installed packages and profile generations
     List,
+    /// Remove an installed package from the active profile
+    Remove { name: String },
     /// Atomically roll back to a previous profile generation
     Rollback { id: Option<u64> },
 }
@@ -360,134 +392,324 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             println!("  ca output  : sha256:{}", &res.output_ca_hash[..24]);
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Install { file, target } => {
-            let src = read_source(&file)?;
-            let filename = file.display().to_string();
-            let (_, output) =
-                lang::check_and_eval_file(&src, &file).map_err(|d| d.render(&filename, &src))?;
-            let (binding_name, val) = if let Some(ref t) = target {
-                let v = output
-                    .bindings
-                    .get(t)
-                    .cloned()
-                    .ok_or_else(|| format!("binding '{}' not found in {}", t, filename))?;
-                (t.clone(), v)
-            } else if let Some(v) = output.bindings.get("default") {
-                ("default".to_string(), v.clone())
-            } else {
-                output
-                    .bindings
-                    .iter()
-                    .find(|(_, v)| matches!(v, Value::Build(_) | Value::App(_) | Value::Pkg(_)))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .ok_or_else(|| format!("no installable Build/App/Pkg found in {}", filename))?
-            };
-
+        Commands::Install {
+            installable,
+            target,
+        } => {
+            let parsed = parse_installable(installable.as_deref(), target.as_deref())?;
             let store = Store::open(Store::default_root())?;
             let profile = ProfileManager::open(&store)?;
 
-            match val {
-                Value::Build(spec) => {
-                    let tc = spec
-                        .toolchain
-                        .as_ref()
-                        .ok_or("build.toolchain is required")?;
-                    let tc_locked = resolve_and_fetch_env(tc, &store, false)?;
-                    let (tc_hash, _) =
-                        store.materialize_fhs_env(&tc_locked.domain, &tc_locked.packages)?;
-                    let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
-                    let res = builder::run_build(&spec, &tc_locked, base_dir, &store, None)?;
-                    let bin_dir = res.output_dir.join("bin");
-                    let (gen, bins) = profile.install_from_bin_dir_with_roots(
-                        &spec.name,
-                        &res.output_ca_hash,
-                        &bin_dir,
-                        InstallRoots {
-                            env_hash: Some(tc_hash),
-                            build_hash: Some(res.input_hash.clone()),
-                            locked_pkg_shas: tc_locked
-                                .packages
-                                .iter()
-                                .map(|p| p.sha256.clone())
-                                .collect(),
-                        },
-                    )?;
-                    println!(
-                        "INSTALLED '{}' into profile generation #{} (bins: {:?})",
-                        spec.name, gen, bins
-                    );
+            match parsed {
+                InstallableRef::Registry { domain, packages } => {
+                    for pkg_name in packages {
+                        let env = EnvSpec {
+                            domain: domain.clone(),
+                            packages: vec![PkgRef {
+                                domain: domain.clone(),
+                                name: pkg_name.clone(),
+                                version_req: None,
+                            }],
+                        };
+                        let locked = resolve_and_fetch_env(&env, &store, false)?;
+                        let allow = collect_root_bins(&store, &locked);
+                        let (hash, rootfs) =
+                            store.materialize_fhs_env(&locked.domain, &locked.packages)?;
+                        let shim_dir = store.root.join("envs").join(&hash).join("profile-shims");
+                        runtime::materialize_shims_filtered(
+                            &shim_dir,
+                            &[(hash.clone(), rootfs, allow)],
+                        )?;
+                        let (gen, bins) = profile.install_from_bin_dir_with_roots(
+                            &pkg_name,
+                            &hash,
+                            &shim_dir,
+                            InstallRoots {
+                                env_hash: Some(hash.clone()),
+                                build_hash: None,
+                                locked_pkg_shas: locked
+                                    .packages
+                                    .iter()
+                                    .map(|p| p.sha256.clone())
+                                    .collect(),
+                            },
+                        )?;
+                        println!(
+                            "INSTALLED '{}' ({}) into profile generation #{} (bins: {:?})",
+                            pkg_name, domain, gen, bins
+                        );
+                    }
                     println!("  PATH entry: {}", profile.active_bin_dir().display());
                 }
-                Value::App(app) => {
-                    let locked = resolve_and_fetch_env(&app.env, &store, false)?;
-                    let allow = collect_root_bins(&store, &locked);
-                    let (hash, rootfs) = store.materialize_fhs_env(&locked.domain, &locked.packages)?;
-                    let shim_dir = store.root.join("envs").join(&hash).join("profile-shims");
-                    runtime::materialize_shims_filtered(
-                        &shim_dir,
-                        &[(hash.clone(), rootfs, allow)],
-                    )?;
-                    let pkg_label = app.primary_pkg.unwrap_or(binding_name);
-                    let (gen, bins) = profile.install_from_bin_dir_with_roots(
-                        &pkg_label,
-                        &hash,
-                        &shim_dir,
-                        InstallRoots {
-                            env_hash: Some(hash.clone()),
-                            build_hash: None,
-                            locked_pkg_shas: locked
-                                .packages
-                                .iter()
-                                .map(|p| p.sha256.clone())
-                                .collect(),
-                        },
-                    )?;
-                    println!(
-                        "INSTALLED isolated app '{}' into profile generation #{} (bins: {:?})",
-                        pkg_label, gen, bins
-                    );
-                    println!("  PATH entry: {}", profile.active_bin_dir().display());
-                }
-                Value::Pkg(pkg) => {
-                    let env = EnvSpec {
-                        domain: pkg.domain.clone(),
-                        packages: vec![pkg.clone()],
+                InstallableRef::File {
+                    path: file,
+                    target: file_target,
+                } => {
+                    let src = read_source(&file)?;
+                    let filename = file.display().to_string();
+                    let (_, output) = lang::check_and_eval_file(&src, &file)
+                        .map_err(|d| d.render(&filename, &src))?;
+                    let (binding_name, val) = if let Some(ref t) = file_target {
+                        let v = output.bindings.get(t).cloned().ok_or_else(|| {
+                            format!("binding '{}' not found in {}", t, filename)
+                        })?;
+                        (t.clone(), v)
+                    } else if let Some(v) = output.bindings.get("default") {
+                        ("default".to_string(), v.clone())
+                    } else {
+                        output
+                            .bindings
+                            .iter()
+                            .find(|(_, v)| {
+                                matches!(v, Value::Build(_) | Value::App(_) | Value::Pkg(_))
+                            })
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .ok_or_else(|| {
+                                format!("no installable Build/App/Pkg found in {}", filename)
+                            })?
                     };
-                    let locked = resolve_and_fetch_env(&env, &store, false)?;
-                    let allow = collect_root_bins(&store, &locked);
-                    let (hash, rootfs) = store.materialize_fhs_env(&locked.domain, &locked.packages)?;
-                    let shim_dir = store.root.join("envs").join(&hash).join("profile-shims");
-                    runtime::materialize_shims_filtered(
-                        &shim_dir,
-                        &[(hash.clone(), rootfs, allow)],
-                    )?;
-                    let (gen, bins) = profile.install_from_bin_dir_with_roots(
-                        &pkg.name,
-                        &hash,
-                        &shim_dir,
-                        InstallRoots {
-                            env_hash: Some(hash.clone()),
-                            build_hash: None,
-                            locked_pkg_shas: locked
-                                .packages
-                                .iter()
-                                .map(|p| p.sha256.clone())
-                                .collect(),
-                        },
-                    )?;
-                    println!(
-                        "INSTALLED '{}' ({}) into profile generation #{} (bins: {:?})",
-                        pkg.name, pkg.domain, gen, bins
-                    );
-                    println!("  PATH entry: {}", profile.active_bin_dir().display());
-                }
-                other => {
-                    return Err(format!(
-                        "cannot install {} (expected Build, App, or Pkg)",
-                        other
-                    ))
+
+                    match val {
+                        Value::Build(spec) => {
+                            let tc = spec
+                                .toolchain
+                                .as_ref()
+                                .ok_or("build.toolchain is required")?;
+                            let tc_locked = resolve_and_fetch_env(tc, &store, false)?;
+                            let (tc_hash, tc_rootfs) = store
+                                .materialize_fhs_env(&tc_locked.domain, &tc_locked.packages)?;
+                            let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
+                            let res =
+                                builder::run_build(&spec, &tc_locked, base_dir, &store, None)?;
+                            let build_shims = store
+                                .root
+                                .join("builds")
+                                .join(&res.input_hash)
+                                .join("host-shims");
+                            runtime::materialize_build_shims(
+                                &build_shims,
+                                &tc_rootfs,
+                                &res.output_dir,
+                            )?;
+                            let (gen, bins) = profile.install_from_bin_dir_with_roots(
+                                &spec.name,
+                                &res.output_ca_hash,
+                                &build_shims,
+                                InstallRoots {
+                                    env_hash: Some(tc_hash),
+                                    build_hash: Some(res.input_hash.clone()),
+                                    locked_pkg_shas: tc_locked
+                                        .packages
+                                        .iter()
+                                        .map(|p| p.sha256.clone())
+                                        .collect(),
+                                },
+                            )?;
+                            println!(
+                                "INSTALLED '{}' into profile generation #{} (bins: {:?})",
+                                spec.name, gen, bins
+                            );
+                            println!("  PATH entry: {}", profile.active_bin_dir().display());
+                        }
+                        Value::App(app) => {
+                            let locked = resolve_and_fetch_env(&app.env, &store, false)?;
+                            let allow = collect_root_bins(&store, &locked);
+                            let (hash, rootfs) =
+                                store.materialize_fhs_env(&locked.domain, &locked.packages)?;
+                            let shim_dir =
+                                store.root.join("envs").join(&hash).join("profile-shims");
+                            runtime::materialize_shims_filtered(
+                                &shim_dir,
+                                &[(hash.clone(), rootfs, allow)],
+                            )?;
+                            let pkg_label = app.primary_pkg.unwrap_or(binding_name);
+                            let (gen, bins) = profile.install_from_bin_dir_with_roots(
+                                &pkg_label,
+                                &hash,
+                                &shim_dir,
+                                InstallRoots {
+                                    env_hash: Some(hash.clone()),
+                                    build_hash: None,
+                                    locked_pkg_shas: locked
+                                        .packages
+                                        .iter()
+                                        .map(|p| p.sha256.clone())
+                                        .collect(),
+                                },
+                            )?;
+                            println!(
+                                "INSTALLED isolated app '{}' into profile generation #{} (bins: {:?})",
+                                pkg_label, gen, bins
+                            );
+                            println!("  PATH entry: {}", profile.active_bin_dir().display());
+                        }
+                        Value::Pkg(pkg) => {
+                            let env = EnvSpec {
+                                domain: pkg.domain.clone(),
+                                packages: vec![pkg.clone()],
+                            };
+                            let locked = resolve_and_fetch_env(&env, &store, false)?;
+                            let allow = collect_root_bins(&store, &locked);
+                            let (hash, rootfs) =
+                                store.materialize_fhs_env(&locked.domain, &locked.packages)?;
+                            let shim_dir =
+                                store.root.join("envs").join(&hash).join("profile-shims");
+                            runtime::materialize_shims_filtered(
+                                &shim_dir,
+                                &[(hash.clone(), rootfs, allow)],
+                            )?;
+                            let (gen, bins) = profile.install_from_bin_dir_with_roots(
+                                &pkg.name,
+                                &hash,
+                                &shim_dir,
+                                InstallRoots {
+                                    env_hash: Some(hash.clone()),
+                                    build_hash: None,
+                                    locked_pkg_shas: locked
+                                        .packages
+                                        .iter()
+                                        .map(|p| p.sha256.clone())
+                                        .collect(),
+                                },
+                            )?;
+                            println!(
+                                "INSTALLED '{}' ({}) into profile generation #{} (bins: {:?})",
+                                pkg.name, pkg.domain, gen, bins
+                            );
+                            println!("  PATH entry: {}", profile.active_bin_dir().display());
+                        }
+                        other => {
+                            return Err(format!(
+                                "cannot install {} (expected Build, App, or Pkg)",
+                                other
+                            ))
+                        }
+                    }
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Remove { name } => {
+            let store = Store::open(Store::default_root())?;
+            let profile = ProfileManager::open(&store)?;
+            let (gen, bins) = profile.remove_package(&name)?;
+            println!(
+                "REMOVED '{}' -> profile generation #{} (removed bins: {:?})",
+                name, gen, bins
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Search {
+            query,
+            registry: reg_spec,
+            limit,
+            refresh,
+        } => {
+            let domain = parse_registry_spec(&reg_spec)?;
+            let store = Store::open(Store::default_root())?;
+            let index = registry::load_registry_index(&domain, &store.root, refresh)?;
+            let q = query.to_lowercase();
+            let mut matches: Vec<(u8, &registry::PackageMeta)> = Vec::new();
+            for (name, _) in &index.packages {
+                let Some(meta) = index.get_latest(name) else {
+                    continue;
+                };
+                let nl = name.to_lowercase();
+                let dl = meta.description.to_lowercase();
+                let rank = if nl == q {
+                    0
+                } else if nl.starts_with(&q) {
+                    1
+                } else if nl.contains(&q) {
+                    2
+                } else if dl.contains(&q) {
+                    3
+                } else {
+                    continue;
+                };
+                matches.push((rank, meta));
+            }
+            matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+            let total = matches.len();
+            if total == 0 {
+                println!("No packages matching '{}' in {}", query, domain);
+            } else {
+                println!(
+                    "Found {} match(es) in {} (showing up to {}):",
+                    total,
+                    domain,
+                    limit.min(total)
+                );
+                for (_, m) in matches.into_iter().take(limit) {
+                    let desc = m.description.lines().next().unwrap_or("");
+                    println!("  {:<28} {:<22} {}", m.name, m.version, desc);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Info {
+            installable,
+            refresh,
+        } => {
+            let parsed = parse_installable(Some(&installable), None)?;
+            let InstallableRef::Registry { domain, packages } = parsed else {
+                return Err(format!(
+                    "expected a registry package reference like `debian#jq`, got '{}'",
+                    installable
+                ));
+            };
+            let store = Store::open(Store::default_root())?;
+            let index = registry::load_registry_index(&domain, &store.root, refresh)?;
+            for pkg_name in &packages {
+                let resolved_name = if index.packages.contains_key(pkg_name) {
+                    pkg_name.clone()
+                } else {
+                    pkg_name.replace('_', "-")
+                };
+                let meta = index.get_latest(&resolved_name).ok_or_else(|| {
+                    format!("package '{}' not found in {}", pkg_name, domain)
+                })?;
+                println!("Package      : {} ({})", meta.name, domain);
+                println!("Version      : {}", meta.version);
+                println!("Architecture : {}", meta.arch);
+                println!("Download     : {:.2} KB", meta.size as f64 / 1024.0);
+                if meta.installed_size > 0 {
+                    println!("Installed    : {:.2} KB", meta.installed_size as f64 / 1024.0);
+                }
+                if !meta.description.is_empty() {
+                    println!("Description  : {}", meta.description);
+                }
+                if !meta.depends.is_empty() {
+                    println!("Depends      : {}", meta.depends.join(", "));
+                }
+                if !meta.recommends.is_empty() {
+                    println!("Recommends   : {}", meta.recommends.join(", "));
+                }
+                if !meta.provides.is_empty() {
+                    println!("Provides     : {}", meta.provides.join(", "));
+                }
+                if !meta.conflicts.is_empty() {
+                    println!("Conflicts    : {}", meta.conflicts.join(", "));
+                }
+                if !meta.upstream_checksum.is_empty() {
+                    println!("Checksum     : {}", meta.upstream_checksum);
+                }
+                match solver::resolve(&index, &[meta.name.clone()]) {
+                    Ok(g) => {
+                        let total_bytes: u64 = g.packages.iter().map(|p| p.size).sum();
+                        println!(
+                            "Closure      : {} package(s), {:.2} MB download",
+                            g.packages.len(),
+                            total_bytes as f64 / (1024.0 * 1024.0)
+                        );
+                    }
+                    Err(e) => println!("Closure      : ERROR ({})", e),
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Doctor => {
+            run_doctor()?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::SelfInstall { release } => {
@@ -540,6 +762,13 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                         }
                         println!("  Active bin dir: {}", profile.active_bin_dir().display());
                     }
+                }
+                ProfileAction::Remove { name } => {
+                    let (gen, bins) = profile.remove_package(&name)?;
+                    println!(
+                        "REMOVED '{}' -> profile generation #{} (removed bins: {:?})",
+                        name, gen, bins
+                    );
                 }
                 ProfileAction::Rollback { id } => {
                     let gen = profile.rollback(id)?;
@@ -727,6 +956,132 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
     }
+}
+
+fn parse_registry_spec(spec: &str) -> Result<AbiDomain, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return Err(format!(
+            "invalid registry specifier '{}' (expected `provider[:release[:arch]]`, e.g. `debian`, `debian:sid`, `arch`)",
+            spec
+        ));
+    }
+    let provider = parts[0];
+    if !matches!(provider, "debian" | "arch" | "alpine") {
+        return Err(format!(
+            "unsupported registry provider '{}' (supported: debian, arch, alpine)",
+            provider
+        ));
+    }
+    let release = parts
+        .get(1)
+        .copied()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_release_for(provider))
+        .to_string();
+    let arch = parts
+        .get(2)
+        .copied()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_arch())
+        .to_string();
+    Ok(AbiDomain {
+        provider: provider.to_string(),
+        release,
+        arch,
+    })
+}
+
+fn run_doctor() -> Result<(), String> {
+    let backend = runtime::detect_backend();
+    let bwrap = runtime::find_host_binary("bwrap");
+    let unshare = runtime::find_host_binary("unshare");
+    let gpgv = runtime::find_host_binary("gpgv");
+    let keyring = std::env::var("GRAFT_DEBIAN_KEYRING")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| {
+            [
+                "/usr/share/keyrings/debian-archive-keyring.gpg",
+                "/usr/share/keyrings/debian-archive-keyring.pgp",
+            ]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+        });
+
+    let store = Store::open(Store::default_root())?;
+    let stats = store.stats();
+    let profile = ProfileManager::open(&store)?;
+    let hm = HomeManager::open(&store)?;
+    let profile_bin = profile.active_bin_dir();
+    let on_path = std::env::var("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d == profile_bin))
+        .unwrap_or(false);
+
+    println!("Graft Doctor");
+    println!("  Host arch          : {}", default_arch());
+    println!("  Active backend     : {}", backend.label());
+    println!(
+        "  bwrap              : {}",
+        if bwrap.is_absolute() && bwrap.exists() {
+            bwrap.display().to_string()
+        } else {
+            "not found (optional when unshare works)".into()
+        }
+    );
+    println!(
+        "  unshare            : {}",
+        if unshare.is_absolute() && unshare.exists() {
+            unshare.display().to_string()
+        } else {
+            "not found".into()
+        }
+    );
+    println!(
+        "  gpgv               : {}",
+        if gpgv.is_absolute() && gpgv.exists() {
+            gpgv.display().to_string()
+        } else {
+            "not found (Debian InRelease uses TLS only)".into()
+        }
+    );
+    println!(
+        "  Debian keyring     : {}",
+        keyring
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found (set GRAFT_DEBIAN_KEYRING to enable OpenPGP verify)".into())
+    );
+    println!(
+        "  CAS store          : {} ({} pkg(s), {} env(s), {} build(s), {} blob(s), {:.2} MB)",
+        store.root.display(),
+        stats.package_count,
+        stats.env_count,
+        stats.build_count,
+        stats.object_count,
+        stats.objects_bytes as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "  Active profile     : {} (on PATH: {})",
+        profile
+            .current_generation()
+            .map(|g| format!("generation #{}", g))
+            .unwrap_or_else(|| "none".into()),
+        if on_path { "yes" } else { "no" }
+    );
+    println!(
+        "  Active home        : {}",
+        hm.current_generation()
+            .map(|g| format!("generation #{}", g))
+            .unwrap_or_else(|| "none".into())
+    );
+    if !on_path {
+        println!(
+            "  Tip                : export PATH=\"{}:$PATH\"",
+            profile_bin.display()
+        );
+    }
+    Ok(())
 }
 
 fn parse_backend(backend: Option<&str>) -> Result<Option<IsolationBackend>, String> {
@@ -2376,5 +2731,23 @@ oniguruma
         // Changing a package invalidates the match
         lf.environments.get_mut("primary").unwrap().roots.push("curl".into());
         assert!(!lockfile_matches_value(&lf, val));
+    }
+
+    #[test]
+    fn test_parse_registry_spec_and_new_cli_commands() {
+        let d = parse_registry_spec("debian").unwrap();
+        assert_eq!(d.provider, "debian");
+        assert_eq!(d.release, "trixie");
+
+        let d2 = parse_registry_spec("debian:sid:aarch64").unwrap();
+        assert_eq!(d2.release, "sid");
+        assert_eq!(d2.arch, "aarch64");
+        assert!(parse_registry_spec("unknown").is_err());
+
+        assert!(Cli::try_parse_from(["graft", "install", "debian#jq"]).is_ok());
+        assert!(Cli::try_parse_from(["graft", "remove", "jq"]).is_ok());
+        assert!(Cli::try_parse_from(["graft", "search", "ripgrep", "-r", "debian"]).is_ok());
+        assert!(Cli::try_parse_from(["graft", "info", "debian#jq"]).is_ok());
+        assert!(Cli::try_parse_from(["graft", "doctor"]).is_ok());
     }
 }

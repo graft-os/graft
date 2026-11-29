@@ -127,9 +127,15 @@ cargo run -- run examples/cross_distro.graft -- sh -c 'echo "{\"v\":\"cross-dist
 # 8. Run a declarative sandboxed build with CA output hashing
 cargo run -- build examples/custom_build.graft
 
-# 9. Self-install `graft` into ~/.graft/profile/bin (or install any package/build!)
-cargo run -- self-install
+# 9. Search, inspect, install, remove & roll back packages in ~/.graft/profile/bin
+cargo run -- doctor
+cargo run -- search ripgrep
+cargo run -- info debian#jq
+cargo run -- install debian#jq
 cargo run -- profile list
+cargo run -- remove jq
+cargo run -- profile rollback
+cargo run -- self-install
 # Or build & install graft from its self-hosting recipe:
 # graft install graft.graft
 
