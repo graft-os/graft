@@ -51,7 +51,9 @@ impl Session {
         if self.defs.is_empty() {
             input.to_string()
         } else {
-            format!("{}\n{}", self.defs, input)
+            // `;` ends the previous item: a newline alone would let juxtaposition glue the
+            // input onto the last definition (`let xs = range(1, 5)` + `xs` = `range(1, 5)(xs)`).
+            format!("{}\n;\n{}", self.defs, input)
         }
     }
 
@@ -217,6 +219,16 @@ mod tests {
         assert_eq!(out(&mut s, "let r = { a = x, b = \"${toString(self.a)}!\" }"), "r : { a: Int, b: String } = { a = 41, b = \"41!\" }");
         assert_eq!(out(&mut s, ":t r.b"), "String");
         assert!(out(&mut s, ":env").contains("x : Int"));
+    }
+
+    #[test]
+    fn inputs_are_not_glued_onto_the_previous_definition() {
+        let mut s = Session::new(None);
+        assert_eq!(out(&mut s, "let xs = range(1, 4)"), "xs : List<Int> = [1, 2, 3]");
+        assert_eq!(out(&mut s, "xs |> map(\\x -> x * 2)"), "[2, 4, 6] : List<Int>");
+        assert_eq!(out(&mut s, ":t { a = 1 } |> mapValues(\\k, v -> toString v)"), "{ a: String }");
+        assert_eq!(out(&mut s, "let ys = xs"), "ys : List<Int> = [1, 2, 3]");
+        assert_eq!(out(&mut s, "ys"), "[1, 2, 3] : List<Int>");
     }
 
     #[test]
