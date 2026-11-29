@@ -149,6 +149,7 @@ pub fn parse_apkindex(text: &str, repo_base_url: &str, index: &mut RegistryIndex
         let mut conflicts = Vec::new();
         let mut provides = Vec::new();
         let mut provider_priority = 0u32;
+        let mut origin = String::new();
 
         for line in stanza.lines() {
             if let Some((k, v)) = line.split_once(':') {
@@ -180,6 +181,7 @@ pub fn parse_apkindex(text: &str, repo_base_url: &str, index: &mut RegistryIndex
                             .collect();
                     }
                     "k" => provider_priority = v.parse().unwrap_or(0),
+                    "o" => origin = v.to_string(),
                     _ => {}
                 }
             }
@@ -203,6 +205,8 @@ pub fn parse_apkindex(text: &str, repo_base_url: &str, index: &mut RegistryIndex
                 provider_priority,
                 conflicts,
                 essential: false,
+                source: (!origin.is_empty()).then_some(origin),
+                source_version: None,
             });
         }
     }

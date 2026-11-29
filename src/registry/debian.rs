@@ -701,6 +701,7 @@ pub fn parse_debian_packages(text: &str, mirror_base: &str, index: &mut Registry
         let mut provides = Vec::new();
         let mut conflicts = Vec::new();
         let mut essential = false;
+        let mut source = "";
 
         for line in stanza.lines() {
             let first = line.as_bytes().first().copied();
@@ -725,6 +726,7 @@ pub fn parse_debian_packages(text: &str, mirror_base: &str, index: &mut Registry
                         parse_debian_relation_list(v, &mut recommends);
                     }
                     "Essential" => essential = v.eq_ignore_ascii_case("yes"),
+                    "Source" => source = v,
                     "Conflicts" | "Breaks" => {
                         for item in v.split(',') {
                             let cleaned = clean_debian_dep_name(item);
@@ -767,6 +769,13 @@ pub fn parse_debian_packages(text: &str, mirror_base: &str, index: &mut Registry
                 provider_priority: 0,
                 conflicts,
                 essential,
+                source: (!source.is_empty()).then(|| {
+                    source.split_once(' ').map(|(n, _)| n).unwrap_or(source).to_string()
+                }),
+                // `Source: openssl (3.5.1-1)` when the source version differs (binNMUs).
+                source_version: source
+                    .split_once('(')
+                    .map(|(_, v)| v.trim_end_matches(')').trim().to_string()),
             });
         }
     }

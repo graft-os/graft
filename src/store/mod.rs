@@ -299,6 +299,8 @@ impl Store {
                     upstream_checksum: meta.upstream_checksum.clone(),
                     size: meta.size,
                     depends: meta.depends.clone(),
+                    source: meta.source.clone(),
+                    source_version: meta.source_version.clone(),
                 });
             }
         }
@@ -377,6 +379,8 @@ impl Store {
             upstream_checksum: meta.upstream_checksum.clone(),
             size: pkg_bytes.len() as u64,
             depends: meta.depends.clone(),
+            source: meta.source.clone(),
+            source_version: meta.source_version.clone(),
         })
     }
 
@@ -436,6 +440,8 @@ impl Store {
                                     upstream_checksum: meta.upstream_checksum.clone(),
                                     size: meta.size,
                                     depends: meta.depends.clone(),
+                                    source: meta.source.clone(),
+                                    source_version: meta.source_version.clone(),
                                 },
                                 false,
                             ))
@@ -547,6 +553,8 @@ impl Store {
             upstream_checksum: meta.upstream_checksum.clone(),
             size: pkg_bytes.len() as u64,
             depends: meta.depends.clone(),
+            source: meta.source.clone(),
+            source_version: meta.source_version.clone(),
         })
     }
 
@@ -616,6 +624,8 @@ impl Store {
             provider_priority: 0,
             conflicts: Vec::new(),
             essential: false,
+            source: locked.source.clone(),
+            source_version: locked.source_version.clone(),
         };
         self.fetch_and_store_package(&meta, Some(&locked.sha256))?;
         Ok(pkg_dir)

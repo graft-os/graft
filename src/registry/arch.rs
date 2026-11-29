@@ -336,6 +336,7 @@ pub fn parse_arch_desc(desc: &str, repo_base_url: &str) -> Option<PackageMeta> {
     let mut size = 0u64;
     let mut installed_size = 0u64;
     let mut sha256 = String::new();
+    let mut base = String::new();
     let mut depends = Vec::new();
     let mut provides = Vec::new();
     let mut conflicts = Vec::new();
@@ -366,6 +367,7 @@ pub fn parse_arch_desc(desc: &str, repo_base_url: &str) -> Option<PackageMeta> {
             "%CSIZE%" => size = line.parse().unwrap_or(0),
             "%ISIZE%" => installed_size = line.parse().unwrap_or(0),
             "%SHA256SUM%" => sha256 = line.to_string(),
+            "%BASE%" => base = line.to_string(),
             "%DEPENDS%" => depends.push(line.to_string()),
             "%PROVIDES%" => provides.push(line.to_string()),
             "%CONFLICTS%" => conflicts.push(line.to_string()),
@@ -394,5 +396,7 @@ pub fn parse_arch_desc(desc: &str, repo_base_url: &str) -> Option<PackageMeta> {
         provider_priority: 0,
         conflicts,
         essential: false,
+        source: (!base.is_empty()).then_some(base),
+        source_version: None,
     })
 }

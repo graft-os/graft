@@ -202,5 +202,10 @@ closures only reference `/nix/store`, so they are normally used through `isolate
 - `graft eval --hashes` — canonical AST hashes that ignore comments, layout and local
   variable names.
 - `graft repl` — `:t expr`, `:env`, `:load file`, `:reset`, `:q`.
+- `graft audit [graft.lock | file.graft | debian#openssl]` — known vulnerabilities of every
+  package (Debian/Ubuntu/Alpine via OSV by source package, Arch/CachyOS via the Arch security
+  tracker; Nix is reported as not audited). Exits 1 when a *fixable* finding reaches
+  `--fail-on` (default `high`; `--strict` counts unfixed ones too); `--min-severity`,
+  `--fixable` and `--json` shape the report. `graft-os audit [generation]` audits an OS generation.
 - `graft pkgbuild fetch aur:<name> | arch:<name> [--rev <commit>]` — vendor a PKGBUILD into
   `./pkgbuilds/<name>`; `graft pkgbuild list` shows vendored recipes and their dependencies.

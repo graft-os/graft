@@ -610,6 +610,8 @@ pub fn resolve(index: &RegistryIndex, requested: &[String]) -> Result<ResolvedGr
                 provider_priority: 0,
                 conflicts: Vec::new(),
                 essential: false,
+                source: None,
+                source_version: None,
             }
         })
         .collect();

@@ -279,6 +279,38 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Report known vulnerabilities (CVEs) in a lockfile, a .graft file's environments, or
+    /// `provider#pkg` (Debian/Ubuntu/Alpine via OSV, Arch/CachyOS via the Arch security tracker)
+    Audit {
+        /// `graft.lock`, a .graft file (`file.graft#target`), or `debian#openssl`
+        /// (default: `./graft.lock` if present, else `./graft.graft`)
+        installable: Option<String>,
+        /// Target binding name
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Audit this lockfile instead of resolving
+        #[arg(long)]
+        lock: Option<PathBuf>,
+        /// Hide findings below this severity (unknown, negligible, low, medium, high, critical)
+        #[arg(long, default_value = "low")]
+        min_severity: String,
+        /// Exit with status 1 when a *fixable* finding at or above this severity exists, i.e. an
+        /// upgrade would remove it (`none` never fails)
+        #[arg(long, default_value = "high")]
+        fail_on: String,
+        /// Let `--fail-on` also count vulnerabilities that have no fix yet
+        #[arg(long)]
+        strict: bool,
+        /// Only report vulnerabilities that already have a fixed version
+        #[arg(long)]
+        fixable: bool,
+        /// Force refresh of cached registry indices and tracker data
+        #[arg(long)]
+        refresh: bool,
+        /// Emit findings as machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Self-host: install `graft` itself into CAS and `~/.graft/profile/bin/graft`
     SelfInstall {
         /// Build a fresh optimized release binary with `cargo build --release` before installing

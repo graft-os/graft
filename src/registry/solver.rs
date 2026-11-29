@@ -611,6 +611,8 @@ mod tests {
             provider_priority: 0,
             conflicts: conflicts.iter().map(|s| s.to_string()).collect(),
             essential: false,
+            source: None,
+            source_version: None,
         }
     }
 

@@ -605,6 +605,9 @@ fn language_reference_examples_evaluate() {
     let doc = fs::read_to_string(manifest_dir().join("docs/language.md")).unwrap();
     let dir = temp_dir("doc-examples");
     fs::copy(manifest_dir().join("examples/common.graft"), dir.join("common.graft")).unwrap();
+    // The `repos` example references a vendor key relative to the file.
+    fs::create_dir_all(dir.join("keys")).unwrap();
+    fs::copy(manifest_dir().join("examples/keys/docker.asc"), dir.join("keys/docker.asc")).unwrap();
     let mut count = 0;
     for (i, block) in doc.split("```ml\n").skip(1).enumerate() {
         let code = block.split("```").next().unwrap();

@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod builder;
 pub mod home;
 pub mod lang;

@@ -1,5 +1,6 @@
 use crate::cli::{parse_installable, parse_registry_spec, InstallableRef};
 use crate::{eval_target_with_priority, TargetMode};
+use graft::audit::{self, AuditPackage, Severity};
 use graft::home::HomeManager;
 use graft::lang::eval::{BuildSpec, EnvSpec, PkgRef, Value};
 use graft::lang::types::default_arch;
@@ -441,16 +442,13 @@ pub fn collect_build_toolchains(
     }
 }
 
-pub fn run_tree(
+/// The environments an installable (`debian#jq`, a `.graft` file and target) consists of,
+/// labelled like their `graft.lock` entries.
+pub fn collect_installable_envs(
     installable: Option<&str>,
     target: Option<&str>,
-    refresh: bool,
-    recommends: bool,
-    why: Option<&str>,
-    json: bool,
-) -> Result<(), String> {
+) -> Result<Vec<(String, EnvSpec)>, String> {
     let parsed = parse_installable(installable, target)?;
-    let store = Store::open(Store::default_root())?;
     let mut envs: Vec<(String, EnvSpec)> = Vec::new();
 
     match parsed {
@@ -515,6 +513,19 @@ pub fn run_tree(
             }
         }
     }
+    Ok(envs)
+}
+
+pub fn run_tree(
+    installable: Option<&str>,
+    target: Option<&str>,
+    refresh: bool,
+    recommends: bool,
+    why: Option<&str>,
+    json: bool,
+) -> Result<(), String> {
+    let store = Store::open(Store::default_root())?;
+    let envs = collect_installable_envs(installable, target)?;
 
     let mut index_cache: BTreeMap<String, registry::RegistryIndex> = BTreeMap::new();
     let mut json_envs = Vec::new();
@@ -720,4 +731,87 @@ complete -c graft -n "__fish_seen_subcommand_from completions" -a "bash zsh fish
             other
         )),
     }
+}
+
+pub struct AuditArgs {
+    pub installable: Option<String>,
+    pub target: Option<String>,
+    pub lock: Option<PathBuf>,
+    pub min_severity: String,
+    pub fail_on: String,
+    pub strict: bool,
+    pub fixable: bool,
+    pub refresh: bool,
+    pub json: bool,
+}
+
+pub fn run_audit(args: &AuditArgs) -> Result<std::process::ExitCode, String> {
+    let min = audit::parse_threshold("--min-severity", &args.min_severity)?.unwrap_or(Severity::Unknown);
+    let fail_on = audit::parse_threshold("--fail-on", &args.fail_on)?;
+    let store = Store::open(Store::default_root())?;
+
+    let lock_path = args.lock.clone().or_else(|| match &args.installable {
+        Some(i) if i.ends_with(".lock") => Some(PathBuf::from(i)),
+        None if args.target.is_none() && Path::new("graft.lock").is_file() => Some(PathBuf::from("graft.lock")),
+        _ => None,
+    });
+    let pkgs: Vec<AuditPackage> = if let Some(lock) = &lock_path {
+        eprintln!("==> Auditing locked environments in {}", lock.display());
+        let lf = graft::store::lockfile::Lockfile::load(lock)?;
+        audit::packages_from_lockfile(&lf, &store.root, args.refresh)
+    } else {
+        let envs = collect_installable_envs(args.installable.as_deref(), args.target.as_deref())?;
+        let mut out = Vec::new();
+        let mut index_cache: BTreeMap<String, registry::RegistryIndex> = BTreeMap::new();
+        for (label, env) in envs {
+            if env.domain.provider == "nix" {
+                // Nothing to match against; do not spend Hydra lookups on it.
+                out.push(AuditPackage {
+                    env: label,
+                    provider: "nix".into(),
+                    release: env.domain.release.clone(),
+                    name: String::new(),
+                    version: String::new(),
+                    source: None,
+                    source_version: None,
+                });
+                continue;
+            }
+            let key = env.domain.index_key();
+            if !index_cache.contains_key(&key) {
+                index_cache.insert(key.clone(), registry::load_registry_index(&env.domain, &store.root, args.refresh)?);
+            }
+            let reqs: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
+            let resolved = solver::resolve(&index_cache[&key], &reqs)?;
+            for m in resolved.packages {
+                out.push(AuditPackage {
+                    env: label.clone(),
+                    provider: env.domain.provider.clone(),
+                    release: env.domain.release.clone(),
+                    name: m.name,
+                    version: m.version,
+                    source: m.source,
+                    source_version: m.source_version,
+                });
+            }
+        }
+        out
+    };
+
+    let report = audit::audit(&pkgs, &store.root, args.refresh)?;
+    let failing = audit::print_report(
+        &report,
+        &audit::ReportOptions {
+            min_severity: min,
+            fail_on,
+            strict: args.strict,
+            fixable_only: args.fixable,
+            json: args.json,
+        },
+    )?;
+    Ok(if failing {
+        std::process::ExitCode::FAILURE
+    } else {
+        std::process::ExitCode::SUCCESS
+    })
 }

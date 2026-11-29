@@ -124,6 +124,14 @@ pub struct PackageMeta {
     /// Debian `Essential: yes`: always installed, never declared as a dependency.
     #[serde(default)]
     pub essential: bool,
+    /// Source package this binary was built from (Debian `Source`, Arch `%BASE%`, Alpine
+    /// origin), when it differs from or is known besides the binary name. Security trackers
+    /// (OSV, Debian, Arch) key advisories by source package.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Source package version when it differs from the binary version (Debian binNMUs etc.).
+    #[serde(default)]
+    pub source_version: Option<String>,
 }
 
 #[derive(Debug, Clone)]

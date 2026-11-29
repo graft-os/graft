@@ -439,6 +439,27 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             run_init(force)?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Audit {
+            installable,
+            target,
+            lock,
+            min_severity,
+            fail_on,
+            strict,
+            fixable,
+            refresh,
+            json,
+        } => inspect::run_audit(&inspect::AuditArgs {
+            installable,
+            target,
+            lock,
+            min_severity,
+            fail_on,
+            strict,
+            fixable,
+            refresh,
+            json,
+        }),
         Commands::Tree {
             installable,
             target,

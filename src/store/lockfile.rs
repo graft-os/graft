@@ -29,6 +29,11 @@ pub struct LockedPackage {
     pub upstream_checksum: String,
     pub size: u64,
     pub depends: Vec<String>,
+    /// Source package (see `PackageMeta::source`), used by `graft audit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_version: Option<String>,
 }
 
 impl Default for Lockfile {
@@ -195,6 +200,8 @@ mod tests {
             upstream_checksum: "a".repeat(64),
             size: 10,
             depends: vec![],
+            source: None,
+            source_version: None,
         };
         let mut old_lf = Lockfile::new();
         old_lf.environments.insert(

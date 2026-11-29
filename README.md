@@ -206,6 +206,11 @@ cargo run -- develop examples/extra_repos.graft -c docker --version
 cargo run -- pkgbuild fetch aur:yay-bin          # vendor ./pkgbuilds/yay-bin (review it!)
 cargo run -- build examples/pkgbuild.graft && cargo run -- run examples/pkgbuild.graft
 
+# 9c. Vulnerability audit (OSV for Debian/Ubuntu/Alpine, Arch security tracker for Arch/CachyOS)
+cargo run -- audit                               # ./graft.lock (or resolve ./graft.graft)
+cargo run -- audit 'debian#openssl,curl' --min-severity high
+cargo run -- audit graft.lock --fixable --json   # CI: exits 1 on fixable >= --fail-on (high)
+
 # 10. Lock, CI-check & replay offline (supports full Build DAGs too!)
 cargo run -- lock examples/devshell.graft -o graft.lock
 cargo run -- lock examples/devshell.graft --check -o graft.lock
@@ -224,6 +229,7 @@ cargo run -- store clean-cache
 - **Kernel-Immutable CAS**: all files in `objects/` are stored read-only (`0444`/`0555`), so hardlinked rootfs trees can never be mutated in place. `graft store verify [--repair]` re-hashes all blobs and evicts anything corrupted.
 - **Verified Debian indices**: Debian `InRelease` → `Packages.gz`/`Packages.xz` SHA256 chains are always verified across `trixie`, `trixie-updates`, and `trixie-security`; OpenPGP signatures are verified with `gpgv` when `GRAFT_DEBIAN_KEYRING` (or the system Debian keyring) is available (`GRAFT_REQUIRE_SIGNATURES=1` makes it mandatory).
 - **Offline & Mirror Controls**: set `GRAFT_OFFLINE=1` to forbid all network calls and use local caches/locks exclusively; override mirrors via `GRAFT_DEBIAN_MIRROR`, `GRAFT_DEBIAN_SECURITY_MIRROR`, `GRAFT_UBUNTU_MIRROR`, `GRAFT_UBUNTU_SECURITY_MIRROR`, `GRAFT_ARCH_MIRROR`, `GRAFT_CACHYOS_MIRROR`, `GRAFT_ALPINE_MIRROR`, or `GRAFT_NIX_CACHE` (and index cache TTL via `GRAFT_INDEX_TTL_SECS`).
+- **Exact vulnerability audits**: because environments contain the distributions' own unmodified binaries, `graft audit` matches each package's *source* package and version (recorded in `graft.lock`) against that distribution's advisories, reporting the fixed version when one exists.
 - **Verified third-party and Nix sources**: an extra apt repo with a `key` must pass `gpgv` (InRelease, or Release + Release.gpg); every Nix narinfo must carry a valid ed25519 signature from a trusted key (`GRAFT_NIX_PUBLIC_KEYS`, default cache.nixos.org's) and each NAR is checked against the signed `NarHash`.
 - **Pinned snapshots**: `registry.debian { release = "trixie@20251101T000000Z" }` resolves against `snapshot.debian.org`, so `graft.lock` URLs never disappear after point releases.
 - **Constraint-aware backtracking solver**: dpkg version ordering, version intersection/re-selection, OR-dependency backtracking on transitive conflicts, versioned `Provides`, bidirectional concrete & virtual `Conflicts`/`Breaks`, and optional `Recommends`.
