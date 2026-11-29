@@ -126,7 +126,7 @@ pub fn run_info(installable: &str, refresh: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_doctor() -> Result<(), String> {
+pub fn run_doctor(json: bool) -> Result<(), String> {
     let backend = runtime::detect_backend();
     let bwrap = runtime::find_host_binary("bwrap");
     let unshare = runtime::find_host_binary("unshare");
@@ -152,6 +152,41 @@ pub fn run_doctor() -> Result<(), String> {
     let on_path = std::env::var("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d == profile_bin))
         .unwrap_or(false);
+
+    if json {
+        let doc = serde_json::json!({
+            "host_arch": default_arch(),
+            "active_backend": backend.label(),
+            "bwrap": (bwrap.is_absolute() && bwrap.exists()).then(|| bwrap.display().to_string()),
+            "unshare": (unshare.is_absolute() && unshare.exists()).then(|| unshare.display().to_string()),
+            "gpgv": (gpgv.is_absolute() && gpgv.exists()).then(|| gpgv.display().to_string()),
+            "debian_keyring": keyring.as_ref().map(|p| p.display().to_string()),
+            "offline_mode": registry::is_offline(),
+            "store": {
+                "root": store.root.display().to_string(),
+                "package_count": stats.package_count,
+                "env_count": stats.env_count,
+                "build_count": stats.build_count,
+                "object_count": stats.object_count,
+                "objects_bytes": stats.objects_bytes,
+                "index_cache_files": stats.index_cache_files,
+                "index_cache_bytes": stats.index_cache_bytes,
+            },
+            "profile": {
+                "current_generation": profile.current_generation(),
+                "active_bin_dir": profile_bin.display().to_string(),
+                "on_path": on_path,
+            },
+            "home": {
+                "current_generation": hm.current_generation(),
+            },
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&doc).map_err(|e| format!("json serialize: {}", e))?
+        );
+        return Ok(());
+    }
 
     println!("Graft Doctor");
     println!("  Host arch          : {}", default_arch());

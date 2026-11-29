@@ -50,11 +50,42 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 Err(diag) => Err(diag.render(&filename, &src)),
             }
         }
-        Commands::Eval { file, hashes } => {
+        Commands::Eval { file, hashes, json } => {
             let src = read_source(&file)?;
             let filename = file.display().to_string();
             match lang::check_and_eval_file(&src, &file) {
                 Ok((types, output)) => {
+                    if json {
+                        let mut root = serde_json::Map::new();
+                        for (name, val) in &output.bindings {
+                            let jv = val
+                                .to_json()
+                                .map_err(|d| d.render(&filename, &src))?;
+                            if hashes {
+                                let ty = types
+                                    .get(name)
+                                    .map(|t| t.to_string())
+                                    .unwrap_or_else(|| "?".into());
+                                let ast_hash = output.ast_hashes.get(name).cloned();
+                                root.insert(
+                                    name.clone(),
+                                    serde_json::json!({
+                                        "type": ty,
+                                        "ast_hash": ast_hash,
+                                        "value": jv,
+                                    }),
+                                );
+                            } else {
+                                root.insert(name.clone(), jv);
+                            }
+                        }
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::Value::Object(root))
+                                .map_err(|e| format!("json serialize: {}", e))?
+                        );
+                        return Ok(ExitCode::SUCCESS);
+                    }
                     for (name, val) in &output.bindings {
                         let ty = types
                             .get(name)
@@ -309,8 +340,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             run_info(&installable, refresh)?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Doctor => {
-            run_doctor()?;
+        Commands::Doctor { json } => {
+            run_doctor(json)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Init { force } => {
@@ -363,10 +394,21 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             let store = Store::open(Store::default_root())?;
             let profile = ProfileManager::open(&store)?;
             match action {
-                ProfileAction::List => {
+                ProfileAction::List { json } => {
                     let cur = profile.current_generation();
                     let gens = profile.list_generations();
-                    if gens.is_empty() {
+                    if json {
+                        let doc = serde_json::json!({
+                            "current_generation": cur,
+                            "active_bin_dir": profile.active_bin_dir().display().to_string(),
+                            "generations": gens,
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&doc)
+                                .map_err(|e| format!("json serialize: {}", e))?
+                        );
+                    } else if gens.is_empty() {
                         println!("No profile generations yet. Try `graft install debian#jq` or `graft self-install`.");
                     } else {
                         for m in &gens {
@@ -577,6 +619,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         }
         Commands::Store {
             action: Some(StoreAction::Verify { repair }),
+            ..
         } => {
             let store = Store::open(Store::default_root())?;
             let rep = store.verify(repair)?;
@@ -600,6 +643,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         }
         Commands::Store {
             action: Some(StoreAction::CleanCache),
+            ..
         } => {
             let store = Store::open(Store::default_root())?;
             let (removed, reclaimed) = store.clean_index_cache()?;
@@ -610,23 +654,41 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Store { action: None } => {
+        Commands::Store { action: None, json } => {
             let store = Store::open(Store::default_root())?;
             let stats = store.stats();
-            println!("Graft CAS Store: {}", store.root.display());
-            println!("  Packages unpacked : {}", stats.package_count);
-            println!(
-                "  Deduplicated blobs: {} ({:.2} MB)",
-                stats.object_count,
-                stats.objects_bytes as f64 / (1024.0 * 1024.0)
-            );
-            println!("  Composed FHS envs : {}", stats.env_count);
-            println!("  Cached builds     : {}", stats.build_count);
-            println!(
-                "  Index cache files : {} ({:.2} MB)",
-                stats.index_cache_files,
-                stats.index_cache_bytes as f64 / (1024.0 * 1024.0)
-            );
+            if json {
+                let doc = serde_json::json!({
+                    "root": store.root.display().to_string(),
+                    "package_count": stats.package_count,
+                    "object_count": stats.object_count,
+                    "objects_bytes": stats.objects_bytes,
+                    "env_count": stats.env_count,
+                    "build_count": stats.build_count,
+                    "index_cache_files": stats.index_cache_files,
+                    "index_cache_bytes": stats.index_cache_bytes,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&doc)
+                        .map_err(|e| format!("json serialize: {}", e))?
+                );
+            } else {
+                println!("Graft CAS Store: {}", store.root.display());
+                println!("  Packages unpacked : {}", stats.package_count);
+                println!(
+                    "  Deduplicated blobs: {} ({:.2} MB)",
+                    stats.object_count,
+                    stats.objects_bytes as f64 / (1024.0 * 1024.0)
+                );
+                println!("  Composed FHS envs : {}", stats.env_count);
+                println!("  Cached builds     : {}", stats.build_count);
+                println!(
+                    "  Index cache files : {} ({:.2} MB)",
+                    stats.index_cache_files,
+                    stats.index_cache_bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::ExecRootfs {

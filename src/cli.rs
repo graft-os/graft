@@ -36,6 +36,9 @@ pub enum Commands {
         /// Show canonical AST content hashes (insensitive to comments/formatting/local names)
         #[arg(long)]
         hashes: bool,
+        /// Emit evaluated bindings as machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Resolve upstream distro dependencies, fetch into CAS, and write graft.lock
     Lock {
@@ -187,7 +190,11 @@ pub enum Commands {
         refresh: bool,
     },
     /// Check local Graft environment health (isolation backend, keyring/gpgv, CAS store, PATH)
-    Doctor,
+    Doctor {
+        /// Emit diagnostics as machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Scaffold a Debian Trixie `graft.graft` file in the current directory (auto-detects Rust/Python/Node)
     Init {
         /// Overwrite an existing `graft.graft`
@@ -235,6 +242,9 @@ pub enum Commands {
     },
     /// Inspect the local Content-Addressed Store
     Store {
+        /// Emit store statistics as machine-readable JSON
+        #[arg(long)]
+        json: bool,
         #[command(subcommand)]
         action: Option<StoreAction>,
     },
@@ -251,7 +261,11 @@ pub enum Commands {
 #[derive(Subcommand)]
 pub enum ProfileAction {
     /// Show installed packages and profile generations
-    List,
+    List {
+        /// Emit profile generations and installed packages as machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Upgrade one or all installed packages in the active profile
     Upgrade { name: Option<String> },
     /// Remove an installed package from the active profile

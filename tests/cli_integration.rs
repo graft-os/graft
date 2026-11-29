@@ -294,3 +294,60 @@ let default = shell {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_json_outputs_are_valid_and_structured() {
+    let root = manifest_dir();
+    let tmp = temp_dir("json");
+    let store = tmp.join("store");
+
+    let eval_out = Command::new(graft_bin())
+        .args(["eval", "--json"])
+        .arg(root.join("examples/override.graft"))
+        .output()
+        .unwrap();
+    assert!(
+        eval_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&eval_out.stderr)
+    );
+    let eval_json: serde_json::Value = serde_json::from_slice(&eval_out.stdout).unwrap();
+    assert_eq!(eval_json["updatedTag"], "ripgrep-15.0.0");
+
+    let eval_hashes = Command::new(graft_bin())
+        .args(["eval", "--json", "--hashes"])
+        .arg(root.join("examples/override.graft"))
+        .output()
+        .unwrap();
+    assert!(eval_hashes.status.success());
+    let hashes_json: serde_json::Value = serde_json::from_slice(&eval_hashes.stdout).unwrap();
+    assert!(hashes_json["updatedTag"]["ast_hash"].is_string());
+    assert_eq!(hashes_json["updatedTag"]["value"], "ripgrep-15.0.0");
+
+    for (args, expected_key) in [
+        (vec!["doctor", "--json"], "active_backend"),
+        (vec!["store", "--json"], "package_count"),
+        (vec!["profile", "list", "--json"], "generations"),
+    ] {
+        let out = Command::new(graft_bin())
+            .args(&args)
+            .env("GRAFT_STORE", &store)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "graft {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            v.get(expected_key).is_some(),
+            "missing '{}' in {:?}",
+            expected_key,
+            v
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

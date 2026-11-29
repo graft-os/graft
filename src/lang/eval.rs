@@ -290,6 +290,119 @@ impl fmt::Display for Value {
     }
 }
 
+impl Value {
+    /// Converts an evaluated Graft `Value` into a structured `serde_json::Value` for
+    /// `graft eval --json` and programmatic tooling.
+    pub fn to_json(&self) -> Result<serde_json::Value, Diagnostic> {
+        use serde_json::{json, Map, Value as JVal};
+        match self {
+            Value::Int(n) => Ok(json!(n)),
+            Value::Bool(b) => Ok(json!(b)),
+            Value::Str(s) => Ok(json!(s)),
+            Value::Path(p) => Ok(json!(p)),
+            Value::Cmd(c) => Ok(json!(c.rendered)),
+            Value::List(items) => {
+                let mut arr = Vec::with_capacity(items.len());
+                for it in items {
+                    arr.push(it.to_json()?);
+                }
+                Ok(JVal::Array(arr))
+            }
+            Value::Record(rec) => {
+                let eval = Evaluator::new();
+                let map = eval.force_record_to_map(rec)?;
+                let mut obj = Map::new();
+                for (k, v) in map {
+                    obj.insert(k, v.to_json()?);
+                }
+                Ok(JVal::Object(obj))
+            }
+            Value::Module(m) => {
+                let mut obj = Map::new();
+                for (k, v) in m {
+                    obj.insert(k.clone(), v.to_json()?);
+                }
+                Ok(JVal::Object(obj))
+            }
+            Value::Registry(d) => Ok(json!({
+                "type": "Registry",
+                "provider": d.provider,
+                "release": d.release,
+                "arch": d.arch,
+            })),
+            Value::Pkg(p) => Ok(json!({
+                "type": "Pkg",
+                "domain": p.domain.to_string(),
+                "name": p.name,
+                "version_req": p.version_req,
+            })),
+            Value::Env(e) => Ok(json!({
+                "type": "Env",
+                "domain": e.domain.to_string(),
+                "packages": e.packages.iter().map(|p| &p.name).collect::<Vec<_>>(),
+            })),
+            Value::App(a) => Ok(json!({
+                "type": "App",
+                "domain": a.env.domain.to_string(),
+                "primary_pkg": a.primary_pkg,
+                "packages": a.env.packages.iter().map(|p| &p.name).collect::<Vec<_>>(),
+            })),
+            Value::Shell(s) => Ok(json!({
+                "type": "Shell",
+                "env": s.env.as_ref().map(|e| json!({
+                    "domain": e.domain.to_string(),
+                    "packages": e.packages.iter().map(|p| &p.name).collect::<Vec<_>>(),
+                })),
+                "tools": s.tools.iter().map(|a| json!({
+                    "domain": a.env.domain.to_string(),
+                    "primary_pkg": a.primary_pkg,
+                    "packages": a.env.packages.iter().map(|p| &p.name).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+                "vars": s.vars,
+                "hook": s.hook,
+            })),
+            Value::Build(b) => Ok(json!({
+                "type": "Build",
+                "name": b.name,
+                "main": b.main,
+                "src": b.src,
+                "run": b.run.rendered,
+                "network": b.network,
+                "vars": b.vars,
+                "toolchain": b.toolchain.as_ref().map(|e| json!({
+                    "domain": e.domain.to_string(),
+                    "packages": e.packages.iter().map(|p| &p.name).collect::<Vec<_>>(),
+                })),
+                "inputs": b.inputs.iter().map(|d| &d.name).collect::<Vec<_>>(),
+            })),
+            Value::System(s) => Ok(json!({
+                "type": "System",
+                "hostname": s.hostname,
+                "init": s.init,
+                "base": {
+                    "domain": s.base.domain.to_string(),
+                    "packages": s.base.packages.iter().map(|p| &p.name).collect::<Vec<_>>(),
+                },
+                "apps": s.apps.len(),
+                "builds": s.builds.iter().map(|b| &b.name).collect::<Vec<_>>(),
+                "files": s.files.keys().collect::<Vec<_>>(),
+                "services": s.services.keys().collect::<Vec<_>>(),
+            })),
+            Value::Home(h) => Ok(json!({
+                "type": "Home",
+                "username": h.username,
+                "home_dir": h.home_dir,
+                "packages": h.packages.len(),
+                "builds": h.builds.iter().map(|b| &b.name).collect::<Vec<_>>(),
+                "files": h.files.keys().collect::<Vec<_>>(),
+                "vars": h.vars,
+            })),
+            Value::Closure { params, .. } => Ok(json!(format!("<fn({})>", params.join(", ")))),
+            Value::Builtin(name) => Ok(json!(format!("<builtin {}>", name))),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EvalOutput {
     pub bindings: BTreeMap<String, Value>,
