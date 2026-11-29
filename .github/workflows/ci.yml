@@ -21,3 +21,5 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test --all-targets
+      - name: Formatting of example .graft files
+        run: cargo run -q -- fmt --check examples/*.graft graft.graft

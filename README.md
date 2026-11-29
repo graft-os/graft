@@ -106,6 +106,10 @@ cargo run -- eval examples/override.graft --hashes
 # 2b. Interactive REPL (`:t expr`, `:env`, `:load file`, `:reset`, `:q`)
 cargo run -- repl examples/override.graft
 
+# 2c. Format .graft files (comments kept; each item must round-trip to the same AST)
+cargo run -- fmt examples/*.graft
+cargo run -- fmt --check graft.graft     # CI mode
+
 # 3. Local module imports + pattern matching
 cargo run -- eval examples/module_match.graft
 

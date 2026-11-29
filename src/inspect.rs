@@ -616,7 +616,7 @@ pub fn render_completions(shell: &str) -> Result<String, String> {
     local cur prev words cword
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local cmds="check eval lock develop run shell build install upgrade remove search info doctor init tree self-install profile home gc store repl completions"
+    local cmds="check eval lock develop run shell build install upgrade remove search info doctor init tree self-install profile home gc store fmt repl completions"
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
         return 0
@@ -667,6 +667,7 @@ _graft() {
     'home:Manage declarative home generations'
     'gc:Garbage-collect unreferenced CAS objects'
     'store:Inspect or verify the local CAS store'
+    'fmt:Format .graft files (comments preserved)'
     'repl:Interactive REPL for the graft language'
     'completions:Generate shell completion scripts'
   )
@@ -686,7 +687,7 @@ _graft() {
 compdef _graft graft
 "#
         .to_string()),
-        "fish" => Ok(r#"set -l graft_cmds check eval lock develop run shell build install upgrade remove search info doctor init tree self-install profile home gc store repl completions
+        "fish" => Ok(r#"set -l graft_cmds check eval lock develop run shell build install upgrade remove search info doctor init tree self-install profile home gc store fmt repl completions
 complete -c graft -n "not __fish_seen_subcommand_from $graft_cmds" -a "$graft_cmds"
 complete -c graft -n "__fish_seen_subcommand_from profile" -a "list upgrade remove diff prune rollback"
 complete -c graft -n "__fish_seen_subcommand_from home" -a "switch generations rollback diff prune"

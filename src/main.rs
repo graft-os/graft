@@ -767,6 +767,48 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Repl { file } => run_repl(file),
+        Commands::Fmt {
+            files,
+            check,
+            stdout,
+        } => {
+            let targets = if files.is_empty() {
+                vec![PathBuf::from("graft.graft")]
+            } else {
+                files
+            };
+            let mut unformatted = 0usize;
+            let mut errors = 0usize;
+            for file in &targets {
+                let src = read_source(file)?;
+                let filename = file.display().to_string();
+                let formatted = match lang::fmt::format_source(&src) {
+                    Ok(f) => f,
+                    Err(d) => {
+                        errors += 1;
+                        eprintln!("{}", d.render(&filename, &src));
+                        continue;
+                    }
+                };
+                if stdout {
+                    print!("{}", formatted);
+                } else if formatted != src {
+                    unformatted += 1;
+                    if check {
+                        println!("would reformat {}", filename);
+                    } else {
+                        fs::write(file, &formatted)
+                            .map_err(|e| format!("failed writing {}: {}", filename, e))?;
+                        println!("formatted {}", filename);
+                    }
+                }
+            }
+            Ok(if errors > 0 || (check && unformatted > 0) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
         Commands::Completions { shell } => {
             print!("{}", render_completions(&shell)?);
             Ok(ExitCode::SUCCESS)

@@ -26,6 +26,6 @@ let default = build {
   name = "dag-app",
   main = "dag-app",
   toolchain = tc,
-  inputs = [ codegen ],
+  inputs = [codegen],
   run = cmd "mkdir -p \"$OUT/bin\" && BANNER=\"$(gen-banner)\" && MAGIC=\"$(cat \"$INPUT_CODEGEN/share/magic.txt\")\" && printf '#!/bin/sh\\necho \"%s (magic=%s)\"\\n' \"$BANNER\" \"$MAGIC\" > \"$OUT/bin/dag-app\" && chmod +x \"$OUT/bin/dag-app\"",
 }

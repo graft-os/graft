@@ -79,6 +79,8 @@ pub struct Lexer<'a> {
     bytes: &'a [u8],
     pos: usize,
     base_offset: usize,
+    /// Byte spans of every comment seen (used by `graft fmt`).
+    comments: Vec<Span>,
 }
 
 impl<'a> Lexer<'a> {
@@ -92,10 +94,21 @@ impl<'a> Lexer<'a> {
             bytes: src.as_bytes(),
             pos: 0,
             base_offset,
+            comments: Vec::new(),
         }
     }
 
+    /// Tokenizes and also returns the spans of all comments, in source order.
+    pub fn tokenize_with_comments(mut self) -> Result<(Vec<Token>, Vec<Span>), Diagnostic> {
+        let tokens = self.tokenize_inner()?;
+        Ok((tokens, self.comments))
+    }
+
     pub fn tokenize(mut self) -> Result<Vec<Token>, Diagnostic> {
+        self.tokenize_inner()
+    }
+
+    fn tokenize_inner(&mut self) -> Result<Vec<Token>, Diagnostic> {
         let mut tokens = Vec::new();
         loop {
             self.skip_ws_and_comments()?;
@@ -297,22 +310,28 @@ impl<'a> Lexer<'a> {
             }
             // `--` line comment
             if self.src[self.pos..].starts_with("--") {
+                let start = self.pos;
                 while let Some(c) = self.peek() {
-                    self.pos += c.len_utf8();
                     if c == '\n' {
                         break;
                     }
+                    self.pos += c.len_utf8();
                 }
+                self.comments
+                    .push(Span::new(self.base_offset + start, self.base_offset + self.pos));
                 continue;
             }
             // `#` line comment (also convenient!)
             if self.src[self.pos..].starts_with('#') {
+                let start = self.pos;
                 while let Some(c) = self.peek() {
-                    self.pos += c.len_utf8();
                     if c == '\n' {
                         break;
                     }
+                    self.pos += c.len_utf8();
                 }
+                self.comments
+                    .push(Span::new(self.base_offset + start, self.base_offset + self.pos));
                 continue;
             }
             // `/* ... */` block comment
@@ -335,6 +354,8 @@ impl<'a> Lexer<'a> {
                         Span::new(self.base_offset + start, self.base_offset + self.pos),
                     ));
                 }
+                self.comments
+                    .push(Span::new(self.base_offset + start, self.base_offset + self.pos));
                 continue;
             }
             break;

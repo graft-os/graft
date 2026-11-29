@@ -6,6 +6,15 @@ pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     allow_brace_call: bool,
+    /// Exact byte extent (first token start, last token end) of each top-level item.
+    item_extents: Vec<(usize, usize)>,
+}
+
+/// A parsed file plus the layout facts `graft fmt` needs.
+pub struct SourceLayout {
+    pub program: Program,
+    pub item_extents: Vec<(usize, usize)>,
+    pub comments: Vec<Span>,
 }
 
 impl Parser {
@@ -15,8 +24,26 @@ impl Parser {
             tokens,
             pos: 0,
             allow_brace_call: true,
+            item_extents: Vec::new(),
         };
         p.parse_program()
+    }
+
+    /// Parses `src`, also returning top-level item extents and comment spans.
+    pub fn parse_layout(src: &str) -> Result<SourceLayout, Diagnostic> {
+        let (tokens, comments) = Lexer::new(src).tokenize_with_comments()?;
+        let mut p = Self {
+            tokens,
+            pos: 0,
+            allow_brace_call: true,
+            item_extents: Vec::new(),
+        };
+        let program = p.parse_program()?;
+        Ok(SourceLayout {
+            program,
+            item_extents: p.item_extents,
+            comments,
+        })
     }
 
     pub fn parse_expr_from_str(src: &str, base_offset: usize) -> Result<Expr, Diagnostic> {
@@ -25,6 +52,7 @@ impl Parser {
             tokens,
             pos: 0,
             allow_brace_call: true,
+            item_extents: Vec::new(),
         };
         let expr = p.parse_expr()?;
         if !p.is_eof() {
@@ -116,6 +144,8 @@ impl Parser {
             if self.is_eof() {
                 break;
             }
+            let first_tok = self.pos;
+            let before = items.len();
             match &self.peek().kind {
                 TokenKind::Import => items.push(self.parse_import()?),
                 TokenKind::Let => {
@@ -146,6 +176,11 @@ impl Parser {
                     }
                 }
                 _ => items.push(Item::Expr(self.parse_expr()?)),
+            }
+            if items.len() > before && self.pos > first_tok {
+                let start = self.tokens[first_tok].span.start;
+                let end = self.tokens[self.pos - 1].span.end;
+                self.item_extents.push((start, end));
             }
         }
         Ok(Program { items })

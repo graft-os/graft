@@ -278,6 +278,16 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<StoreAction>,
     },
+    /// Format .graft files in place (defaults to `./graft.graft`); comments are preserved
+    Fmt {
+        files: Vec<PathBuf>,
+        /// Do not write; exit non-zero if any file is not formatted (for CI)
+        #[arg(long)]
+        check: bool,
+        /// Print the formatted source to stdout instead of writing it
+        #[arg(long)]
+        stdout: bool,
+    },
     /// Interactive REPL: evaluate expressions and build up `let` bindings (`:help` for commands)
     Repl {
         /// Optional .graft file to load into the session first
