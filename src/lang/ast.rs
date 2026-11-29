@@ -157,6 +157,7 @@ pub enum BinaryOp {
     Sub,
     Mul,
     Div,
+    Mod,
     Concat, // ++
     Merge,  // & (algebraic deep record override)
     Eq,
@@ -167,11 +168,30 @@ pub enum BinaryOp {
     Ge,
     And,
     Or,
+    /// `x |> f(a)` == `f(a, x)`; `x |> f` == `f(x)` (data-last, like `map(fn, list)`)
+    Pipe,
 }
 
 impl Expr {
     pub fn new(kind: ExprKind, span: Span) -> Self {
         Self { kind, span }
+    }
+
+    /// Desugars `left |> right` into a call: `x |> f(a, b)` becomes `f(a, b, x)` and
+    /// `x |> f` becomes `f(x)`.
+    pub fn pipe_call(left: &Expr, right: &Expr, span: Span) -> Expr {
+        let (callee, mut args) = match &right.kind {
+            ExprKind::Call { callee, args } => ((**callee).clone(), args.clone()),
+            _ => (right.clone(), Vec::new()),
+        };
+        args.push(left.clone());
+        Expr::new(
+            ExprKind::Call {
+                callee: Box::new(callee),
+                args,
+            },
+            span,
+        )
     }
 
     /// Compute a Unison-style canonical AST hash using De Bruijn indices.
@@ -356,6 +376,11 @@ fn hash_expr(expr: &Expr, env: &mut Vec<String>, hasher: &mut Sha256) {
             hasher.update(format!("UN:{:?}:", op).as_bytes());
             hash_expr(expr, env, hasher);
         }
+        ExprKind::Binary {
+            op: BinaryOp::Pipe,
+            left,
+            right,
+        } => hash_expr(&Expr::pipe_call(left, right, expr.span), env, hasher),
         ExprKind::Binary { op, left, right } => {
             hasher.update(format!("BIN:{:?}:", op).as_bytes());
             hash_expr(left, env, hasher);

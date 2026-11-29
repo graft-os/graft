@@ -145,6 +145,9 @@ impl TypeChecker {
         env.insert("home".to_string(), Type::Any);
         env.insert("map".to_string(), Type::Any);
         env.insert("filter".to_string(), Type::Any);
+        env.insert("any".to_string(), Type::Any);
+        env.insert("all".to_string(), Type::Any);
+        env.insert("values".to_string(), Type::Any);
         env.insert("contains".to_string(), Type::Any);
         env.insert("len".to_string(), Type::Any);
         env.insert("keys".to_string(), Type::Any);
@@ -933,6 +936,11 @@ impl TypeChecker {
                     }
                 }
             }
+            ExprKind::Binary {
+                op: BinaryOp::Pipe,
+                left,
+                right,
+            } => self.check_expr(&Expr::pipe_call(left, right, expr.span), self_ty, super_ty),
             ExprKind::Binary { op, left, right } => {
                 let lt = self.check_expr(left, self_ty, super_ty)?;
                 let rt = if *op == BinaryOp::Merge {
@@ -941,7 +949,7 @@ impl TypeChecker {
                     self.check_expr(right, self_ty, super_ty)?
                 };
                 match op {
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                         if matches!(lt, Type::Int | Type::Any)
                             && matches!(rt, Type::Int | Type::Any)
                         {
@@ -1027,6 +1035,7 @@ impl TypeChecker {
                             expr.span,
                         )),
                     },
+                    BinaryOp::Pipe => unreachable!("pipe is desugared above"),
                     BinaryOp::And | BinaryOp::Or => {
                         if matches!(lt, Type::Bool | Type::Any)
                             && matches!(rt, Type::Bool | Type::Any)
@@ -1545,11 +1554,11 @@ impl TypeChecker {
                 | "getOr" => {
                     return self.check_list_record_builtin(name, args, span, self_ty, super_ty);
                 }
-                "filter" => {
+                "filter" | "any" | "all" => {
                     if args.len() != 2 {
                         return Err(Diagnostic::new(
                             DiagnosticKind::TypeError,
-                            "filter expects 2 arguments: (predicate, list)",
+                            format!("{} expects 2 arguments: (predicate, list)", name),
                             span,
                         ));
                     }
@@ -1567,7 +1576,7 @@ impl TypeChecker {
                         Type::Fn(_, ret) if !matches!(**ret, Type::Bool | Type::Any) => {
                             return Err(Diagnostic::new(
                                 DiagnosticKind::TypeError,
-                                format!("filter predicate must return Bool, found {}", ret),
+                                format!("{} predicate must return Bool, found {}", name, ret),
                                 args[0].span,
                             ));
                         }
@@ -1575,17 +1584,19 @@ impl TypeChecker {
                         other => {
                             return Err(Diagnostic::new(
                                 DiagnosticKind::TypeError,
-                                format!("filter expects a function as first argument, found {}", other),
+                                format!("{} expects a function as first argument, found {}", name, other),
                                 args[0].span,
                             ));
                         }
                     }
+                    let is_filter = name == "filter";
                     return match lty {
+                        Type::List(_) | Type::Any if !is_filter => Ok(Type::Bool),
                         Type::List(elem) => Ok(Type::List(elem)),
                         Type::Any => Ok(Type::List(Box::new(Type::Any))),
                         other => Err(Diagnostic::new(
                             DiagnosticKind::TypeError,
-                            format!("filter expects a List as second argument, found {}", other),
+                            format!("{} expects a List as second argument, found {}", name, other),
                             args[1].span,
                         )),
                     };
@@ -1634,6 +1645,33 @@ impl TypeChecker {
                         other => Err(Diagnostic::new(
                             DiagnosticKind::TypeError,
                             format!("keys expects a Record, found {}", other),
+                            args[0].span,
+                        )),
+                    };
+                }
+                "values" => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            "values expects 1 record argument",
+                            span,
+                        ));
+                    }
+                    let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+                    return match arg_ty {
+                        Type::Record { fields, open } => {
+                            // A closed record whose fields share one type yields List<T>.
+                            let mut tys = fields.values();
+                            let elem = match tys.next() {
+                                Some(first) if !open && tys.all(|t| t == first) => first.clone(),
+                                _ => Type::Any,
+                            };
+                            Ok(Type::List(Box::new(elem)))
+                        }
+                        Type::Any => Ok(Type::List(Box::new(Type::Any))),
+                        other => Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("values expects a Record, found {}", other),
                             args[0].span,
                         )),
                     };

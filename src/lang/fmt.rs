@@ -344,25 +344,27 @@ fn name(s: &str) -> String {
 
 fn binop(op: BinaryOp) -> (&'static str, u8) {
     match op {
-        BinaryOp::Or => ("||", 1),
-        BinaryOp::And => ("&&", 2),
-        BinaryOp::Eq => ("==", 3),
-        BinaryOp::Neq => ("!=", 3),
-        BinaryOp::Lt => ("<", 4),
-        BinaryOp::Le => ("<=", 4),
-        BinaryOp::Gt => (">", 4),
-        BinaryOp::Ge => (">=", 4),
-        BinaryOp::Merge => ("&", 5),
-        BinaryOp::Add => ("+", 6),
-        BinaryOp::Sub => ("-", 6),
-        BinaryOp::Concat => ("++", 6),
-        BinaryOp::Mul => ("*", 7),
-        BinaryOp::Div => ("/", 7),
+        BinaryOp::Pipe => ("|>", 1),
+        BinaryOp::Or => ("||", 2),
+        BinaryOp::And => ("&&", 3),
+        BinaryOp::Eq => ("==", 4),
+        BinaryOp::Neq => ("!=", 4),
+        BinaryOp::Lt => ("<", 5),
+        BinaryOp::Le => ("<=", 5),
+        BinaryOp::Gt => (">", 5),
+        BinaryOp::Ge => (">=", 5),
+        BinaryOp::Merge => ("&", 6),
+        BinaryOp::Add => ("+", 7),
+        BinaryOp::Sub => ("-", 7),
+        BinaryOp::Concat => ("++", 7),
+        BinaryOp::Mul => ("*", 8),
+        BinaryOp::Div => ("/", 8),
+        BinaryOp::Mod => ("%", 8),
     }
 }
 
-const PREC_UNARY: u8 = 8;
-const PREC_POSTFIX: u8 = 9;
+const PREC_UNARY: u8 = 9;
+const PREC_POSTFIX: u8 = 10;
 
 fn prec(e: &Expr) -> u8 {
     match &e.kind {
@@ -373,7 +375,7 @@ fn prec(e: &Expr) -> u8 {
         ExprKind::Call { .. } | ExprKind::FieldAccess { .. } | ExprKind::ProjectList { .. } => {
             PREC_POSTFIX
         }
-        _ => 10,
+        _ => 11,
     }
 }
 
@@ -505,7 +507,7 @@ impl<'a> Formatter<'a> {
             ),
             ExprKind::Match { scrutinee, arms } => format!(
                 "match {} {{ {} }}",
-                self.operand(scrutinee, 1),
+                self.operand(scrutinee, 2),
                 arms.iter()
                     .map(|a| format!("{} -> {}", pattern(&a.pat), self.flat(&a.body)))
                     .collect::<Vec<_>>()
@@ -890,6 +892,31 @@ impl<'a> Formatter<'a> {
                 s.push(')');
                 s
             }
+            ExprKind::Binary { op: BinaryOp::Pipe, .. } => {
+                // One `|> stage` per line, indented under the pipeline's source.
+                let mut stages = Vec::new();
+                let mut source = e;
+                while let ExprKind::Binary { op: BinaryOp::Pipe, left, right } = &source.kind {
+                    stages.push(&**right);
+                    source = left;
+                }
+                let mut s = if prec(source) < 2 {
+                    format!("({})", self.flat(source))
+                } else {
+                    self.expr(source, indent, col)
+                };
+                for stage in stages.into_iter().rev() {
+                    s.push('\n');
+                    s.push_str(&inner);
+                    s.push_str("|> ");
+                    if prec(stage) < 2 {
+                        s.push_str(&format!("({})", self.flat(stage)));
+                    } else {
+                        s.push_str(&self.expr(stage, indent + 1, inner.len() + 3));
+                    }
+                }
+                s
+            }
             ExprKind::Binary { op, left, right } => {
                 let (sym, p) = binop(*op);
                 let l = if prec(left) < p {
@@ -924,7 +951,7 @@ impl<'a> Formatter<'a> {
                 self.expr(else_branch, indent + 1, inner.len() + 5)
             ),
             ExprKind::Match { scrutinee, arms } => {
-                let mut s = format!("match {} {{\n", self.operand(scrutinee, 1));
+                let mut s = format!("match {} {{\n", self.operand(scrutinee, 2));
                 // Keep `->` aligned if the author aligned it (`"debug"   -> ...`).
                 let aligned = arms.iter().any(|a| {
                     let head = &self.src[a.span.start..a.body.span.start.max(a.span.start)];
@@ -1009,6 +1036,20 @@ mod tests {
         assert!(out.contains("let q = 1 - (2 - 3)\n"));
         assert!(out.contains("let f = (\\x -> x + 1)(2)\n"));
         assert_eq!(format_source(&out).unwrap(), out);
+    }
+
+    #[test]
+    fn long_pipelines_break_one_stage_per_line() {
+        let src = "let p = range(1, 100) |> filter(\\x -> x % 3 == 0 && x % 5 == 0) |> map(\\x -> toString x) |> join(\", \")\nlet q = (1 |> f) |> g\nlet r = [1] |> (if true then f else g)\n";
+        let out = format_source(src).unwrap();
+        assert!(
+            out.starts_with("let p = range(1, 100)\n  |> filter(\\x -> x % 3 == 0 && x % 5 == 0)\n  |> map(\\x -> toString x)\n  |> join(\", \")\n"),
+            "{}",
+            out
+        );
+        assert!(out.contains("let q = 1 |> f |> g\n"), "{}", out);
+        assert!(out.contains("let r = [1] |> (if true then f else g)\n"), "{}", out);
+        assert_eq!(format_source(&out).unwrap(), out, "idempotent");
     }
 
     #[test]

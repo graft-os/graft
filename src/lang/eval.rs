@@ -438,6 +438,9 @@ impl Evaluator {
             "home",
             "map",
             "filter",
+            "any",
+            "all",
+            "values",
             "contains",
             "len",
             "toString",
@@ -931,6 +934,11 @@ impl Evaluator {
                     )),
                 }
             }
+            ExprKind::Binary {
+                op: BinaryOp::Pipe,
+                left,
+                right,
+            } => self.eval_expr(&Expr::pipe_call(left, right, expr.span), env, self_rec, super_rec),
             ExprKind::Binary { op, left, right } => {
                 // Short-circuit booleans
                 if *op == BinaryOp::And {
@@ -1003,6 +1011,15 @@ impl Evaluator {
                 } else {
                     a.checked_div(b).map(Value::Int).ok_or_else(|| {
                         Diagnostic::new(DiagnosticKind::EvalError, "integer overflow in division", span)
+                    })
+                }
+            }
+            (BinaryOp::Mod, Value::Int(a), Value::Int(b)) => {
+                if b == 0 {
+                    Err(Diagnostic::new(DiagnosticKind::EvalError, "modulo by zero", span))
+                } else {
+                    a.checked_rem_euclid(b).map(Value::Int).ok_or_else(|| {
+                        Diagnostic::new(DiagnosticKind::EvalError, "integer overflow in modulo", span)
                     })
                 }
             }
@@ -1889,6 +1906,48 @@ impl Evaluator {
                 }
                 Ok(Value::List(out))
             }
+            "any" | "all" => {
+                let want_all = name == "all";
+                let mut it = args.into_iter();
+                let (Some(pred), Some(Value::List(items))) = (it.next(), it.next()) else {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        format!("{} expects 2 arguments: (predicate, list)", name),
+                        span,
+                    ));
+                };
+                for item in items {
+                    match self.apply(pred.clone(), vec![item], span)? {
+                        Value::Bool(b) if b != want_all => return Ok(Value::Bool(b)),
+                        Value::Bool(_) => {}
+                        other => {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::EvalError,
+                                format!("{} predicate returned non-bool {}", name, other),
+                                span,
+                            ))
+                        }
+                    }
+                }
+                Ok(Value::Bool(want_all))
+            }
+            "values" => match args.into_iter().next() {
+                Some(Value::Record(rec)) => {
+                    let map = self.force_record_to_map(&rec)?;
+                    Ok(Value::List(map.into_values().collect()))
+                }
+                Some(Value::Module(m)) => Ok(Value::List(m.into_values().collect())),
+                Some(other) => Err(Diagnostic::new(
+                    DiagnosticKind::EvalError,
+                    format!("values expects a Record, got {}", other),
+                    span,
+                )),
+                None => Err(Diagnostic::new(
+                    DiagnosticKind::EvalError,
+                    "values expects 1 record argument",
+                    span,
+                )),
+            },
             "contains" => {
                 let mut it = args.into_iter();
                 let haystack = it.next().ok_or_else(|| {
@@ -2732,5 +2791,50 @@ mod tests {
 
         let fail = check_and_eval("let x = assert(false, \"boom\")").unwrap_err();
         assert!(fail.message.contains("assertion failed: boom"), "{}", fail.message);
+    }
+
+    #[test]
+    fn pipe_modulo_and_predicate_builtins() {
+        let src = r#"
+            let evens = range(1, 10) |> filter(\x -> x % 2 == 0) |> map(\x -> x * x)
+            let total = evens |> foldl(\acc, x -> acc + x, 0)
+            let big = evens |> any(\x -> x > 50)
+            let none = any(\x -> x > 100, evens)
+            let allEven = evens |> all(\x -> x % 2 == 0)
+            let shout = "abc" |> upper
+            let vs = values { b = 2, a = 1 }
+            let wrap = -7 % 3
+        "#;
+        let (types, out) = check_and_eval(src).expect("pipe program should eval");
+        let j = |k: &str| out.bindings[k].to_json().unwrap();
+        assert_eq!(j("evens"), serde_json::json!([4, 16, 36, 64]));
+        assert_eq!(j("total"), serde_json::json!(120));
+        assert_eq!(j("big"), serde_json::json!(true));
+        assert_eq!(j("none"), serde_json::json!(false));
+        assert_eq!(j("allEven"), serde_json::json!(true));
+        assert_eq!(j("shout"), serde_json::json!("ABC"));
+        assert_eq!(j("vs"), serde_json::json!([1, 2]));
+        assert_eq!(j("wrap"), serde_json::json!(2));
+        assert_eq!(types["vs"].to_string(), "List<Int>");
+        assert_eq!(types["big"].to_string(), "Bool");
+
+        // `x |> f(a)` hashes exactly like `f(a, x)`.
+        let p = crate::lang::parser::Parser::parse_source("let a = xs |> map(f)\nlet b = map(f, xs)").unwrap();
+        let hashes: Vec<String> = p
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                crate::lang::ast::Item::Let { value, .. } => Some(value.canonical_hash()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hashes[0], hashes[1]);
+
+        let err = check_only(r#"let bad = [1] |> map(\x -> x ++ "s")"#).unwrap_err();
+        assert!(err.message.contains("cannot concatenate"), "{}", err.message);
+        let err = check_only(r#"let bad = [1] |> any(\x -> x + 1)"#).unwrap_err();
+        assert!(err.message.contains("any predicate must return Bool"), "{}", err.message);
+        let err = check_and_eval("let z = 1 % 0").unwrap_err();
+        assert!(err.message.contains("modulo by zero"), "{}", err.message);
     }
 }

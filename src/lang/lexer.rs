@@ -56,6 +56,8 @@ pub enum TokenKind {
     Amp,       // &
     AmpAmp,    // &&
     PipePipe,  // ||
+    PipeGt,    // |>
+    Percent,   // %
     Bang,      // !
 
     Eof,
@@ -167,6 +169,10 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     TokenKind::Star
                 }
+                '%' => {
+                    self.pos += 1;
+                    TokenKind::Percent
+                }
                 '.' => {
                     if self.peek_at(1) == Some('/')
                         || (self.peek_at(1) == Some('.') && self.peek_at(2) == Some('/'))
@@ -251,10 +257,13 @@ impl<'a> Lexer<'a> {
                     if self.peek_at(1) == Some('|') {
                         self.pos += 2;
                         TokenKind::PipePipe
+                    } else if self.peek_at(1) == Some('>') {
+                        self.pos += 2;
+                        TokenKind::PipeGt
                     } else {
                         return Err(Diagnostic::new(
                             DiagnosticKind::LexError,
-                            "unexpected character '|' (did you mean '||'?)",
+                            "unexpected character '|' (did you mean '||' or '|>'?)",
                             Span::new(self.base_offset + start, self.base_offset + start + 1),
                         ));
                     }

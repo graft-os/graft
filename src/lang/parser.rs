@@ -345,7 +345,7 @@ impl Parser {
             TokenKind::If => self.parse_if_expr(),
             TokenKind::Match => self.parse_match_expr(),
             TokenKind::Fn | TokenKind::Backslash => self.parse_lambda(),
-            _ => self.parse_or(),
+            _ => self.parse_pipe(),
         }
     }
 
@@ -520,6 +520,25 @@ impl Parser {
         ))
     }
 
+    /// `|>` pipeline (lowest binary precedence, left-associative)
+    fn parse_pipe(&mut self) -> Result<Expr, Diagnostic> {
+        let mut left = self.parse_or()?;
+        while matches!(self.peek().kind, TokenKind::PipeGt) {
+            self.bump();
+            let right = self.parse_or()?;
+            let span = left.span.merge(right.span);
+            left = Expr::new(
+                ExprKind::Binary {
+                    op: BinaryOp::Pipe,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                span,
+            );
+        }
+        Ok(left)
+    }
+
     fn parse_or(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_and()?;
         while matches!(self.peek().kind, TokenKind::PipePipe) {
@@ -653,6 +672,7 @@ impl Parser {
             let op = match self.peek().kind {
                 TokenKind::Star => BinaryOp::Mul,
                 TokenKind::Slash => BinaryOp::Div,
+                TokenKind::Percent => BinaryOp::Mod,
                 _ => break,
             };
             self.bump();
