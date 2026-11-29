@@ -1479,17 +1479,31 @@ pub fn link_tree(src: &Path, dst: &Path, root: &Path) -> Result<(), String> {
         } else if ft.is_dir() {
             let real_dst = match &dst_meta {
                 Some(dm) if dm.file_type().is_symlink() => resolve_dir_in_root(root, &dst_path),
+                Some(dm) if dm.is_file() => {
+                    let _ = fs::remove_file(&dst_path);
+                    dst_path.clone()
+                }
                 _ => dst_path.clone(),
             };
-            if !real_dst.starts_with(root) {
+            if !real_dst.starts_with(root)
+                || real_dst
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n == "__graft_escaped_symlink__")
+                    .unwrap_or(false)
+            {
                 continue;
             }
             fs::create_dir_all(&real_dst)
                 .map_err(|e| format!("mkdir {}: {}", real_dst.display(), e))?;
             link_tree(&src_path, &real_dst, root)?;
         } else if ft.is_file() {
-            if dst_meta.is_some() {
-                let _ = fs::remove_file(&dst_path);
+            if let Some(dm) = &dst_meta {
+                if dm.is_dir() {
+                    let _ = fs::remove_dir_all(&dst_path);
+                } else {
+                    let _ = fs::remove_file(&dst_path);
+                }
             }
             if fs::hard_link(&src_path, &dst_path).is_err() {
                 fs::copy(&src_path, &dst_path)

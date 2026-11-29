@@ -293,6 +293,34 @@ impl HomeManager {
         Ok(chosen)
     }
 
+    /// Prunes old home generations while ALWAYS preserving the active generation plus the
+    /// newest `keep` generations so `graft gc` can reclaim unused builds and packages.
+    pub fn prune_generations(&self, keep: usize, dry_run: bool) -> Result<Vec<u64>, String> {
+        let gens = self.list_generations();
+        let cur = self.current_generation();
+        let mut keep_ids: BTreeSet<u64> = gens
+            .iter()
+            .rev()
+            .take(keep)
+            .map(|m| m.generation)
+            .collect();
+        if let Some(c) = cur {
+            keep_ids.insert(c);
+        }
+        let mut pruned = Vec::new();
+        for m in gens {
+            if !keep_ids.contains(&m.generation) {
+                if !dry_run {
+                    let dir = self.gen_dir(m.generation);
+                    fs::remove_dir_all(&dir)
+                        .map_err(|e| format!("remove home generation #{}: {}", m.generation, e))?;
+                }
+                pruned.push(m.generation);
+            }
+        }
+        Ok(pruned)
+    }
+
     fn activate_files(
         &self,
         home_dir: &Path,

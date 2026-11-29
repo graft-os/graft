@@ -229,6 +229,9 @@ pub enum Commands {
         /// Preview what would be deleted without removing anything
         #[arg(long)]
         dry_run: bool,
+        /// Prune old profile & home generations before GC, keeping the active generation plus the newest N
+        #[arg(long = "keep-generations")]
+        keep_generations: Option<usize>,
     },
     /// Inspect the local Content-Addressed Store
     Store {
@@ -255,6 +258,11 @@ pub enum ProfileAction {
     Remove { name: String },
     /// Show package differences between two profile generations
     Diff { from: u64, to: u64 },
+    /// Prune old profile generations (always keeps the active generation plus the newest `--keep`)
+    Prune {
+        #[arg(long, default_value_t = 1)]
+        keep: usize,
+    },
     /// Atomically roll back to a previous profile generation
     Rollback { id: Option<u64> },
 }
@@ -277,6 +285,11 @@ pub enum HomeAction {
     Rollback { id: Option<u64> },
     /// Show binary, dotfile, and env var diffs between two home generations
     Diff { from: u64, to: u64 },
+    /// Prune old home generations (always keeps the active generation plus the newest `--keep`)
+    Prune {
+        #[arg(long, default_value_t = 1)]
+        keep: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

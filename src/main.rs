@@ -404,6 +404,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 ProfileAction::Diff { from, to } => {
                     print!("{}", profile.render_diff(from, to)?);
                 }
+                ProfileAction::Prune { keep } => {
+                    let pruned = profile.prune_generations(keep, false)?;
+                    if pruned.is_empty() {
+                        println!("No old profile generations to prune.");
+                    } else {
+                        println!("Pruned {} profile generation(s): {:?}", pruned.len(), pruned);
+                    }
+                }
                 ProfileAction::Rollback { id } => {
                     let gen = profile.rollback(id)?;
                     println!("Rolled back profile to generation #{}.", gen);
@@ -488,13 +496,43 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 HomeAction::Diff { from, to } => {
                     print!("{}", hm.render_diff(from, to)?);
                 }
+                HomeAction::Prune { keep } => {
+                    let pruned = hm.prune_generations(keep, false)?;
+                    if pruned.is_empty() {
+                        println!("No old home generations to prune.");
+                    } else {
+                        println!("Pruned {} home generation(s): {:?}", pruned.len(), pruned);
+                    }
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Gc { dry_run } => {
+        Commands::Gc {
+            dry_run,
+            keep_generations,
+        } => {
             let store = Store::open(Store::default_root())?;
             let profile = ProfileManager::open(&store)?;
             let hm = HomeManager::open(&store)?;
+
+            if let Some(keep) = keep_generations {
+                let pruned_prof = profile.prune_generations(keep, dry_run)?;
+                let pruned_home = hm.prune_generations(keep, dry_run)?;
+                if !pruned_prof.is_empty() {
+                    println!(
+                        "{} profile generation(s): {:?}",
+                        if dry_run { "Would prune" } else { "Pruned" },
+                        pruned_prof
+                    );
+                }
+                if !pruned_home.is_empty() {
+                    println!(
+                        "{} home generation(s): {:?}",
+                        if dry_run { "Would prune" } else { "Pruned" },
+                        pruned_home
+                    );
+                }
+            }
 
             let mut live_pkgs = std::collections::BTreeSet::new();
             let mut live_envs = std::collections::BTreeSet::new();

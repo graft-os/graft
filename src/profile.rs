@@ -395,6 +395,34 @@ impl ProfileManager {
         Ok(chosen)
     }
 
+    /// Prunes old profile generations while ALWAYS keeping the active generation plus the
+    /// newest `keep` generations (so `graft gc` can reclaim space from removed/upgraded packages).
+    pub fn prune_generations(&self, keep: usize, dry_run: bool) -> Result<Vec<u64>, String> {
+        let gens = self.list_generations();
+        let cur = self.current_generation();
+        let mut keep_ids: BTreeSet<u64> = gens
+            .iter()
+            .rev()
+            .take(keep)
+            .map(|m| m.generation)
+            .collect();
+        if let Some(c) = cur {
+            keep_ids.insert(c);
+        }
+        let mut pruned = Vec::new();
+        for m in gens {
+            if !keep_ids.contains(&m.generation) {
+                if !dry_run {
+                    let dir = self.root.join(m.generation.to_string());
+                    fs::remove_dir_all(&dir)
+                        .map_err(|e| format!("remove profile generation #{}: {}", m.generation, e))?;
+                }
+                pruned.push(m.generation);
+            }
+        }
+        Ok(pruned)
+    }
+
     fn next_gen_id(&self) -> u64 {
         self.list_generations()
             .into_iter()
@@ -482,6 +510,22 @@ mod tests {
         let rolled = pm.rollback(None).unwrap();
         assert_eq!(rolled, 1);
         assert!(pm.active_bin_dir().join("mytool").exists());
+
+        // Switch back to gen #2 (where mytool was removed), prune keeping 1 -> gen #1 pruned,
+        // and now GC reclaims `livebuild123` + `depbuild456` cleanly!
+        assert_eq!(pm.rollback(Some(2)).unwrap(), 2);
+        let pruned = pm.prune_generations(1, false).unwrap();
+        assert_eq!(pruned, vec![1]);
+        let mut live_pkgs2 = BTreeSet::new();
+        let mut live_envs2 = BTreeSet::new();
+        let mut live_builds2 = BTreeSet::new();
+        pm.collect_live_roots(&mut live_pkgs2, &mut live_envs2, &mut live_builds2);
+        let rep2 = store
+            .gc(&live_pkgs2, &live_envs2, &live_builds2, false)
+            .unwrap();
+        assert_eq!(rep2.removed_builds, 2);
+        assert!(!store.root.join("builds/livebuild123").exists());
+        assert!(!store.root.join("builds/depbuild456").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

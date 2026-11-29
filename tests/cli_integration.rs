@@ -259,6 +259,17 @@ let default = shell {
     let diff_out = String::from_utf8_lossy(&diff.stdout);
     assert!(diff_out.contains("- graft"), "{}", diff_out);
 
+    // `graft gc --keep-generations 1` prunes generation #1 and reclaims the removed `graft` binary
+    let gc = Command::new(graft_bin())
+        .args(["gc", "--keep-generations", "1"])
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(gc.status.success(), "{}", String::from_utf8_lossy(&gc.stderr));
+    let gc_out = String::from_utf8_lossy(&gc.stdout);
+    assert!(gc_out.contains("Pruned profile generation(s): [1]"), "{}", gc_out);
+    assert!(gc_out.contains("Removed packages : 1"), "{}", gc_out);
+
     // Offline mode refuses network fetches immediately and `store clean-cache` clears indices only
     let offline_search = Command::new(graft_bin())
         .args(["search", "jq"])
