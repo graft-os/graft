@@ -2,8 +2,8 @@
 
 let cflagsFor = fn(profile: String) -> match profile {
   "release" -> ["-O3", "-DNDEBUG"],
-  "debug" -> ["-O0", "-g"],
-  other -> ["-O2", "-DPROFILE=" ++ other],
+  "debug"   -> ["-O0", "-g"],
+  other     -> ["-O2", "-DPROFILE=" ++ other],
 }
 
 let defaultMeta = {

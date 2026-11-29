@@ -6,7 +6,7 @@
 -- (Note: `isolate` is intended for CLI tools; GPU/GUI apps should match the host ABI domain.)
 
 import debian from registry.debian { release = "trixie", arch = "x86_64" }
-import arch from registry.arch { release = "latest", arch = "x86_64" }
+import arch   from registry.arch   { release = "latest", arch = "x86_64" }
 
 let default = shell {
   -- Primary FHS: Debian 13 (trixie) glibc

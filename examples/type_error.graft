@@ -3,7 +3,7 @@
 -- is rejected statically by `graft check` before a single byte is downloaded!
 
 import debian from registry.debian { release = "trixie", arch = "x86_64" }
-import arch from registry.arch { release = "latest", arch = "x86_64" }
+import arch   from registry.arch   { release = "latest", arch = "x86_64" }
 
 let broken = compose [
   debian.jq,

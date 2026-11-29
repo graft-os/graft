@@ -19,12 +19,41 @@ pub fn format_source(src: &str) -> Result<String, Diagnostic> {
     let items = &layout.program.items;
     debug_assert_eq!(items.len(), layout.item_extents.len());
     let comments = &layout.comments;
+    let import_align = import_alignment(src, items, &layout.item_extents, comments);
+    let mut texts: Vec<String> = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let (start, end) = layout.item_extents[idx];
+        let inner: Vec<Span> = comments
+            .iter()
+            .copied()
+            .filter(|c| c.start >= start && c.start < end)
+            .collect();
+        let original = &src[start..end];
+        let f = Formatter {
+            src,
+            comments: inner.clone(),
+            emitted: std::cell::RefCell::new(Vec::new()),
+        };
+        let candidate = f.item(item, import_align[idx]);
+        let mut emitted = f.emitted.borrow().clone();
+        emitted.sort_unstable();
+        let all_comments_placed = emitted == inner.iter().map(|c| c.start).collect::<Vec<_>>();
+        texts.push(if all_comments_placed && round_trips(item, &candidate) {
+            candidate
+        } else {
+            if std::env::var_os("GRAFT_FMT_DEBUG").is_some() {
+                eprintln!("[fmt] item at byte {} kept verbatim (no round-trip):\n{}", start, candidate);
+            }
+            original.to_string()
+        });
+    }
+    align_top_level_lets(src, items, &layout.item_extents, comments, &mut texts);
+
     let mut out = String::new();
     let mut ci = 0; // next comment to place
     let mut cursor = 0; // byte offset up to which the source has been consumed
 
-    for (idx, item) in items.iter().enumerate() {
-        let (start, end) = layout.item_extents[idx];
+    for (idx, &(start, end)) in layout.item_extents.iter().enumerate() {
         // Leading comments (and blank-line structure) before this item.
         while ci < comments.len() && comments[ci].start < start {
             let c = comments[ci];
@@ -35,20 +64,7 @@ pub fn format_source(src: &str) -> Result<String, Diagnostic> {
         }
         push_separator(&mut out, &src[cursor..start]);
 
-        let inner_comment = comments[ci..].iter().any(|c| c.start < end);
-        let original = &src[start..end];
-        let text = if inner_comment {
-            original.to_string()
-        } else {
-            let f = Formatter { src };
-            let candidate = f.item(item);
-            if round_trips(item, &candidate) {
-                candidate
-            } else {
-                original.to_string()
-            }
-        };
-        out.push_str(&text);
+        out.push_str(&texts[idx]);
         cursor = end;
         while ci < comments.len() && comments[ci].start < end {
             ci += 1; // inside a verbatim item
@@ -83,7 +99,14 @@ pub fn format_source(src: &str) -> Result<String, Diagnostic> {
             Span::new(0, 0),
         )
     })?;
-    if shape(&reparsed.items) != shape(items) {
+    let comment_texts = |text: &str, spans: &[Span]| -> Vec<String> {
+        spans.iter().map(|c| text[c.start..c.end].trim_end().to_string()).collect()
+    };
+    let out_layout = Parser::parse_layout(&out).ok();
+    let comments_kept = out_layout
+        .map(|l| comment_texts(&out, &l.comments) == comment_texts(src, comments))
+        .unwrap_or(false);
+    if shape(&reparsed.items) != shape(items) || !comments_kept {
         return Err(Diagnostic::new(
             DiagnosticKind::ParseError,
             "internal formatter error: output changes the program; file left unchanged",
@@ -91,6 +114,131 @@ pub fn format_source(src: &str) -> Result<String, Diagnostic> {
         ));
     }
     Ok(out)
+}
+
+/// Column widths `(alias, registry.<provider>)` for runs of consecutive import lines that the
+/// author aligned (`import debian   from registry.debian { ... }`); `(0, 0)` = unaligned.
+fn import_alignment(
+    src: &str,
+    items: &[Item],
+    extents: &[(usize, usize)],
+    comments: &[Span],
+) -> Vec<(usize, usize)> {
+    let mut out = vec![(0usize, 0usize); items.len()];
+    let is_import = |i: usize| matches!(items[i], Item::ImportRegistry { .. } | Item::ImportFile { .. });
+    let mut i = 0;
+    while i < items.len() {
+        if !is_import(i) {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < items.len() && is_import(j) {
+            let gap = &src[extents[j - 1].1..extents[j].0];
+            let commented = comments.iter().any(|c| c.start >= extents[j - 1].1 && c.end <= extents[j].0);
+            if gap.matches('\n').count() != 1 || commented {
+                break;
+            }
+            j += 1;
+        }
+        if j - i > 1 {
+            let mut alias_w = 0;
+            let mut prov_w = 0;
+            let mut alias_padded = false;
+            let mut prov_padded = false;
+            for k in i..j {
+                let text = &src[extents[k].0..extents[k].1];
+                match &items[k] {
+                    Item::ImportRegistry { alias, provider, .. } => {
+                        alias_w = alias_w.max(alias.len());
+                        prov_w = prov_w.max(provider.len() + 9);
+                        let reg = format!("registry.{}", provider);
+                        if let Some(p) = text.find(&reg) {
+                            prov_padded |= text[p + reg.len()..].starts_with("  ");
+                        }
+                    }
+                    Item::ImportFile { alias, .. } => alias_w = alias_w.max(alias.len()),
+                    _ => {}
+                }
+                let alias = match &items[k] {
+                    Item::ImportRegistry { alias, .. } | Item::ImportFile { alias, .. } => alias,
+                    _ => continue,
+                };
+                if let Some(rest) = text.strip_prefix("import ") {
+                    if let Some(after) = rest.trim_start().strip_prefix(alias.as_str()) {
+                        alias_padded |= after.starts_with("  ");
+                    }
+                }
+            }
+            for slot in out.iter_mut().take(j).skip(i) {
+                *slot = (
+                    if alias_padded { alias_w } else { 0 },
+                    if prov_padded { prov_w } else { 0 },
+                );
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+/// Pads `let name = ...` in runs of consecutive single-line, unannotated top-level lets that
+/// the author aligned (`let debugFlags   = ...`).
+fn align_top_level_lets(
+    src: &str,
+    items: &[Item],
+    extents: &[(usize, usize)],
+    comments: &[Span],
+    texts: &mut [String],
+) {
+    let single_line: Vec<bool> = texts.iter().map(|t| !t.contains('\n')).collect();
+    let name_of = |i: usize| match &items[i] {
+        Item::Let { name, ty: None, .. } if single_line[i] => Some(name.clone()),
+        _ => None,
+    };
+    let mut i = 0;
+    while i < items.len() {
+        if name_of(i).is_none() {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < items.len() && name_of(j).is_some() {
+            let gap = &src[extents[j - 1].1..extents[j].0];
+            let commented = comments.iter().any(|c| c.start >= extents[j - 1].1 && c.end <= extents[j].0);
+            if gap.matches('\n').count() != 1 || commented {
+                break;
+            }
+            j += 1;
+        }
+        if j - i > 1 {
+            let padded = (i..j).any(|k| {
+                let name = name_of(k).unwrap_or_default();
+                src[extents[k].0..extents[k].1]
+                    .strip_prefix("let ")
+                    .and_then(|r| r.strip_prefix(name.as_str()))
+                    .map(|r| r.starts_with("  "))
+                    .unwrap_or(false)
+            });
+            if padded {
+                let w = (i..j).map(|k| name_of(k).unwrap_or_default().len()).max().unwrap_or(0);
+                for (k, text) in texts.iter_mut().enumerate().take(j).skip(i) {
+                    let name = name_of_item(&items[k]);
+                    let from = format!("let {} = ", name);
+                    let to = format!("let {}{} = ", name, " ".repeat(w - name.len()));
+                    *text = text.replacen(&from, &to, 1);
+                }
+            }
+        }
+        i = j;
+    }
+}
+
+fn name_of_item(item: &Item) -> String {
+    match item {
+        Item::Let { name, .. } => name.clone(),
+        _ => String::new(),
+    }
 }
 
 /// Emits the newline(s) separating two pieces of output: none at file start, one newline
@@ -136,6 +284,10 @@ fn round_trips(item: &Item, text: &str) -> bool {
 
 struct Formatter<'a> {
     src: &'a str,
+    /// Comments inside the item being formatted.
+    comments: Vec<Span>,
+    /// Start offsets of the comments written so far (each must be written exactly once).
+    emitted: std::cell::RefCell<Vec<usize>>,
 }
 
 fn is_ident(s: &str) -> bool {
@@ -230,7 +382,9 @@ impl<'a> Formatter<'a> {
         &self.src[span.start..span.end]
     }
 
-    fn item(&self, item: &Item) -> String {
+    fn item(&self, item: &Item, align: (usize, usize)) -> String {
+        let (alias_w, prov_w) = align;
+        let pad = |s: &str, w: usize| format!("{}{}", s, " ".repeat(w.saturating_sub(s.len())));
         match item {
             Item::ImportRegistry {
                 alias,
@@ -238,17 +392,22 @@ impl<'a> Formatter<'a> {
                 config,
                 ..
             } => {
-                let head = format!("import {} from registry.{} ", alias, provider);
+                let head = format!(
+                    "import {} from {} ",
+                    pad(alias, alias_w),
+                    pad(&format!("registry.{}", provider), prov_w)
+                );
                 let cfg = self.expr(config, 0, head.len());
                 format!("{}{}", head, cfg)
             }
             Item::ImportFile { alias, path, span } => {
                 // Keep the path token exactly as written (bare path or quoted string).
                 let text = self.slice(*span);
-                match text.find(" from ") {
-                    Some(i) => format!("import {} from {}", alias, text[i + 6..].trim()),
-                    None => format!("import {} from {}", alias, quote(path)),
-                }
+                let target = match text.find(" from ") {
+                    Some(i) => text[i + 6..].trim().to_string(),
+                    None => quote(path),
+                };
+                format!("import {} from {}", pad(alias, alias_w), target)
             }
             Item::Let { name: n, ty, value, .. } => {
                 let mut head = format!("let {}", n);
@@ -277,10 +436,17 @@ impl<'a> Formatter<'a> {
                 if items.is_empty() {
                     "[]".into()
                 } else {
-                    format!(
-                        "[{}]",
-                        items.iter().map(|i| self.flat(i)).collect::<Vec<_>>().join(", ")
-                    )
+                    let padded = self
+                        .src
+                        .get(e.span.start + 1..e.span.start + 2)
+                        .map(|c| c.chars().all(char::is_whitespace))
+                        .unwrap_or(true);
+                    let body = items.iter().map(|i| self.flat(i)).collect::<Vec<_>>().join(", ");
+                    if padded {
+                        format!("[ {} ]", body)
+                    } else {
+                        format!("[{}]", body)
+                    }
                 }
             }
             ExprKind::Record(fields) => {
@@ -310,7 +476,7 @@ impl<'a> Formatter<'a> {
             }
             ExprKind::Call { callee, args } => {
                 let head = self.operand(callee, PREC_POSTFIX);
-                if let Some(arg) = juxtaposed_arg(args) {
+                if let Some(arg) = self.juxtaposed(callee, args) {
                     format!("{} {}", head, self.flat(arg))
                 } else {
                     format!(
@@ -390,23 +556,211 @@ impl<'a> Formatter<'a> {
         }
     }
 
-    fn is_pun(f: &RecordField) -> bool {
+    /// `{ a }` shorthand, kept only where the author wrote it that way.
+    fn is_pun(&self, f: &RecordField) -> bool {
         f.path.len() == 1
             && is_ident(&f.path[0])
             && matches!(&f.value.kind, ExprKind::Var(v) if *v == f.path[0])
+            && !self.slice(f.span).contains('=')
     }
 
     fn field_flat(&self, f: &RecordField) -> String {
-        if Self::is_pun(f) {
+        if self.is_pun(f) {
             f.path[0].clone()
         } else {
             format!("{} = {}", self.field_key(f), self.flat(&f.value))
         }
     }
 
-    /// Whether the author left a blank line between two sibling elements.
-    fn blank_between(&self, a: Span, b: Span) -> bool {
-        a.end <= b.start && self.src[a.end..b.start].matches('\n').count() >= 2
+    fn has_comment_in(&self, span: Span) -> bool {
+        self.comments.iter().any(|c| c.start >= span.start && c.end <= span.end)
+    }
+
+    fn comments_between(&self, from: usize, to: usize) -> Vec<Span> {
+        self.comments
+            .iter()
+            .copied()
+            .filter(|c| c.start >= from && c.end <= to)
+            .collect()
+    }
+
+    fn comment_text(&self, c: Span) -> &'a str {
+        self.emitted.borrow_mut().push(c.start);
+        self.src[c.start..c.end].trim_end()
+    }
+
+    /// Writes the elements of an expanded `{ ... }` / `[ ... ]` block with their comments.
+    /// `open_end` is the offset just after the opening bracket, `close` the closing bracket.
+    fn block_elements(
+        &self,
+        out: &mut String,
+        spans: &[Span],
+        rendered: &[String],
+        open_end: usize,
+        close: usize,
+        inner: &str,
+    ) {
+        let mut prev_end = open_end;
+        for (i, (span, text)) in spans.iter().zip(rendered).enumerate() {
+            // Leading comments on their own lines (trailing ones were taken by the previous element).
+            let mut gap_from = prev_end;
+            for c in self.comments_between(prev_end, span.start) {
+                if self.emitted.borrow().contains(&c.start) {
+                    gap_from = c.end;
+                    continue;
+                }
+                if i > 0 && self.blank_gap(gap_from, c.start) {
+                    out.push('\n');
+                }
+                out.push_str(inner);
+                out.push_str(self.comment_text(c));
+                out.push('\n');
+                gap_from = c.end;
+            }
+            if i > 0 && self.blank_gap(gap_from, span.start) {
+                out.push('\n');
+            }
+            out.push_str(inner);
+            out.push_str(text);
+            out.push(',');
+            let next_start = spans.get(i + 1).map(|s| s.start).unwrap_or(close);
+            if let Some(c) = self.comments_between(span.end, next_start).first().copied() {
+                if !self.src[span.end..c.start].contains('\n') {
+                    out.push_str("  ");
+                    out.push_str(self.comment_text(c));
+                }
+            }
+            out.push('\n');
+            prev_end = span.end;
+        }
+        // Comments after the last element.
+        let mut gap_from = prev_end;
+        for c in self.comments_between(prev_end, close) {
+            if self.emitted.borrow().contains(&c.start) {
+                gap_from = c.end;
+                continue;
+            }
+            if self.blank_gap(gap_from, c.start) {
+                out.push('\n');
+            }
+            out.push_str(inner);
+            out.push_str(self.comment_text(c));
+            out.push('\n');
+            gap_from = c.end;
+        }
+    }
+
+    /// The single argument of a call written ML-style (`isolate arch.jq`, `shell { ... }`).
+    fn juxtaposed<'e>(&self, callee: &Expr, args: &'e [Expr]) -> Option<&'e Expr> {
+        if let Some(a) = juxtaposed_arg(args) {
+            return Some(a);
+        }
+        let [a] = args else { return None };
+        let simple = matches!(
+            &a.kind,
+            ExprKind::Var(_)
+                | ExprKind::FieldAccess { .. }
+                | ExprKind::Str(_)
+                | ExprKind::Cmd(_)
+                | ExprKind::Path(_)
+                | ExprKind::Bool(_)
+        ) || matches!(a.kind, ExprKind::Int(n) if n >= 0);
+        let between = self.src.get(callee.span.end..a.span.start)?;
+        (simple && !between.contains('(') && between.trim().is_empty()).then_some(a)
+    }
+
+    /// Whether the author padded this field's key to align its `=` (`boot   = [...]`).
+    fn key_is_padded(&self, f: &RecordField) -> bool {
+        if self.is_pun(f) || f.value.span.start < f.span.start {
+            return false;
+        }
+        let head = &self.src[f.span.start..f.value.span.start];
+        match head.rfind('=') {
+            Some(i) => head[..i].ends_with("  "),
+            None => false,
+        }
+    }
+
+    /// Renders expanded record fields. Runs of single-line fields (not separated by a blank
+    /// line or an own-line comment) keep their `=` aligned when the author aligned them.
+    fn aligned_fields(&self, fields: &[RecordField], indent: usize, inner: &str) -> Vec<String> {
+        // First pass: keys and values (values rendered as if unaligned).
+        let parts: Vec<Option<(String, String)>> = fields
+            .iter()
+            .map(|f| {
+                if self.is_pun(f) {
+                    None
+                } else {
+                    let key = self.field_key(f);
+                    let v = self.expr(&f.value, indent + 1, inner.len() + key.len() + 3);
+                    Some((key, v))
+                }
+            })
+            .collect();
+        // Group consecutive alignable fields.
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (i, f) in fields.iter().enumerate() {
+            let alignable = matches!(&parts[i], Some((_, v)) if !v.contains('\n'));
+            let breaks = i == 0
+                || !alignable
+                || parts[i - 1].as_ref().map(|(_, v)| v.contains('\n')).unwrap_or(true)
+                || self.blank_gap(fields[i - 1].span.end, f.span.start)
+                || self
+                    .comments_between(fields[i - 1].span.end, f.span.start)
+                    .iter()
+                    .any(|c| self.src[fields[i - 1].span.end..c.start].contains('\n'));
+            if alignable {
+                if breaks || groups.is_empty() {
+                    groups.push(vec![i]);
+                } else {
+                    groups.last_mut().unwrap().push(i);
+                }
+            } else {
+                groups.push(Vec::new());
+            }
+        }
+        let mut width = vec![0usize; fields.len()];
+        for g in groups.iter().filter(|g| g.len() > 1) {
+            if g.iter().any(|&i| self.key_is_padded(&fields[i])) {
+                let w = g
+                    .iter()
+                    .map(|&i| parts[i].as_ref().map(|(k, _)| k.chars().count()).unwrap_or(0))
+                    .max()
+                    .unwrap_or(0);
+                for &i in g {
+                    width[i] = w;
+                }
+            }
+        }
+        fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| match &parts[i] {
+                None => f.path[0].clone(),
+                Some((k, v)) => {
+                    let pad = width[i].saturating_sub(k.chars().count());
+                    format!("{}{} = {}", k, " ".repeat(pad), v)
+                }
+            })
+            .collect()
+    }
+
+    /// Byte spans of the field tokens of a projection `target.{ a, "b", c }` (the AST keeps
+    /// only the names), plus the offset just after `{`.
+    fn projection_field_spans(&self, from: usize, end: usize, n: usize) -> Option<(Vec<Span>, usize)> {
+        use crate::lang::lexer::{Lexer, TokenKind};
+        let tokens = Lexer::with_offset(&self.src[from..end], from).tokenize().ok()?;
+        let open = tokens.iter().position(|t| t.kind == TokenKind::LBrace)?;
+        let spans: Vec<Span> = tokens[open + 1..]
+            .iter()
+            .filter(|t| matches!(t.kind, TokenKind::Ident(_) | TokenKind::StringParts(_) | TokenKind::CmdKw | TokenKind::From))
+            .map(|t| t.span)
+            .collect();
+        (spans.len() == n).then(|| (spans, tokens[open].span.end))
+    }
+
+    fn blank_gap(&self, a: usize, b: usize) -> bool {
+        a <= b && self.src[a..b].matches('\n').count() >= 2
     }
 
     /// A record / list / projection the author wrote across several lines stays expanded
@@ -415,16 +769,23 @@ impl<'a> Formatter<'a> {
         match &e.kind {
             ExprKind::Record(fields) => {
                 (!fields.is_empty() && self.slice(e.span).contains('\n'))
+                    || self.has_comment_in(e.span)
                     || fields.iter().any(|f| self.forced_break(&f.value))
             }
             ExprKind::List(items) => {
                 (!items.is_empty() && self.slice(e.span).contains('\n'))
+                    || self.has_comment_in(e.span)
                     || items.iter().any(|i| self.forced_break(i))
             }
             ExprKind::ProjectList { target, fields } => {
-                let s = self.slice(e.span);
-                let body = s.rfind(".{").map(|i| &s[i..]).unwrap_or("");
-                (!fields.is_empty() && body.contains('\n')) || self.forced_break(target)
+                let body_start = self.src[target.span.end..e.span.end]
+                    .find(".{")
+                    .map(|i| target.span.end + i)
+                    .unwrap_or(e.span.end);
+                let body = Span::new(body_start, e.span.end);
+                (!fields.is_empty() && self.slice(body).contains('\n'))
+                    || self.has_comment_in(body)
+                    || self.forced_break(target)
             }
             ExprKind::Call { callee, args } => {
                 self.forced_break(callee) || args.iter().any(|a| self.forced_break(a))
@@ -469,46 +830,45 @@ impl<'a> Formatter<'a> {
         let inner = INDENT.repeat(indent + 1);
         match &e.kind {
             ExprKind::Record(fields) if !fields.is_empty() => {
+                let rendered = self.aligned_fields(fields, indent, &inner);
+                let spans: Vec<Span> = fields.iter().map(|f| f.span).collect();
                 let mut s = String::from("{\n");
-                for (i, f) in fields.iter().enumerate() {
-                    if i > 0 && self.blank_between(fields[i - 1].span, f.span) {
-                        s.push('\n');
-                    }
-                    s.push_str(&inner);
-                    if Self::is_pun(f) {
-                        s.push_str(&f.path[0]);
-                    } else {
-                        let key = format!("{} = ", self.field_key(f));
-                        let v = self.expr(&f.value, indent + 1, inner.len() + key.len());
-                        s.push_str(&key);
-                        s.push_str(&v);
-                    }
-                    s.push_str(",\n");
-                }
+                self.block_elements(&mut s, &spans, &rendered, e.span.start + 1, e.span.end - 1, &inner);
                 s.push_str(&pad);
                 s.push('}');
                 s
             }
             ExprKind::List(items) if !items.is_empty() => {
+                let rendered: Vec<String> = items
+                    .iter()
+                    .map(|i| self.expr(i, indent + 1, inner.len()))
+                    .collect();
+                let spans: Vec<Span> = items.iter().map(|i| i.span).collect();
                 let mut s = String::from("[\n");
-                for (n, i) in items.iter().enumerate() {
-                    if n > 0 && self.blank_between(items[n - 1].span, i.span) {
-                        s.push('\n');
-                    }
-                    s.push_str(&inner);
-                    s.push_str(&self.expr(i, indent + 1, inner.len()));
-                    s.push_str(",\n");
-                }
+                self.block_elements(&mut s, &spans, &rendered, e.span.start + 1, e.span.end - 1, &inner);
                 s.push_str(&pad);
                 s.push(']');
                 s
             }
             ExprKind::ProjectList { target, fields } if prec(target) >= PREC_POSTFIX => {
                 let mut s = format!("{}.{{\n", self.flat(target));
-                for f in fields {
-                    s.push_str(&inner);
-                    s.push_str(&name(f));
-                    s.push_str(",\n");
+                let rendered: Vec<String> = fields.iter().map(|f| name(f)).collect();
+                match self.projection_field_spans(target.span.end, e.span.end, fields.len()) {
+                    Some((spans, open_end)) => self.block_elements(
+                        &mut s,
+                        &spans,
+                        &rendered,
+                        open_end,
+                        e.span.end - 1,
+                        &inner,
+                    ),
+                    None => {
+                        for r in &rendered {
+                            s.push_str(&inner);
+                            s.push_str(r);
+                            s.push_str(",\n");
+                        }
+                    }
                 }
                 s.push_str(&pad);
                 s.push('}');
@@ -516,7 +876,7 @@ impl<'a> Formatter<'a> {
             }
             ExprKind::Call { callee, args } if prec(callee) >= PREC_POSTFIX => {
                 let head = self.flat(callee);
-                if let Some(arg) = juxtaposed_arg(args) {
+                if let Some(arg) = self.juxtaposed(callee, args) {
                     let a = self.expr(arg, indent, col + head.len() + 1);
                     return format!("{} {}", head, a);
                 }
@@ -565,8 +925,19 @@ impl<'a> Formatter<'a> {
             ),
             ExprKind::Match { scrutinee, arms } => {
                 let mut s = format!("match {} {{\n", self.operand(scrutinee, 1));
+                // Keep `->` aligned if the author aligned it (`"debug"   -> ...`).
+                let aligned = arms.iter().any(|a| {
+                    let head = &self.src[a.span.start..a.body.span.start.max(a.span.start)];
+                    head.find("->").map(|i| head[..i].ends_with("  ")).unwrap_or(false)
+                });
+                let w = if aligned {
+                    arms.iter().map(|a| pattern(&a.pat).chars().count()).max().unwrap_or(0)
+                } else {
+                    0
+                };
                 for a in arms {
-                    let head = format!("{} -> ", pattern(&a.pat));
+                    let p = pattern(&a.pat);
+                    let head = format!("{}{} -> ", p, " ".repeat(w.saturating_sub(p.chars().count())));
                     s.push_str(&inner);
                     s.push_str(&head);
                     s.push_str(&self.expr(&a.body, indent + 1, inner.len() + head.len()));
@@ -620,11 +991,11 @@ mod tests {
 
     #[test]
     fn formats_layout_and_keeps_comments() {
-        let src = "-- header\nimport debian from registry.debian {release=\"trixie\"}\n\n\nlet x={a=1,b=[1,2]}  -- trailing\nlet y = x.a+2*3\nlet keep = { a = 1, -- inner comment\n  b = 2 }\n";
+        let src = "-- header\nimport debian from registry.debian {release=\"trixie\"}\n\n\nlet x={a=1,b=[1,2]}  -- trailing\nlet y = x.a+2*3\nlet keep = 1 + -- inner comment\n  2\n";
         let out = format_source(src).unwrap();
         assert_eq!(
             out,
-            "-- header\nimport debian from registry.debian { release = \"trixie\" }\n\nlet x = { a = 1, b = [1, 2] }  -- trailing\nlet y = x.a + 2 * 3\nlet keep = { a = 1, -- inner comment\n  b = 2 }\n"
+            "-- header\nimport debian from registry.debian { release = \"trixie\" }\n\nlet x = { a = 1, b = [1, 2] }  -- trailing\nlet y = x.a + 2 * 3\nlet keep = 1 + -- inner comment\n  2\n"
         );
         assert_eq!(format_source(&out).unwrap(), out, "idempotent");
     }
@@ -645,6 +1016,42 @@ mod tests {
         let src = "let s = system {\n  a = 1,\n\n  b = [\n    1,\n  ],\n  f = fn(x: Int) -> x,\n}\n";
         let out = format_source(src).unwrap();
         assert_eq!(out, "let s = system {\n  a = 1,\n\n  b = [\n    1,\n  ],\n  f = fn(x: Int) -> x,\n}\n");
+    }
+
+    #[test]
+    fn comments_inside_records_and_lists_are_placed() {
+        let src = "let s = system {\n  -- who\n  hostname=\"box\",   -- trailing\n\n  -- packages\n  pkgs=[\"a\",  # first\n    \"b\"],\n  -- end\n}\n";
+        let out = format_source(src).unwrap();
+        assert_eq!(
+            out,
+            "let s = system {\n  -- who\n  hostname = \"box\",  -- trailing\n\n  -- packages\n  pkgs = [\n    \"a\",  # first\n    \"b\",\n  ],\n  -- end\n}\n"
+        );
+        assert_eq!(format_source(&out).unwrap(), out);
+        // A comment the printer cannot place keeps the item verbatim.
+        let odd = "let x = 1 + -- why\n  2\n";
+        assert_eq!(format_source(odd).unwrap(), odd);
+    }
+
+    #[test]
+    fn comments_inside_projections_are_placed() {
+        let src = "let base = compose debian.{\n  -- core\n  bash, coreutils,  -- tools\n\n  -- net\n  \"libfoo++\",\n}\n";
+        let out = format_source(src).unwrap();
+        assert_eq!(
+            out,
+            "let base = compose debian.{\n  -- core\n  bash,\n  coreutils,  -- tools\n\n  -- net\n  \"libfoo++\",\n}\n"
+        );
+        assert_eq!(format_source(&out).unwrap(), out);
+    }
+
+    #[test]
+    fn author_alignment_and_ml_application_are_kept() {
+        let src = "import debian   from registry.debian {}\nimport arch from registry.arch   {}\nlet v = {\n  A    = 1,\n  LONG = 2,\n\n  b = 3,\n  cc = 4,\n}\nlet apps = [\n  isolate arch.jq,\n  isolate(arch.fd),\n]\n";
+        let out = format_source(src).unwrap();
+        assert_eq!(
+            out,
+            "import debian from registry.debian {}\nimport arch   from registry.arch   {}\nlet v = {\n  A    = 1,\n  LONG = 2,\n\n  b = 3,\n  cc = 4,\n}\nlet apps = [\n  isolate arch.jq,\n  isolate(arch.fd),\n]\n"
+        );
+        assert_eq!(format_source(&out).unwrap(), out);
     }
 
     #[test]
