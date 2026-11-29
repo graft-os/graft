@@ -132,6 +132,8 @@ cargo run -- eval examples/module_match.graft
 
 # 4. Trigger compile-time ABI domain mismatch error
 cargo run -- check examples/type_error.graft
+cargo run -- check --format json examples/*.graft     # editor/tooling diagnostics (line/column/help)
+cargo run -- check --format github graft.graft        # GitHub Actions inline PR annotations
 
 # 5. `nix run`-style direct execution (ad-hoc Debian packages, builds, or apps!)
 cargo run -- run debian#jq -- --version

@@ -1,4 +1,15 @@
-use clap::{Parser as ClapParser, Subcommand};
+use clap::{Parser as ClapParser, Subcommand, ValueEnum};
+
+/// Output style of `graft check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CheckFormat {
+    /// Rich diagnostics with source excerpts and carets
+    Human,
+    /// One JSON document: `{ files: [{ file, ok, types, diagnostics }], errors }`
+    Json,
+    /// GitHub Actions `::error file=...` annotations (inline on PR diffs)
+    Github,
+}
 use graft::lang::types::{default_arch, default_release_for_provider, AbiDomain};
 use graft::runtime::IsolationBackend;
 use std::path::{Path, PathBuf};
@@ -32,6 +43,9 @@ pub enum Commands {
     Check {
         /// File(s) to type-check (defaults to `./graft.graft`)
         files: Vec<PathBuf>,
+        /// Output format: human (default), json, or github (Actions annotations)
+        #[arg(long, value_enum, default_value = "human")]
+        format: CheckFormat,
     },
     /// Type-check and evaluate a .graft file (defaults to `./graft.graft`), printing bindings and AST hashes
     Eval {

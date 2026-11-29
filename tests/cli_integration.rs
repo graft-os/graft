@@ -558,3 +558,43 @@ let default = home {{
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_check_emits_json_and_github_annotations() {
+    let dir = temp_dir("check-format");
+    let bad = dir.join("bad.graft");
+    fs::write(&bad, "let ok = 1\nlet a = fitler(\\x -> true, [1])\n").unwrap();
+    let good = manifest_dir().join("examples/override.graft");
+
+    let out = Command::new(graft_bin())
+        .args(["check", "--format", "json"])
+        .arg(&bad)
+        .arg(&good)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    assert_eq!(v["errors"], 1);
+    let d = &v["files"][0]["diagnostics"][0];
+    assert_eq!(d["line"], 2);
+    assert_eq!(d["column"], 9);
+    assert_eq!(d["end_column"], 15);
+    assert_eq!(d["message"], "undefined variable 'fitler'");
+    assert_eq!(d["help"], "did you mean 'filter'?");
+    assert_eq!(v["files"][1]["ok"], true);
+    assert!(v["files"][1]["types"]["basePkg"].is_string());
+
+    let out = Command::new(graft_bin())
+        .args(["check", "--format", "github"])
+        .arg(&bad)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.starts_with("::error file=") && stdout.contains(",line=2,col=9,endLine=2,endColumn=15,title=graft type error::undefined variable 'fitler'%0Ahelp: did you mean 'filter'?"),
+        "{}",
+        stdout
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

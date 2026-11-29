@@ -3,6 +3,7 @@ mod inspect;
 
 use clap::Parser as ClapParser;
 use cli::{
+    CheckFormat,
     default_shell_pkg_for, parse_backend, parse_env_overrides, parse_installable, Cli, Commands,
     HomeAction, InstallableRef, ProfileAction, StoreAction,
 };
@@ -49,7 +50,7 @@ fn main() -> ExitCode {
 
 fn dispatch(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
-        Commands::Check { files } => {
+        Commands::Check { files, format } => {
             let targets = if files.is_empty() {
                 vec![PathBuf::from("graft.graft")]
             } else {
@@ -57,24 +58,62 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             };
             let mut total_errors = 0usize;
             let mut failed_files = 0usize;
+            let mut json_files = Vec::new();
             for file in &targets {
                 let src = read_source(file)?;
                 let filename = file.display().to_string();
-                match lang::check_all_file(&src, file) {
-                    Ok(types) => {
+                let result = lang::check_all_file(&src, file);
+                if let Err(diags) = &result {
+                    failed_files += 1;
+                    total_errors += diags.len();
+                }
+                match (format, result) {
+                    (CheckFormat::Json, result) => {
+                        let (types, diags) = match result {
+                            Ok(t) => (t, Vec::new()),
+                            Err(d) => (Default::default(), d),
+                        };
+                        json_files.push(serde_json::json!({
+                            "file": filename,
+                            "ok": diags.is_empty(),
+                            "types": types
+                                .iter()
+                                .map(|(k, t)| (k.clone(), serde_json::Value::String(t.to_string())))
+                                .collect::<serde_json::Map<_, _>>(),
+                            "diagnostics": diags
+                                .iter()
+                                .map(|d| d.to_json(&filename, &src))
+                                .collect::<Vec<_>>(),
+                        }));
+                    }
+                    (CheckFormat::Github, Err(diags)) => {
+                        for d in &diags {
+                            println!("{}", d.to_github_annotation(&filename, &src));
+                        }
+                    }
+                    (CheckFormat::Github, Ok(_)) => {}
+                    (CheckFormat::Human, Ok(types)) => {
                         println!("OK: {} passed static type check.", filename);
                         for (name, ty) in types {
                             println!("  {} : {}", name, ty);
                         }
                     }
-                    Err(diags) => {
-                        failed_files += 1;
-                        total_errors += diags.len();
+                    (CheckFormat::Human, Err(diags)) => {
                         for d in &diags {
                             eprintln!("{}", d.render(&filename, &src));
                         }
                     }
                 }
+            }
+            if format == CheckFormat::Json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "files": json_files,
+                        "errors": total_errors,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
             }
             if total_errors == 0 {
                 Ok(ExitCode::SUCCESS)

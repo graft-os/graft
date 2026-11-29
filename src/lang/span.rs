@@ -61,6 +61,58 @@ impl Diagnostic {
         self
     }
 
+    /// 1-based `(line, column, end_line, end_column)` of the span (columns count chars).
+    pub fn line_range(&self, source: &str) -> (usize, usize, usize, usize) {
+        let (line, col, _) = line_col_and_text(source, self.span.start);
+        let (end_line, end_col, _) = line_col_and_text(source, self.span.end.max(self.span.start));
+        (line, col, end_line, end_col)
+    }
+
+    /// Machine-readable diagnostic for editors and CI (`graft check --format json`).
+    pub fn to_json(&self, filename: &str, source: &str) -> serde_json::Value {
+        let (line, column, end_line, end_column) = self.line_range(source);
+        serde_json::json!({
+            "file": filename,
+            "severity": "error",
+            "kind": self.kind.to_string(),
+            "message": self.message,
+            "help": self.help,
+            "line": line,
+            "column": column,
+            "end_line": end_line,
+            "end_column": end_column,
+            "offset": self.span.start,
+            "end_offset": self.span.end,
+        })
+    }
+
+    /// GitHub Actions workflow command, shown as an inline annotation on the PR diff.
+    pub fn to_github_annotation(&self, filename: &str, source: &str) -> String {
+        let (line, col, end_line, end_col) = self.line_range(source);
+        let prop = |s: &str| {
+            s.replace('%', "%25")
+                .replace('\r', "%0D")
+                .replace('\n', "%0A")
+                .replace(':', "%3A")
+                .replace(',', "%2C")
+        };
+        let mut msg = self.message.clone();
+        if let Some(help) = &self.help {
+            msg.push_str(&format!("\nhelp: {}", help));
+        }
+        let msg = msg.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
+        format!(
+            "::error file={},line={},col={},endLine={},endColumn={},title={}::{}",
+            prop(filename),
+            line,
+            col,
+            end_line,
+            end_col,
+            prop(&format!("graft {}", self.kind)),
+            msg
+        )
+    }
+
     /// Render an Elm/Rust-style rich diagnostic with line numbers and carets.
     pub fn render(&self, filename: &str, source: &str) -> String {
         let mut out = String::new();
