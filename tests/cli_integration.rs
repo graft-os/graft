@@ -361,3 +361,142 @@ fn cli_json_outputs_are_valid_and_structured() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_home_switch_diff_rollback_and_prune_work_offline() {
+    let tmp = temp_dir("home-cli");
+    let store = tmp.join("store");
+    let home_dir = tmp.join("fake-home");
+    fs::create_dir_all(&home_dir).unwrap();
+    // Pre-existing unmanaged dotfile to verify safe automatic backup
+    fs::write(home_dir.join(".bashrc"), "# original user bashrc\n").unwrap();
+
+    let cfg = tmp.join("home.graft");
+    fs::write(
+        &cfg,
+        format!(
+            r#"
+let default = home {{
+  username = "tester",
+  home_dir = "{}",
+  files = {{
+    ".bashrc" = """
+      # managed gen 1
+      export MY_SHELL=graft
+    """,
+  }},
+  vars = {{
+    EDITOR = "vi",
+  }},
+}}
+"#,
+            home_dir.display()
+        ),
+    )
+    .unwrap();
+
+    // Dry-run does not touch fake-home
+    let dry = Command::new(graft_bin())
+        .args(["home", "switch", "--dry-run"])
+        .arg(&cfg)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    assert!(!home_dir.join(".bashrc.graft-backup").exists());
+
+    // Switch generation #1
+    let sw1 = Command::new(graft_bin())
+        .args(["home", "switch"])
+        .arg(&cfg)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(sw1.status.success(), "{}", String::from_utf8_lossy(&sw1.stderr));
+    assert!(home_dir.join(".bashrc.graft-backup").exists());
+    assert!(fs::read_to_string(home_dir.join(".bashrc"))
+        .unwrap()
+        .contains("managed gen 1"));
+
+    // Update config & switch generation #2
+    fs::write(
+        &cfg,
+        format!(
+            r#"
+let default = home {{
+  username = "tester",
+  home_dir = "{}",
+  files = {{
+    ".bashrc" = """
+      # managed gen 2
+      export MY_SHELL=graft-v2
+    """,
+  }},
+  vars = {{
+    EDITOR = "nvim",
+  }},
+}}
+"#,
+            home_dir.display()
+        ),
+    )
+    .unwrap();
+    let sw2 = Command::new(graft_bin())
+        .args(["home", "switch"])
+        .arg(&cfg)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(sw2.status.success(), "{}", String::from_utf8_lossy(&sw2.stderr));
+    assert!(fs::read_to_string(home_dir.join(".bashrc"))
+        .unwrap()
+        .contains("managed gen 2"));
+
+    // Diff 1 -> 2 shows both file & env var change
+    let diff = Command::new(graft_bin())
+        .args(["home", "diff", "1", "2"])
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(diff.status.success(), "{}", String::from_utf8_lossy(&diff.stderr));
+    let diff_out = String::from_utf8_lossy(&diff.stdout);
+    assert!(diff_out.contains("EDITOR"), "{}", diff_out);
+    assert!(diff_out.contains(".bashrc"), "{}", diff_out);
+
+    // Rollback to #1 restores gen 1 dotfile
+    let rb = Command::new(graft_bin())
+        .args(["home", "rollback", "1"])
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(rb.status.success(), "{}", String::from_utf8_lossy(&rb.stderr));
+    assert!(fs::read_to_string(home_dir.join(".bashrc"))
+        .unwrap()
+        .contains("managed gen 1"));
+
+    // Prune keeping 1 while active=#1 preserves BOTH active (#1) and newest (#2)!
+    let pr1 = Command::new(graft_bin())
+        .args(["home", "prune", "--keep", "1"])
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(pr1.status.success(), "{}", String::from_utf8_lossy(&pr1.stderr));
+    assert!(String::from_utf8_lossy(&pr1.stdout).contains("No old home generations"));
+
+    // Switch back to #2 and prune keeping 1 -> removes #1 cleanly
+    let rb2 = Command::new(graft_bin())
+        .args(["home", "rollback", "2"])
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(rb2.status.success());
+    let pr2 = Command::new(graft_bin())
+        .args(["home", "prune", "--keep", "1"])
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(pr2.status.success(), "{}", String::from_utf8_lossy(&pr2.stderr));
+    assert!(String::from_utf8_lossy(&pr2.stdout).contains("Pruned 1 home generation(s): [1]"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

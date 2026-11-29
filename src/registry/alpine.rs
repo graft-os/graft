@@ -30,34 +30,59 @@ pub fn load_alpine_index(
         format!("v{}", domain.release)
     };
 
-    for repo in ["main", "community"] {
-        let index_url = format!(
-            "{}/{}/{}/{}/APKINDEX.tar.gz",
-            mirror, release_tag, repo, domain.arch
-        );
-        let cache_file = cache_dir
-            .join("indices")
-            .join(format!("alpine-{}-{}-{}.tar.gz", release_tag, repo, domain.arch));
+    // Fetch and extract `main` + `community` APKINDEX archives in parallel, then parse in order.
+    let fetched: Vec<(String, String)> = std::thread::scope(|s| {
+        let handles: Vec<_> = ["main", "community"]
+            .into_iter()
+            .map(|repo| {
+                let index_url = format!(
+                    "{}/{}/{}/{}/APKINDEX.tar.gz",
+                    mirror, release_tag, repo, domain.arch
+                );
+                let base_url = format!("{}/{}/{}/{}", mirror, release_tag, repo, domain.arch);
+                let cache_file = cache_dir
+                    .join("indices")
+                    .join(format!("alpine-{}-{}-{}.tar.gz", release_tag, repo, domain.arch));
+                s.spawn(move || -> Result<(String, String), String> {
+                    let bytes = if cache_is_fresh(&cache_file, false, refresh) {
+                        fs::read(&cache_file).map_err(|e| {
+                            format!("failed reading cached index {}: {}", cache_file.display(), e)
+                        })?
+                    } else {
+                        eprintln!("  [fetch] {}", index_url);
+                        let buf = http_get_bytes(&index_url)?;
+                        if let Some(parent) = cache_file.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| format!("failed creating cache dir: {}", e))?;
+                        }
+                        let tid = format!("{:?}", std::thread::current().id())
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .collect::<String>();
+                        let tmp = cache_file
+                            .with_extension(format!("tmp-{}-{}", std::process::id(), tid));
+                        if fs::write(&tmp, &buf).is_ok() {
+                            let _ = fs::rename(&tmp, &cache_file);
+                        }
+                        buf
+                    };
+                    let text = extract_apkindex_text(&bytes)?;
+                    Ok((base_url, text))
+                })
+            })
+            .collect();
 
-        let bytes = if cache_is_fresh(&cache_file, false, refresh) {
-            fs::read(&cache_file)
-                .map_err(|e| format!("failed reading cached index {}: {}", cache_file.display(), e))?
-        } else {
-            eprintln!("  [fetch] {}", index_url);
-            let buf = http_get_bytes(&index_url)?;
-            if let Some(parent) = cache_file.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed creating cache dir: {}", e))?;
-            }
-            let tmp = cache_file.with_extension(format!("tmp-{}", std::process::id()));
-            if fs::write(&tmp, &buf).is_ok() {
-                let _ = fs::rename(&tmp, &cache_file);
-            }
-            buf
-        };
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            let item = h
+                .join()
+                .map_err(|_| "Alpine index worker thread panicked".to_string())??;
+            out.push(item);
+        }
+        Ok::<Vec<(String, String)>, String>(out)
+    })?;
 
-        let apkindex_text = extract_apkindex_text(&bytes)?;
-        let base_url = format!("{}/{}/{}/{}", mirror, release_tag, repo, domain.arch);
+    for (base_url, apkindex_text) in fetched {
         parse_apkindex(&apkindex_text, &base_url, &mut index);
     }
 

@@ -53,40 +53,65 @@ pub fn load_arch_index(
         &["core", "extra"]
     };
 
-    for &repo in repos {
-        let db_url = format!("{}/{}/os/{}/{}.db", base_mirror, repo, domain.arch, repo);
-        let cache_file = cache_dir
-            .join("indices")
-            .join(format!("arch-{}-{}-{}.db", domain.release, repo, domain.arch));
+    // Fetch and decompress Arch repo databases in parallel, then parse deterministically.
+    let fetched: Vec<(String, Vec<u8>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = repos
+            .iter()
+            .map(|&repo| {
+                let db_url = format!("{}/{}/os/{}/{}.db", base_mirror, repo, domain.arch, repo);
+                let repo_base = format!("{}/{}/os/{}", base_mirror, repo, domain.arch);
+                let cache_file = cache_dir
+                    .join("indices")
+                    .join(format!("arch-{}-{}-{}.db", domain.release, repo, domain.arch));
+                s.spawn(move || -> Result<Option<(String, Vec<u8>)>, String> {
+                    let db_bytes = if cache_is_fresh(&cache_file, is_archive, refresh) {
+                        fs::read(&cache_file)
+                            .map_err(|e| format!("failed reading cached Arch db: {}", e))?
+                    } else {
+                        eprintln!("  [fetch] {}", db_url);
+                        match http_get_bytes(&db_url) {
+                            Ok(buf) => {
+                                if let Some(parent) = cache_file.parent() {
+                                    fs::create_dir_all(parent)
+                                        .map_err(|e| format!("mkdir cache dir: {}", e))?;
+                                }
+                                let tid = format!("{:?}", std::thread::current().id())
+                                    .chars()
+                                    .filter(|c| c.is_ascii_alphanumeric())
+                                    .collect::<String>();
+                                let tmp = cache_file
+                                    .with_extension(format!("tmp-{}-{}", std::process::id(), tid));
+                                if fs::write(&tmp, &buf).is_ok() {
+                                    let _ = fs::rename(&tmp, &cache_file);
+                                }
+                                buf
+                            }
+                            Err(e) if repo == "multilib" => {
+                                eprintln!("  [skip] optional Arch repo {} ({})", repo, e);
+                                return Ok(None);
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    let tar_bytes = decompress_auto(&db_bytes)?;
+                    Ok(Some((repo_base, tar_bytes)))
+                })
+            })
+            .collect();
 
-        let db_bytes = if cache_is_fresh(&cache_file, is_archive, refresh) {
-            fs::read(&cache_file)
-                .map_err(|e| format!("failed reading cached Arch db: {}", e))?
-        } else {
-            eprintln!("  [fetch] {}", db_url);
-            match http_get_bytes(&db_url) {
-                Ok(buf) => {
-                    if let Some(parent) = cache_file.parent() {
-                        fs::create_dir_all(parent).map_err(|e| format!("mkdir cache dir: {}", e))?;
-                    }
-                    let tmp = cache_file.with_extension(format!("tmp-{}", std::process::id()));
-                    if fs::write(&tmp, &buf).is_ok() {
-                        let _ = fs::rename(&tmp, &cache_file);
-                    }
-                    buf
-                }
-                Err(e) if repo == "multilib" => {
-                    eprintln!("  [skip] optional Arch repo {} ({})", repo, e);
-                    continue;
-                }
-                Err(e) => {
-                    return Err(e);
-                }
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            if let Some(item) = h
+                .join()
+                .map_err(|_| "Arch index worker thread panicked".to_string())??
+            {
+                out.push(item);
             }
-        };
+        }
+        Ok::<Vec<(String, Vec<u8>)>, String>(out)
+    })?;
 
-        let tar_bytes = decompress_auto(&db_bytes)?;
-        let repo_base = format!("{}/{}/os/{}", base_mirror, repo, domain.arch);
+    for (repo_base, tar_bytes) in fetched {
         parse_arch_db_tar(&tar_bytes, &repo_base, &mut index)?;
     }
 
