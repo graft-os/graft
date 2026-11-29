@@ -22,6 +22,6 @@ jobs:
       - name: Test
         run: cargo test --all-targets
       - name: Formatting of example .graft files
-        run: cargo run -q -- fmt --check examples/*.graft graft.graft
+        run: cargo run -q -- fmt --diff examples/*.graft graft.graft
       - name: Type-check .graft files (inline PR annotations)
         run: cargo run -q -- check --format github graft.graft $(ls examples/*.graft | grep -v type_error)

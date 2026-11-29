@@ -820,7 +820,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             files,
             check,
             stdout,
+            diff,
         } => {
+            let check = check || diff;
             let targets = if files.is_empty() {
                 vec![PathBuf::from("graft.graft")]
             } else {
@@ -829,8 +831,20 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             let mut unformatted = 0usize;
             let mut errors = 0usize;
             for file in &targets {
-                let src = read_source(file)?;
-                let filename = file.display().to_string();
+                let from_stdin = file.as_os_str() == "-";
+                let src = if from_stdin {
+                    let mut s = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
+                        .map_err(|e| format!("failed reading stdin: {}", e))?;
+                    s
+                } else {
+                    read_source(file)?
+                };
+                let filename = if from_stdin {
+                    "<stdin>".to_string()
+                } else {
+                    file.display().to_string()
+                };
                 let formatted = match lang::fmt::format_source(&src) {
                     Ok(f) => f,
                     Err(d) => {
@@ -839,11 +853,13 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                         continue;
                     }
                 };
-                if stdout {
+                if (stdout || from_stdin) && !check {
                     print!("{}", formatted);
                 } else if formatted != src {
                     unformatted += 1;
-                    if check {
+                    if diff {
+                        print!("{}", lang::fmt::unified_diff(&src, &formatted, &filename));
+                    } else if check {
                         println!("would reformat {}", filename);
                     } else {
                         fs::write(file, &formatted)

@@ -1012,9 +1012,100 @@ fn pattern(p: &Pattern) -> String {
     }
 }
 
+/// Line-based unified diff (3 lines of context) from `old` to `new`, `diff -u` style.
+/// Returns an empty string when they are identical.
+pub fn unified_diff(old: &str, new: &str, path: &str) -> String {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    // Trim the common prefix/suffix so the quadratic LCS only sees the changed middle.
+    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suf = a[pre..]
+        .iter()
+        .rev()
+        .zip(b[pre..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (am, bm) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
+    if am.is_empty() && bm.is_empty() {
+        return String::new();
+    }
+    let (n, m) = (am.len(), bm.len());
+    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if am[i] == bm[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    // Edit script over the whole file: (' ' | '-' | '+', old line no, new line no, text).
+    let mut ops: Vec<(char, usize, usize, &str)> = Vec::new();
+    for (k, line) in a[..pre].iter().enumerate() {
+        ops.push((' ', k, k, line));
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && am[i] == bm[j] {
+            ops.push((' ', pre + i, pre + j, am[i]));
+            i += 1;
+            j += 1;
+        } else if i < n && (j == m || lcs[i + 1][j] >= lcs[i][j + 1]) {
+            ops.push(('-', pre + i, pre + j, am[i]));
+            i += 1;
+        } else {
+            ops.push(('+', pre + i, pre + j, bm[j]));
+            j += 1;
+        }
+    }
+    for k in 0..suf {
+        ops.push((' ', a.len() - suf + k, b.len() - suf + k, a[a.len() - suf + k]));
+    }
+
+    const CTX: usize = 3;
+    let mut out = format!("--- {}\n+++ {} (formatted)\n", path, path);
+    let mut idx = 0;
+    while idx < ops.len() {
+        if ops[idx].0 == ' ' {
+            idx += 1;
+            continue;
+        }
+        // Grow a hunk until the next change is more than 2*CTX unchanged lines away.
+        let start = idx.saturating_sub(CTX);
+        let mut end = idx;
+        let mut k = idx;
+        while k < ops.len() {
+            if ops[k].0 != ' ' {
+                end = k;
+            } else if k - end > 2 * CTX {
+                break;
+            }
+            k += 1;
+        }
+        let stop = (end + CTX + 1).min(ops.len());
+        let hunk = &ops[start..stop];
+        let old_len = hunk.iter().filter(|o| o.0 != '+').count();
+        let new_len = hunk.iter().filter(|o| o.0 != '-').count();
+        let old_start = if old_len == 0 { hunk[0].1 } else { hunk[0].1 + 1 };
+        let new_start = if new_len == 0 { hunk[0].2 } else { hunk[0].2 + 1 };
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            old_start, old_len, new_start, new_len
+        ));
+        for (op, _, _, text) in hunk {
+            out.push(*op);
+            out.push_str(text);
+            out.push('\n');
+        }
+        idx = stop;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_source;
+    use super::{format_source, unified_diff};
 
     #[test]
     fn formats_layout_and_keeps_comments() {
@@ -1036,6 +1127,23 @@ mod tests {
         assert!(out.contains("let q = 1 - (2 - 3)\n"));
         assert!(out.contains("let f = (\\x -> x + 1)(2)\n"));
         assert_eq!(format_source(&out).unwrap(), out);
+    }
+
+    #[test]
+    fn unified_diff_reports_hunks_with_context() {
+        assert_eq!(unified_diff("a\nb\n", "a\nb\n", "f"), "");
+        let old = "1\n2\n3\n4\nx=1\n5\n6\n7\n8\n";
+        let new = "1\n2\n3\n4\nx = 1\n5\n6\n7\n8\n";
+        assert_eq!(
+            unified_diff(old, new, "f.graft"),
+            "--- f.graft\n+++ f.graft (formatted)\n@@ -2,7 +2,7 @@\n 2\n 3\n 4\n-x=1\n+x = 1\n 5\n 6\n 7\n"
+        );
+        // Far-apart changes become separate hunks; insertions at the end work.
+        let old: String = (0..20).map(|i| format!("{}\n", i)).collect();
+        let new = old.replacen("2\n", "two\n", 1) + "end\n";
+        let d = unified_diff(&old, &new, "f");
+        assert_eq!(d.matches("@@ -").count(), 2, "{}", d);
+        assert!(d.ends_with(" 19\n+end\n"), "{}", d);
     }
 
     #[test]

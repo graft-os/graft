@@ -294,6 +294,7 @@ pub enum Commands {
     },
     /// Format .graft files in place (defaults to `./graft.graft`); comments are preserved
     Fmt {
+        /// Files to format; `-` reads stdin and writes the result to stdout (for editors)
         files: Vec<PathBuf>,
         /// Do not write; exit non-zero if any file is not formatted (for CI)
         #[arg(long)]
@@ -301,6 +302,9 @@ pub enum Commands {
         /// Print the formatted source to stdout instead of writing it
         #[arg(long)]
         stdout: bool,
+        /// Show a unified diff of what would change (implies --check)
+        #[arg(long)]
+        diff: bool,
     },
     /// Interactive REPL: evaluate expressions and build up `let` bindings (`:help` for commands)
     Repl {
