@@ -1,5 +1,5 @@
 use crate::lang::types::AbiDomain;
-use crate::registry::{http_get_bytes, PackageMeta, RegistryIndex};
+use crate::registry::{cache_is_fresh, http_get_bytes, PackageMeta, RegistryIndex};
 use crate::store::sha256_hex;
 use flate2::read::GzDecoder;
 use std::collections::BTreeMap;
@@ -44,19 +44,21 @@ pub fn load_debian_index(
     let (suite, mirror) = suite_and_mirror(&domain.release);
     let safe_release = domain.release.replace(['/', '@', ':'], "_");
 
+    let is_snapshot = domain.release.contains('@');
+
     load_debian_suite(
         &mirror,
         &suite,
         &safe_release,
         deb_arch,
         cache_dir,
+        is_snapshot,
         refresh,
         &mut index,
     )?;
 
     // For live non-rolling suites (e.g. `trixie`, `bookworm`), also fold in `<suite>-updates`
     // and `<suite>-security` so security patches and point-release fixes are automatically visible.
-    let is_snapshot = domain.release.contains('@');
     let is_rolling = matches!(suite.as_str(), "sid" | "unstable" | "experimental");
     if !is_snapshot && !is_rolling {
         let updates_suite = format!("{}-updates", suite);
@@ -67,6 +69,7 @@ pub fn load_debian_index(
             &updates_tag,
             deb_arch,
             cache_dir,
+            false,
             refresh,
             &mut index,
         ) {
@@ -81,6 +84,7 @@ pub fn load_debian_index(
             &sec_tag,
             deb_arch,
             cache_dir,
+            false,
             refresh,
             &mut index,
         ) {
@@ -91,12 +95,14 @@ pub fn load_debian_index(
     Ok(index)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_debian_suite(
     mirror: &str,
     suite: &str,
     cache_tag: &str,
     deb_arch: &str,
     cache_dir: &Path,
+    immutable: bool,
     refresh: bool,
     index: &mut RegistryIndex,
 ) -> Result<(), String> {
@@ -104,7 +110,7 @@ fn load_debian_suite(
     let inrelease_cache = cache_dir
         .join("indices")
         .join(format!("debian-{}-InRelease", cache_tag));
-    let inrelease = if !refresh && inrelease_cache.exists() {
+    let inrelease = if cache_is_fresh(&inrelease_cache, immutable, refresh) {
         fs::read(&inrelease_cache).map_err(|e| format!("failed reading cached InRelease: {}", e))?
     } else {
         eprintln!("  [fetch] {}", inrelease_url);

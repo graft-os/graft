@@ -1,5 +1,5 @@
 use crate::lang::types::AbiDomain;
-use crate::registry::{http_get_bytes, PackageMeta, RegistryIndex};
+use crate::registry::{cache_is_fresh, http_get_bytes, PackageMeta, RegistryIndex};
 use flate2::read::GzDecoder;
 use ruzstd::StreamingDecoder;
 use std::fs;
@@ -16,7 +16,8 @@ pub fn load_arch_index(
     refresh: bool,
 ) -> Result<RegistryIndex, String> {
     let mut index = RegistryIndex::new(domain.clone());
-    let base_mirror = if domain.release.contains('-') && domain.release.len() == 10 {
+    let is_archive = domain.release.contains('-') && domain.release.len() == 10;
+    let base_mirror = if is_archive {
         // Snapshot date format YYYY-MM-DD -> Arch Linux Archive (ALA)
         let parts: Vec<&str> = domain.release.split('-').collect();
         if parts.len() == 3 {
@@ -43,7 +44,7 @@ pub fn load_arch_index(
             .join("indices")
             .join(format!("arch-{}-{}-{}.db", domain.release, repo, domain.arch));
 
-        let db_bytes = if !refresh && cache_file.exists() {
+        let db_bytes = if cache_is_fresh(&cache_file, is_archive, refresh) {
             fs::read(&cache_file)
                 .map_err(|e| format!("failed reading cached Arch db: {}", e))?
         } else {

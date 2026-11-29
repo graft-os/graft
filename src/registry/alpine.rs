@@ -1,5 +1,5 @@
 use crate::lang::types::AbiDomain;
-use crate::registry::{http_get_bytes, PackageMeta, RegistryIndex};
+use crate::registry::{cache_is_fresh, http_get_bytes, PackageMeta, RegistryIndex};
 use flate2::bufread::GzDecoder;
 use std::fs;
 use std::io::{BufRead, Cursor, Read};
@@ -30,7 +30,7 @@ pub fn load_alpine_index(
             .join("indices")
             .join(format!("alpine-{}-{}-{}.tar.gz", release_tag, repo, domain.arch));
 
-        let bytes = if !refresh && cache_file.exists() {
+        let bytes = if cache_is_fresh(&cache_file, false, refresh) {
             fs::read(&cache_file)
                 .map_err(|e| format!("failed reading cached index {}: {}", cache_file.display(), e))?
         } else {

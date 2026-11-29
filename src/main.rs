@@ -60,6 +60,9 @@ enum Commands {
         /// Force refresh of cached upstream registry indices
         #[arg(long)]
         refresh: bool,
+        /// Include Debian `Recommends` soft dependencies during resolution
+        #[arg(long)]
+        recommends: bool,
     },
     /// Enter an interactive development shell (like `nix develop`) for a Shell, Build, Env, or registry package
     Develop {
@@ -74,6 +77,9 @@ enum Commands {
         /// Replay strictly from graft.lock without contacting upstream indices
         #[arg(long)]
         locked: bool,
+        /// Force refresh of cached upstream registry indices and update graft.lock
+        #[arg(long)]
+        refresh: bool,
         /// Override interactive shell binary inside the environment (e.g. bash, zsh, sh)
         #[arg(long)]
         shell: Option<String>,
@@ -102,6 +108,9 @@ enum Commands {
         /// Replay strictly from graft.lock without contacting upstream indices
         #[arg(long)]
         locked: bool,
+        /// Force refresh of cached upstream registry indices
+        #[arg(long)]
+        refresh: bool,
         /// Arguments forwarded to the target program (or command + args when running inside a Shell/Env)
         #[arg(last = true)]
         args: Vec<String>,
@@ -183,6 +192,9 @@ enum Commands {
         /// Force refresh of cached upstream registry indices
         #[arg(long)]
         refresh: bool,
+        /// Include Debian `Recommends` soft dependencies
+        #[arg(long)]
+        recommends: bool,
     },
     /// Self-host: install `graft` itself into CAS and `~/.graft/profile/bin/graft`
     SelfInstall {
@@ -309,10 +321,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             target,
             output,
             refresh,
+            recommends,
         } => {
             let (name, val) = eval_target(&file, target.as_deref(), false)?;
             let store = Store::open(Store::default_root())?;
-            let lockfile = resolve_and_lock_value(&name, &val, &store, refresh)?;
+            let lockfile =
+                resolve_and_lock_value_opts(&name, &val, &store, refresh, recommends)?;
             lockfile.save(&output)?;
             println!(
                 "Wrote {} ({} environment(s) locked).",
@@ -335,6 +349,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             target,
             backend,
             locked,
+            refresh,
             shell,
             command,
         } => run_develop(
@@ -342,6 +357,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             target.as_deref(),
             backend.as_deref(),
             locked,
+            refresh,
             shell.as_deref(),
             &command,
         ),
@@ -351,6 +367,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             program,
             backend,
             locked,
+            refresh,
             args,
         } => run_installable(
             installable.as_deref(),
@@ -358,6 +375,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             program.as_deref(),
             backend.as_deref(),
             locked,
+            refresh,
             &args,
         ),
         Commands::Shell {
@@ -370,6 +388,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             target.as_deref(),
             backend.as_deref(),
             locked,
+            false,
             None,
             &[],
         ),
@@ -737,8 +756,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             installable,
             target,
             refresh,
+            recommends,
         } => {
-            run_tree(installable.as_deref(), target.as_deref(), refresh)?;
+            run_tree(installable.as_deref(), target.as_deref(), refresh, recommends)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::SelfInstall { release } => {
@@ -1184,7 +1204,12 @@ fn run_init(force: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn run_tree(installable: Option<&str>, target: Option<&str>, refresh: bool) -> Result<(), String> {
+fn run_tree(
+    installable: Option<&str>,
+    target: Option<&str>,
+    refresh: bool,
+    recommends: bool,
+) -> Result<(), String> {
     let parsed = parse_installable(installable, target)?;
     let store = Store::open(Store::default_root())?;
     let mut envs: Vec<(String, EnvSpec)> = Vec::new();
@@ -1257,7 +1282,13 @@ fn run_tree(installable: Option<&str>, target: Option<&str>, refresh: bool) -> R
         }
         let idx = &index_cache[&dkey];
         let reqs: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
-        let resolved = solver::resolve(idx, &reqs)?;
+        let resolved = solver::resolve_with_options(
+            idx,
+            &reqs,
+            &solver::ResolveOptions {
+                include_recommends: recommends,
+            },
+        )?;
         let dl_bytes: u64 = resolved.packages.iter().map(|p| p.size).sum();
         let inst_bytes: u64 = resolved.packages.iter().map(|p| p.installed_size).sum();
         println!(
@@ -1420,6 +1451,7 @@ fn run_develop(
     target: Option<&str>,
     backend: Option<&str>,
     locked: bool,
+    refresh: bool,
     preferred_shell: Option<&str>,
     command: &[String],
 ) -> Result<ExitCode, String> {
@@ -1454,7 +1486,7 @@ fn run_develop(
                     })
                     .collect(),
             };
-            let locked_env = resolve_and_fetch_env(&env_spec, &store, false)?;
+            let locked_env = resolve_and_fetch_env(&env_spec, &store, refresh)?;
             let (_, rootfs) = store.materialize_fhs_env(&locked_env.domain, &locked_env.packages)?;
 
             let label = format!("{}#{}", domain.provider, packages.join(","));
@@ -1490,7 +1522,8 @@ fn run_develop(
                 .unwrap_or_else(|| Path::new("."))
                 .join("graft.lock");
 
-            let lockfile = load_or_resolve_lockfile(&lock_path, &name, &val, &store, locked)?;
+            let lockfile =
+                load_or_resolve_lockfile(&lock_path, &name, &val, &store, locked, refresh)?;
 
             let mut vars = BTreeMap::new();
             let mut hook: Option<String> = None;
@@ -1571,6 +1604,7 @@ fn run_installable(
     program: Option<&str>,
     backend: Option<&str>,
     locked: bool,
+    refresh: bool,
     args: &[String],
 ) -> Result<ExitCode, String> {
     let parsed = parse_installable(installable, target)?;
@@ -1594,7 +1628,7 @@ fn run_installable(
                     })
                     .collect(),
             };
-            let locked_env = resolve_and_fetch_env(&env_spec, &store, false)?;
+            let locked_env = resolve_and_fetch_env(&env_spec, &store, refresh)?;
             let (_, rootfs) = store.materialize_fhs_env(&locked_env.domain, &locked_env.packages)?;
             let bin_name = resolve_run_binary(
                 &store,
@@ -1641,7 +1675,7 @@ fn run_installable(
                             .toolchain
                             .as_ref()
                             .ok_or("build.toolchain is required to build and run")?;
-                        resolve_and_fetch_env(toolchain, &store, false)?
+                        resolve_and_fetch_env(toolchain, &store, refresh)?
                     };
 
                     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -1680,7 +1714,7 @@ fn run_installable(
                             .cloned()
                             .ok_or("no environment found in graft.lock")?
                     } else {
-                        resolve_and_fetch_env(&app.env, &store, false)?
+                        resolve_and_fetch_env(&app.env, &store, refresh)?
                     };
                     let (_, rootfs) =
                         store.materialize_fhs_env(&locked_env.domain, &locked_env.packages)?;
@@ -1716,7 +1750,7 @@ fn run_installable(
                             domain: pkg.domain.clone(),
                             packages: vec![pkg.clone()],
                         };
-                        resolve_and_fetch_env(&env, &store, false)?
+                        resolve_and_fetch_env(&env, &store, refresh)?
                     };
                     let (_, rootfs) =
                         store.materialize_fhs_env(&locked_env.domain, &locked_env.packages)?;
@@ -1756,7 +1790,7 @@ fn run_installable(
                         ));
                     }
                     let lockfile =
-                        load_or_resolve_lockfile(&lock_path, &name, &val, &store, locked)?;
+                        load_or_resolve_lockfile(&lock_path, &name, &val, &store, locked, refresh)?;
                     let mut vars = BTreeMap::new();
                     let mut hook: Option<String> = None;
                     if let Value::Shell(ShellSpec {
@@ -2088,29 +2122,30 @@ fn eval_target_with_priority(
     ))
 }
 
-fn resolve_and_lock_value(
+fn resolve_and_lock_value_opts(
     _name: &str,
     val: &Value,
     store: &Store,
     refresh: bool,
+    recommends: bool,
 ) -> Result<Lockfile, String> {
     let mut lock = Lockfile::new();
     match val {
         Value::Env(env) => {
-            let locked = resolve_and_fetch_env(env, store, refresh)?;
+            let locked = resolve_and_fetch_env_opts(env, store, refresh, recommends)?;
             lock.environments.insert("primary".to_string(), locked);
         }
         Value::App(app) => {
-            let locked = resolve_and_fetch_env(&app.env, store, refresh)?;
+            let locked = resolve_and_fetch_env_opts(&app.env, store, refresh, recommends)?;
             lock.environments.insert("primary".to_string(), locked);
         }
         Value::Shell(shell) => {
             if let Some(env) = &shell.env {
-                let locked = resolve_and_fetch_env(env, store, refresh)?;
+                let locked = resolve_and_fetch_env_opts(env, store, refresh, recommends)?;
                 lock.environments.insert("primary".to_string(), locked);
             }
             for (idx, tool) in shell.tools.iter().enumerate() {
-                let locked = resolve_and_fetch_env(&tool.env, store, refresh)?;
+                let locked = resolve_and_fetch_env_opts(&tool.env, store, refresh, recommends)?;
                 let key = format!(
                     "tool-{}-{}",
                     idx,
@@ -2121,7 +2156,7 @@ fn resolve_and_lock_value(
         }
         Value::Build(b) => {
             if let Some(tc) = &b.toolchain {
-                let locked = resolve_and_fetch_env(tc, store, refresh)?;
+                let locked = resolve_and_fetch_env_opts(tc, store, refresh, recommends)?;
                 lock.environments.insert("toolchain".to_string(), locked);
             }
         }
@@ -2130,7 +2165,7 @@ fn resolve_and_lock_value(
                 domain: pkg.domain.clone(),
                 packages: vec![pkg.clone()],
             };
-            let locked = resolve_and_fetch_env(&env, store, refresh)?;
+            let locked = resolve_and_fetch_env_opts(&env, store, refresh, recommends)?;
             lock.environments.insert("primary".to_string(), locked);
         }
         other => {
@@ -2244,11 +2279,12 @@ fn load_or_resolve_lockfile(
     val: &Value,
     store: &Store,
     strict_locked: bool,
+    refresh: bool,
 ) -> Result<Lockfile, String> {
     if strict_locked {
         return Lockfile::load(lock_path);
     }
-    if lock_path.exists() {
+    if !refresh && lock_path.exists() {
         if let Ok(existing) = Lockfile::load(lock_path) {
             if lockfile_matches_value(&existing, val) {
                 eprintln!("==> Using matching lockfile {}", lock_path.display());
@@ -2256,7 +2292,7 @@ fn load_or_resolve_lockfile(
             }
         }
     }
-    let lf = resolve_and_lock_value(name, val, store, false)?;
+    let lf = resolve_and_lock_value_opts(name, val, store, refresh, false)?;
     let _ = lf.save(lock_path);
     Ok(lf)
 }
@@ -2266,9 +2302,24 @@ fn resolve_and_fetch_env(
     store: &Store,
     refresh: bool,
 ) -> Result<LockedEnv, String> {
+    resolve_and_fetch_env_opts(env, store, refresh, false)
+}
+
+fn resolve_and_fetch_env_opts(
+    env: &EnvSpec,
+    store: &Store,
+    refresh: bool,
+    recommends: bool,
+) -> Result<LockedEnv, String> {
     let index = registry::load_registry_index(&env.domain, &store.root, refresh)?;
     let requested: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
-    let resolved = solver::resolve(&index, &requested)?;
+    let resolved = solver::resolve_with_options(
+        &index,
+        &requested,
+        &solver::ResolveOptions {
+            include_recommends: recommends,
+        },
+    )?;
     let locked_pkgs = store.fetch_and_store_packages(&resolved.packages, 6)?;
 
     Ok(LockedEnv {

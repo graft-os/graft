@@ -7,9 +7,37 @@ pub mod version;
 use crate::lang::types::AbiDomain;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
+
+const DEFAULT_INDEX_TTL_SECS: u64 = 6 * 3600;
+
+/// Returns true if a cached upstream index file exists and is still fresh.
+/// Immutable pinned snapshots (e.g. `trixie@20251101T000000Z` or Arch `YYYY-MM-DD`) never expire;
+/// live mirrors expire after `GRAFT_INDEX_TTL_SECS` (default 6 hours) so stale URLs do not 404.
+pub fn cache_is_fresh(path: &Path, immutable: bool, force_refresh: bool) -> bool {
+    if force_refresh || !path.exists() {
+        return false;
+    }
+    if immutable {
+        return true;
+    }
+    let ttl_secs = std::env::var("GRAFT_INDEX_TTL_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_INDEX_TTL_SECS);
+    if ttl_secs == 0 {
+        return false;
+    }
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| mtime.elapsed().ok())
+        .map(|age| age < Duration::from_secs(ttl_secs))
+        .unwrap_or(false)
+}
 
 /// HTTP GET with timeouts and bounded retries for transient network / 5xx mirror errors.
 pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
@@ -197,5 +225,23 @@ pub fn load_registry_index(
             "unsupported registry provider '{}' (supported live providers: debian, arch, alpine)",
             other
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_is_fresh_respects_force_and_immutable_snapshots() {
+        let tmp = std::env::temp_dir().join(format!("graft-ttl-test-{}", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        assert!(!cache_is_fresh(&tmp, false, false));
+        fs::write(&tmp, b"cached").unwrap();
+        assert!(cache_is_fresh(&tmp, false, false));
+        assert!(cache_is_fresh(&tmp, true, false));
+        assert!(!cache_is_fresh(&tmp, false, true));
+        assert!(!cache_is_fresh(&tmp, true, true));
+        let _ = fs::remove_file(&tmp);
     }
 }

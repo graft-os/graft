@@ -330,11 +330,15 @@ impl HomeManager {
                             .map(|e| format!("{}.", e.to_string_lossy()))
                             .unwrap_or_default()
                     ));
-                    if !backup.exists() {
+                    if backup.symlink_metadata().is_err() {
                         fs::rename(&dst, &backup).map_err(|e| {
                             format!("backup existing {} -> {}: {}", dst.display(), backup.display(), e)
                         })?;
                         backed_up.push(backup);
+                    } else if meta.file_type().is_dir() {
+                        fs::remove_dir_all(&dst).map_err(|e| {
+                            format!("remove existing dir {}: {}", dst.display(), e)
+                        })?;
                     } else {
                         let _ = fs::remove_file(&dst);
                     }
