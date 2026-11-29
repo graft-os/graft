@@ -16,6 +16,52 @@ pub struct ResolveOptions {
     pub include_recommends: bool,
 }
 
+/// Detects packages in a resolved closure that depend on host/driver-coupled GPU/Mesa/Vulkan
+/// graphics stacks. Running such packages via cross-distro `isolate(...)` shims (e.g. an Arch
+/// GUI app on a Debian host) risks OpenGL/EGL/Vulkan/Mesa driver mismatches; Graft uses this
+/// to warn users proactively in `info`, `tree`, `develop`, and `home switch`.
+pub fn detect_gpu_abi_packages<I, S>(pkg_names: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut found = Vec::new();
+    for raw in pkg_names {
+        let name = raw.as_ref();
+        let is_gpu = matches!(
+            name,
+            "mesa"
+                | "mesa-libgl"
+                | "mesa-vulkan-drivers"
+                | "mesa-va-drivers"
+                | "mesa-vdpau-drivers"
+                | "libglvnd"
+                | "libglvnd0"
+                | "libgl1"
+                | "libgl1-mesa-dri"
+                | "libglx-mesa0"
+                | "libegl1"
+                | "libegl-mesa0"
+                | "libgbm1"
+                | "libvulkan1"
+                | "vulkan-icd-loader"
+                | "libdrm"
+                | "libdrm2"
+                | "nvidia-utils"
+        ) || name.starts_with("mesa-")
+            || name.starts_with("vulkan-")
+            || name.starts_with("libvulkan")
+            || name.starts_with("libegl-mesa")
+            || name.starts_with("libgl1-mesa")
+            || name.starts_with("libglx-mesa");
+        if is_gpu && !found.iter().any(|x| x == name) {
+            found.push(name.to_string());
+        }
+    }
+    found.sort();
+    found
+}
+
 /// Resolves transitive dependencies for a set of requested package names in a `RegistryIndex`.
 pub fn resolve(index: &RegistryIndex, requested: &[String]) -> Result<ResolvedGraph, String> {
     resolve_with_options(index, requested, &ResolveOptions::default())
@@ -618,5 +664,12 @@ mod tests {
             pkg("b", "1.0", &[], &[]),
         ]);
         assert!(resolve(&idx, &["a".into(), "b".into()]).is_ok());
+    }
+
+    #[test]
+    fn detects_gpu_abi_packages_accurately() {
+        assert!(detect_gpu_abi_packages(["glibc", "jq", "oniguruma"]).is_empty());
+        let found = detect_gpu_abi_packages(["glibc", "mesa", "libdrm", "vulkan-icd-loader", "jq"]);
+        assert_eq!(found, vec!["libdrm", "mesa", "vulkan-icd-loader"]);
     }
 }

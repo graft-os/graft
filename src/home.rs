@@ -133,8 +133,22 @@ impl HomeManager {
         }
 
         // 2. Isolated packages (`home.packages`) — expose only requested root packages
+        let primary_domain = spec.env.as_ref().map(|e| e.domain.to_string());
         for (idx, app) in spec.packages.iter().enumerate() {
             let locked = resolve_and_fetch(&app.env, store)?;
+            if primary_domain.as_deref() != Some(locked.domain.as_str()) {
+                let gpu_pkgs =
+                    solver::detect_gpu_abi_packages(locked.packages.iter().map(|p| &p.name));
+                if !gpu_pkgs.is_empty() {
+                    eprintln!(
+                        "  [warn] isolated home package '{}' ({}) pulls GPU/Mesa libs ({}); \
+                         prefer native primary-distro packages for GPU-accelerated GUI apps.",
+                        app.primary_pkg.as_deref().unwrap_or("app"),
+                        locked.domain,
+                        gpu_pkgs.join(", ")
+                    );
+                }
+            }
             for lp in &locked.packages {
                 locked_pkg_shas.insert(lp.sha256.clone());
             }

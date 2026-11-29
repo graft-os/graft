@@ -1456,6 +1456,21 @@ fn materialize_env_and_shims(
             continue;
         }
         if k.starts_with("tool-") {
+            if env.domain != primary_env.domain {
+                let gpu_pkgs =
+                    solver::detect_gpu_abi_packages(env.packages.iter().map(|p| &p.name));
+                if !gpu_pkgs.is_empty() {
+                    eprintln!(
+                        "  [warn] cross-domain isolated tool '{}' ({}) pulls GPU/Mesa libs ({}); \
+                         hardware acceleration may conflict with '{}' drivers — prefer native {} packages for GPU apps.",
+                        k,
+                        env.domain,
+                        gpu_pkgs.join(", "),
+                        primary_env.domain,
+                        primary_env.provider
+                    );
+                }
+            }
             let (h, rf) = store.materialize_fhs_env(&env.domain, &env.packages)?;
             let allow = store.collect_root_bins(env, &rf);
             isolated_apps.push((h, rf, allow));

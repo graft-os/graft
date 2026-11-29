@@ -112,6 +112,13 @@ pub fn run_info(installable: &str, refresh: bool) -> Result<(), String> {
                     g.packages.len(),
                     total_bytes as f64 / (1024.0 * 1024.0)
                 );
+                let gpu_pkgs = solver::detect_gpu_abi_packages(g.packages.iter().map(|p| &p.name));
+                if !gpu_pkgs.is_empty() {
+                    println!(
+                        "GPU/Mesa ABI : {} (keep in primary distro ABI domain for hardware acceleration)",
+                        gpu_pkgs.join(", ")
+                    );
+                }
             }
             Err(e) => println!("Closure      : ERROR ({})", e),
         }
@@ -407,6 +414,13 @@ pub fn run_tree(
             dl_bytes as f64 / (1024.0 * 1024.0),
             inst_bytes as f64 / (1024.0 * 1024.0)
         );
+        let gpu_pkgs = solver::detect_gpu_abi_packages(resolved.packages.iter().map(|p| &p.name));
+        if !gpu_pkgs.is_empty() {
+            println!(
+                "  [gpu/mesa] pulls driver-coupled graphics libs: {} (prefer primary ABI domain for GPU acceleration)",
+                gpu_pkgs.join(", ")
+            );
+        }
         for pkg in &resolved.packages {
             let mark = if resolved.roots.contains(&pkg.name) {
                 "*"

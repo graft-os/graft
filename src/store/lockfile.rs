@@ -49,8 +49,36 @@ impl Lockfile {
     pub fn load(path: &Path) -> Result<Self, String> {
         let data = fs::read_to_string(path)
             .map_err(|e| format!("failed reading lockfile {}: {}", path.display(), e))?;
-        serde_json::from_str(&data)
-            .map_err(|e| format!("failed parsing lockfile {}: {}", path.display(), e))
+        let lf: Self = serde_json::from_str(&data)
+            .map_err(|e| format!("failed parsing lockfile {}: {}", path.display(), e))?;
+        if lf.version != 1 {
+            return Err(format!(
+                "unsupported lockfile version {} in {} (this version of graft supports version 1)",
+                lf.version,
+                path.display()
+            ));
+        }
+        for (env_key, env) in &lf.environments {
+            for pkg in &env.packages {
+                if pkg.name.is_empty() {
+                    return Err(format!(
+                        "corrupt lockfile {}: environment '{}' contains a package with an empty name",
+                        path.display(),
+                        env_key
+                    ));
+                }
+                if pkg.sha256.len() != 64 || !pkg.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "corrupt lockfile {}: package '{}' in '{}' has invalid sha256 '{}'",
+                        path.display(),
+                        pkg.name,
+                        env_key,
+                        pkg.sha256
+                    ));
+                }
+            }
+        }
+        Ok(lf)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -69,5 +97,27 @@ impl Lockfile {
             let _ = fs::remove_file(&tmp);
             format!("failed committing lockfile {}: {}", path.display(), e)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_validates_version_and_sha256() {
+        let tmp = std::env::temp_dir().join(format!("graft-lf-test-{}.lock", std::process::id()));
+        fs::write(&tmp, r#"{"version": 99, "environments": {}}"#).unwrap();
+        let err = Lockfile::load(&tmp).unwrap_err();
+        assert!(err.contains("unsupported lockfile version 99"), "{}", err);
+
+        fs::write(
+            &tmp,
+            r#"{"version":1,"environments":{"primary":{"domain":"debian:trixie:x86_64","provider":"debian","release":"trixie","arch":"x86_64","roots":["jq"],"packages":[{"name":"jq","version":"1","arch":"amd64","url":"https://x","sha256":"not-a-sha","upstream_checksum":"","size":1,"depends":[]}]}}}"#,
+        )
+        .unwrap();
+        let err2 = Lockfile::load(&tmp).unwrap_err();
+        assert!(err2.contains("invalid sha256"), "{}", err2);
+        let _ = fs::remove_file(&tmp);
     }
 }
