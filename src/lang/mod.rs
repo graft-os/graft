@@ -67,3 +67,87 @@ pub fn check_all_file(src: &str, file: &Path) -> Result<BTreeMap<String, Type>, 
         Err(diags)
     }
 }
+
+/// Finds where a registry package `name` is referenced in `src` (`debian.name`,
+/// `debian."name"`, or inside a projection `debian.{ ..., name }`), for pointing
+/// resolution errors at the source.
+pub fn find_package_reference(src: &str, name: &str) -> Option<span::Span> {
+    use lexer::{Lexer, RawStringChunk, TokenKind};
+    let tokens = Lexer::new(src).tokenize().ok()?;
+    let is_name = |k: &TokenKind| match k {
+        TokenKind::Ident(s) => s == name,
+        TokenKind::StringParts(parts) => {
+            matches!(parts.as_slice(), [RawStringChunk::Lit(s)] if s == name)
+        }
+        _ => false,
+    };
+    let mut in_projection = false;
+    for (i, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            TokenKind::LBrace if i > 0 && tokens[i - 1].kind == TokenKind::Dot => {
+                in_projection = true;
+                continue;
+            }
+            TokenKind::RBrace => in_projection = false,
+            _ => {}
+        }
+        let after_registry_kw = i >= 2
+            && matches!(&tokens[i - 2].kind, TokenKind::Ident(r) if r == "registry");
+        if is_name(&tok.kind)
+            && !after_registry_kw
+            && (in_projection || (i > 0 && tokens[i - 1].kind == TokenKind::Dot))
+        {
+            return Some(tok.span);
+        }
+    }
+    None
+}
+
+/// If `err` is a "no package provides 'x'" resolution error and `x` appears in `src`,
+/// renders it as a source diagnostic pointing at the reference.
+pub fn annotate_resolution_error(err: &str, filename: &str, src: &str) -> Option<String> {
+    let rest = err.split("no package provides '").nth(1)?;
+    let joined = &rest[..rest.find('\'')?];
+    let first = joined.split('|').next()?.trim();
+    let first = registry_name_only(first);
+    let span = find_package_reference(src, first)?;
+    let (message, help) = match err.find(" (did you mean: ") {
+        Some(i) => (
+            err[..i].trim().to_string(),
+            Some(format!("did you mean: {}", err[i + 16..].trim_end_matches(')'))),
+        ),
+        None => (err.trim().to_string(), None),
+    };
+    let mut d = span::Diagnostic::new(span::DiagnosticKind::EvalError, message, span);
+    d.help = help;
+    Some(d.render(filename, src))
+}
+
+fn registry_name_only(spec: &str) -> &str {
+    let end = spec.find(['<', '>', '=']).unwrap_or(spec.len());
+    spec[..end].trim()
+}
+
+#[cfg(test)]
+mod locate_tests {
+    use super::*;
+
+    #[test]
+    fn finds_field_and_projection_references() {
+        let src = "import debian from registry.debian {}\nlet a = debian.jqq\nlet b = compose debian.{ bash, \"libfoo++\" }\n";
+        let s = find_package_reference(src, "jqq").unwrap();
+        assert_eq!(&src[s.start..s.end], "jqq");
+        let s = find_package_reference(src, "bash").unwrap();
+        assert_eq!(&src[s.start..s.end], "bash");
+        assert!(find_package_reference(src, "libfoo++").is_some());
+        assert!(find_package_reference(src, "debian").is_none());
+        let msg = annotate_resolution_error(
+            "no package provides 'jqq' in debian:trixie:x86_64 (did you mean: jq, jqp?)",
+            "t.graft",
+            src,
+        )
+        .unwrap();
+        assert!(msg.contains("t.graft:2:16"), "{}", msg);
+        assert!(msg.contains("did you mean: jq, jqp?"), "{}", msg);
+    }
+}

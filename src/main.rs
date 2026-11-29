@@ -26,12 +26,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+thread_local! {
+    /// The .graft file the current command evaluated, used to point resolution errors at it.
+    static CURRENT_SOURCE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match dispatch(cli) {
         Ok(code) => code,
         Err(msg) => {
-            eprintln!("{}", msg);
+            let annotated = CURRENT_SOURCE.with(|c| {
+                let path = c.borrow().clone()?;
+                let src = fs::read_to_string(&path).ok()?;
+                lang::annotate_resolution_error(&msg, &path.display().to_string(), &src)
+            });
+            eprintln!("{}", annotated.unwrap_or(msg));
             ExitCode::FAILURE
         }
     }
@@ -1885,6 +1895,7 @@ pub(crate) fn eval_target_with_priority(
 ) -> Result<(String, Value), String> {
     let src = read_source(file)?;
     let filename = file.display().to_string();
+    CURRENT_SOURCE.with(|c| *c.borrow_mut() = Some(file.to_path_buf()));
     let (_, output) = lang::check_and_eval_file(&src, file).map_err(|d| d.render(&filename, &src))?;
 
     if let Some(name) = target {
