@@ -150,6 +150,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     ));
                 }
             }
+            let prev_lock = Lockfile::load(&output).ok();
             let store = Store::open(Store::default_root())?;
             let lockfile =
                 resolve_and_lock_value_opts(&name, &val, &store, refresh, recommends)?;
@@ -167,6 +168,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     env.roots,
                     env.packages.len()
                 );
+            }
+            if let Some(prev) = prev_lock {
+                let diff = prev.render_diff(&lockfile);
+                if !diff.is_empty() {
+                    println!("Lockfile diff:\n{}", diff.trim_end());
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -344,8 +351,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Commands::Info {
             installable,
             refresh,
+            json,
         } => {
-            run_info(&installable, refresh)?;
+            run_info(&installable, refresh, json)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Doctor { json } => {
@@ -528,10 +536,20 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     }
                     println!("  Shell init : source \"{}/env.sh\"", hm.current_link().display());
                 }
-                HomeAction::Generations => {
+                HomeAction::Generations { json } => {
                     let cur = hm.current_generation();
                     let gens = hm.list_generations();
-                    if gens.is_empty() {
+                    if json {
+                        let doc = serde_json::json!({
+                            "current_generation": cur,
+                            "generations": gens,
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&doc)
+                                .map_err(|e| format!("json serialize: {}", e))?
+                        );
+                    } else if gens.is_empty() {
                         println!("No home generations yet. Run `graft home switch <home.graft>`.");
                     } else {
                         for m in gens {

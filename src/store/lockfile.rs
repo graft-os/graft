@@ -98,6 +98,72 @@ impl Lockfile {
             format!("failed committing lockfile {}: {}", path.display(), e)
         })
     }
+
+    /// Renders a concise human-readable diff between an old lockfile (`self`) and a new lockfile
+    /// (`next`), showing added, removed, and version-changed packages per environment.
+    pub fn render_diff(&self, next: &Lockfile) -> String {
+        let mut out = String::new();
+        let mut env_keys = std::collections::BTreeSet::new();
+        for k in self.environments.keys().chain(next.environments.keys()) {
+            env_keys.insert(k.as_str());
+        }
+        for key in env_keys {
+            match (self.environments.get(key), next.environments.get(key)) {
+                (None, Some(new_env)) => {
+                    out.push_str(&format!(
+                        "  + env [{}] ({}, {} package(s))\n",
+                        key,
+                        new_env.domain,
+                        new_env.packages.len()
+                    ));
+                }
+                (Some(old_env), None) => {
+                    out.push_str(&format!(
+                        "  - env [{}] ({}, {} package(s))\n",
+                        key,
+                        old_env.domain,
+                        old_env.packages.len()
+                    ));
+                }
+                (Some(old_env), Some(new_env)) => {
+                    let old_map: BTreeMap<&str, &str> = old_env
+                        .packages
+                        .iter()
+                        .map(|p| (p.name.as_str(), p.version.as_str()))
+                        .collect();
+                    let new_map: BTreeMap<&str, &str> = new_env
+                        .packages
+                        .iter()
+                        .map(|p| (p.name.as_str(), p.version.as_str()))
+                        .collect();
+                    let mut lines = Vec::new();
+                    for (name, ver) in &new_map {
+                        match old_map.get(name) {
+                            None => lines.push(format!("    + {} {}", name, ver)),
+                            Some(old_ver) if old_ver != ver => {
+                                lines.push(format!("    ~ {} {} -> {}", name, old_ver, ver))
+                            }
+                            _ => {}
+                        }
+                    }
+                    for (name, old_ver) in &old_map {
+                        if !new_map.contains_key(name) {
+                            lines.push(format!("    - {} {}", name, old_ver));
+                        }
+                    }
+                    if !lines.is_empty() {
+                        out.push_str(&format!("  [{}] changes:\n", key));
+                        for l in lines {
+                            out.push_str(&l);
+                            out.push('\n');
+                        }
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -119,5 +185,44 @@ mod tests {
         let err2 = Lockfile::load(&tmp).unwrap_err();
         assert!(err2.contains("invalid sha256"), "{}", err2);
         let _ = fs::remove_file(&tmp);
+
+        let mk = |name: &str, ver: &str| LockedPackage {
+            name: name.into(),
+            version: ver.into(),
+            arch: "amd64".into(),
+            url: "https://example.com".into(),
+            sha256: "a".repeat(64),
+            upstream_checksum: "a".repeat(64),
+            size: 10,
+            depends: vec![],
+        };
+        let mut old_lf = Lockfile::new();
+        old_lf.environments.insert(
+            "primary".into(),
+            LockedEnv {
+                domain: "debian:trixie:x86_64".into(),
+                provider: "debian".into(),
+                release: "trixie".into(),
+                arch: "x86_64".into(),
+                roots: vec!["jq".into()],
+                packages: vec![mk("jq", "1.7-1"), mk("oldlib", "1.0")],
+            },
+        );
+        let mut new_lf = Lockfile::new();
+        new_lf.environments.insert(
+            "primary".into(),
+            LockedEnv {
+                domain: "debian:trixie:x86_64".into(),
+                provider: "debian".into(),
+                release: "trixie".into(),
+                arch: "x86_64".into(),
+                roots: vec!["jq".into()],
+                packages: vec![mk("jq", "1.7-2"), mk("newlib", "2.0")],
+            },
+        );
+        let diff = old_lf.render_diff(&new_lf);
+        assert!(diff.contains("~ jq 1.7-1 -> 1.7-2"), "{}", diff);
+        assert!(diff.contains("+ newlib 2.0"), "{}", diff);
+        assert!(diff.contains("- oldlib 1.0"), "{}", diff);
     }
 }

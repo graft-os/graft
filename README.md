@@ -125,22 +125,24 @@ cargo run -- develop debian#jq,curl      # ad-hoc interactive Debian Trixie dev 
 # 7. Mix Debian Trixie mawk + isolated Arch CLI jq in ONE pipeline!
 cargo run -- run examples/cross_distro.graft -- sh -c 'echo "{\"v\":\"cross-distro\"}" | jq -r .v | mawk "{ print toupper(\$0) }"'
 
-# 8. Run a declarative sandboxed build (or multi-stage CA build DAG with early-cutoff!)
-cargo run -- build examples/custom_build.graft
+# 8. Run a declarative sandboxed build (with `-o result` symlink or multi-stage CA DAG!)
+cargo run -- build examples/custom_build.graft -o result
 cargo run -- build examples/build_dag.graft
 cargo run -- run examples/build_dag.graft
 
-# 9. Scaffold, inspect closures, search, install, remove, diff & roll back packages
-cargo run -- doctor
+# 9. Scaffold, inspect closures (`--why`, `--json`), search, install, upgrade, diff & prune
+cargo run -- doctor --json
 cargo run -- init                        # auto-detects Rust / Python / Node / generic Debian Trixie template
-cargo run -- tree debian#jq              # inspect full dependency closure & download size without fetching
-cargo run -- search ripgrep
+cargo run -- tree debian#git --why perl  # explain why any transitive dependency is included
+cargo run -- search ripgrep --json
 cargo run -- info debian#jq
 cargo run -- install debian#jq
 cargo run -- profile list
+cargo run -- upgrade jq                  # fast SHA256-verified refresh + atomic upgrade
 cargo run -- remove jq
 cargo run -- profile diff 1 2
 cargo run -- profile rollback
+cargo run -- gc --keep-generations 1     # prune old generations and reclaim CAS space
 cargo run -- self-install
 # Or build & install graft from its self-hosting recipe:
 # graft install graft.graft

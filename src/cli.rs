@@ -200,6 +200,9 @@ pub enum Commands {
         /// Force refresh of cached upstream registry indices
         #[arg(long)]
         refresh: bool,
+        /// Emit package metadata as machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Check local Graft environment health (isolation backend, keyring/gpgv, CAS store, PATH)
     Doctor {
@@ -312,7 +315,11 @@ pub enum HomeAction {
         dry_run: bool,
     },
     /// List declarative home generations
-    Generations,
+    Generations {
+        /// Emit home generations as machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Atomically roll back to a previous home generation
     Rollback { id: Option<u64> },
     /// Show binary, dotfile, and env var diffs between two home generations

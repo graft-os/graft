@@ -87,7 +87,7 @@ pub fn run_search(
     Ok(())
 }
 
-pub fn run_info(installable: &str, refresh: bool) -> Result<(), String> {
+pub fn run_info(installable: &str, refresh: bool, json: bool) -> Result<(), String> {
     let parsed = parse_installable(Some(installable), None)?;
     let InstallableRef::Registry { domain, packages } = parsed else {
         return Err(format!(
@@ -97,6 +97,7 @@ pub fn run_info(installable: &str, refresh: bool) -> Result<(), String> {
     };
     let store = Store::open(Store::default_root())?;
     let index = registry::load_registry_index(&domain, &store.root, refresh)?;
+    let mut json_items = Vec::new();
     for pkg_name in &packages {
         let resolved_name = if index.packages.contains_key(pkg_name) {
             pkg_name.clone()
@@ -106,6 +107,38 @@ pub fn run_info(installable: &str, refresh: bool) -> Result<(), String> {
         let meta = index
             .get_latest(&resolved_name)
             .ok_or_else(|| format!("package '{}' not found in {}", pkg_name, domain))?;
+        let closure = solver::resolve(&index, std::slice::from_ref(&meta.name));
+        if json {
+            let closure_json = match &closure {
+                Ok(g) => {
+                    let total_bytes: u64 = g.packages.iter().map(|p| p.size).sum();
+                    let gpu_pkgs =
+                        solver::detect_gpu_abi_packages(g.packages.iter().map(|p| &p.name));
+                    serde_json::json!({
+                        "package_count": g.packages.len(),
+                        "download_bytes": total_bytes,
+                        "gpu_abi_packages": gpu_pkgs,
+                    })
+                }
+                Err(e) => serde_json::json!({ "error": e }),
+            };
+            json_items.push(serde_json::json!({
+                "domain": domain.to_string(),
+                "name": meta.name,
+                "version": meta.version,
+                "arch": meta.arch,
+                "size": meta.size,
+                "installed_size": meta.installed_size,
+                "description": meta.description,
+                "depends": meta.depends,
+                "recommends": meta.recommends,
+                "provides": meta.provides,
+                "conflicts": meta.conflicts,
+                "checksum": meta.upstream_checksum,
+                "closure": closure_json,
+            }));
+            continue;
+        }
         println!("Package      : {} ({})", meta.name, domain);
         println!("Version      : {}", meta.version);
         println!("Architecture : {}", meta.arch);
@@ -131,7 +164,7 @@ pub fn run_info(installable: &str, refresh: bool) -> Result<(), String> {
         if !meta.upstream_checksum.is_empty() {
             println!("Checksum     : {}", meta.upstream_checksum);
         }
-        match solver::resolve(&index, std::slice::from_ref(&meta.name)) {
+        match closure {
             Ok(g) => {
                 let total_bytes: u64 = g.packages.iter().map(|p| p.size).sum();
                 println!(
@@ -149,6 +182,17 @@ pub fn run_info(installable: &str, refresh: bool) -> Result<(), String> {
             }
             Err(e) => println!("Closure      : ERROR ({})", e),
         }
+    }
+    if json {
+        let out = if json_items.len() == 1 {
+            json_items.remove(0)
+        } else {
+            serde_json::Value::Array(json_items)
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| format!("json serialize: {}", e))?
+        );
     }
     Ok(())
 }
