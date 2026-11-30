@@ -134,6 +134,27 @@ Other: `assert(cond, "message")` fails evaluation with the message when `cond` i
 Package-level builtins: `compose`, `isolate`, `shell`, `build`, `pkgbuild`, `home` (graft) and
 `system` (GraftOS). See the [README](../README.md) and the `examples/` directory for their fields.
 
+`home { files = { ... } }` maps paths under `$HOME` to their content. A string is written as is;
+a path literal is read relative to the `.graft` file when you run `graft home switch`. Each switch
+takes a snapshot, so after you edit a source you have to switch again. A directory source is
+linked one file at a time, so the target stays a real directory the program can still write to.
+A file you name explicitly wins over the same path inside a directory source. If a parent
+directory in `$HOME` is a symlink (Home Manager's `xdg.configFile.<dir>.source`), the symlink is
+moved to `<name>.graft-backup` and its target is not touched:
+
+```ml
+let default = home {
+  files = {
+    ".config/niri/config.kdl" = ./dotfiles/niri/config.kdl,
+    ".config/fcitx5" = ./dotfiles/fcitx5,
+    ".gitconfig" = """
+      [user]
+        name = jihoo
+    """,
+  },
+}
+```
+
 `pkgbuild { src = ./pkgbuilds/<name>, registry = arch }` is a `Build` that runs `makepkg` on a
 vendored recipe (`graft pkgbuild fetch aur:<name>` / `arch:<name>`). Its toolchain is
 `base-devel` plus the `.SRCINFO` `depends`/`makedepends` resolved from `registry` (Arch or

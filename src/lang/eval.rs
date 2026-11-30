@@ -274,10 +274,33 @@ pub struct HomeSpec {
     pub env: Option<EnvSpec>,
     pub packages: Vec<AppSpec>,
     pub builds: Vec<BuildSpec>,
-    pub files: BTreeMap<String, String>,
+    pub files: BTreeMap<String, HomeFile>,
     pub vars: BTreeMap<String, String>,
     /// Declarative desktop input method (e.g. `"fcitx5"`, `"ibus"`).
     pub input_method: Option<String>,
+}
+
+/// One entry of `home.files`: where a managed `$HOME` file's content comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeFile {
+    /// Inline content (a string, usually `"""..."""`).
+    Text(String),
+    /// A path literal (`./dotfiles/niri/config.kdl`), resolved against the directory of the
+    /// `.graft` file and read at `graft home switch`. A directory is linked file by file.
+    Source(String),
+}
+
+impl From<&str> for HomeFile {
+    fn from(s: &str) -> Self {
+        HomeFile::Text(s.to_string())
+    }
+}
+
+fn value_to_home_file(v: &Value) -> HomeFile {
+    match v {
+        Value::Path(p) => HomeFile::Source(p.clone()),
+        other => HomeFile::Text(value_to_plain_string(other)),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1876,7 +1899,7 @@ impl Evaluator {
                 }
                 if let Some(Value::Record(fr)) = map.get("files") {
                     for (k, v) in self.force_record_to_map(fr)? {
-                        home.files.insert(k, value_to_plain_string(&v));
+                        home.files.insert(k, value_to_home_file(&v));
                     }
                 }
                 if let Some(Value::Record(vr)) = map.get("vars") {
@@ -2540,7 +2563,7 @@ impl Evaluator {
                 let mut files = BTreeMap::new();
                 if let Some(Value::Record(fr)) = rec.get("files") {
                     for (k, v) in self.force_record_to_map(fr)? {
-                        files.insert(k, value_to_plain_string(&v));
+                        files.insert(k, value_to_home_file(&v));
                     }
                 }
                 let mut vars = BTreeMap::new();

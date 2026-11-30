@@ -1,5 +1,5 @@
 use crate::builder;
-use crate::lang::eval::{EnvSpec, HomeSpec};
+use crate::lang::eval::{EnvSpec, HomeFile, HomeSpec};
 use crate::registry::{self, solver};
 use crate::runtime;
 use crate::store::lockfile::{LockedEnv, Lockfile};
@@ -379,35 +379,45 @@ impl HomeManager {
             .map_err(|e| format!("write home env.sh: {}", e))?;
 
         // 5. Materialize declared files + auto-generated `environment.d/90-graft-home.conf`
-        let mut all_files = spec.files.clone();
-        all_files
-            .entry(".config/environment.d/90-graft-home.conf".to_string())
-            .or_insert(env_d);
+        let mut all_files = expand_home_files(&spec.files, base_dir)?;
+        let mut generated = vec![(
+            ".config/environment.d/90-graft-home.conf".to_string(),
+            env_d,
+        )];
         if any_host_shell {
             let exec_str = home_exec_bin.display().to_string();
-            all_files
-                .entry(".config/systemd/user/graft-hostd.socket".to_string())
-                .or_insert_with(|| runtime::sandbox::render_hostd_systemd_socket().to_string());
-            all_files
-                .entry(".config/systemd/user/graft-hostd.service".to_string())
-                .or_insert_with(|| runtime::sandbox::render_hostd_systemd_service(&exec_str));
-            all_files
-                .entry(".config/autostart/graft-hostd.desktop".to_string())
-                .or_insert_with(|| runtime::sandbox::render_hostd_xdg_autostart(&exec_str));
+            generated.push((
+                ".config/systemd/user/graft-hostd.socket".to_string(),
+                runtime::sandbox::render_hostd_systemd_socket().to_string(),
+            ));
+            generated.push((
+                ".config/systemd/user/graft-hostd.service".to_string(),
+                runtime::sandbox::render_hostd_systemd_service(&exec_str),
+            ));
+            generated.push((
+                ".config/autostart/graft-hostd.desktop".to_string(),
+                runtime::sandbox::render_hostd_xdg_autostart(&exec_str),
+            ));
+        }
+        for (rel, text) in generated {
+            all_files.entry(rel).or_insert(StagedFile {
+                content: text.into_bytes(),
+                executable: false,
+            });
         }
 
         let mut managed_files = BTreeMap::new();
-        for (rel_raw, content) in &all_files {
-            let rel = rel_raw.trim_start_matches('/').trim_start_matches("~/");
-            if rel.is_empty() || rel.contains("..") {
-                return Err(format!("invalid home file path '{}'", rel_raw));
-            }
+        for (rel, file) in &all_files {
             let staged = files_dir.join(rel);
             if let Some(parent) = staged.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("mkdir home file parent: {}", e))?;
             }
-            fs::write(&staged, content).map_err(|e| format!("write home file '{}': {}", rel, e))?;
-            managed_files.insert(rel.to_string(), sha256_hex(content.as_bytes()));
+            fs::write(&staged, &file.content)
+                .map_err(|e| format!("write home file '{}': {}", rel, e))?;
+            let mode = if file.executable { 0o755 } else { 0o644 };
+            fs::set_permissions(&staged, fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("chmod home file '{}': {}", rel, e))?;
+            managed_files.insert(rel.clone(), sha256_hex(&file.content));
         }
 
         let manifest = HomeManifest {
@@ -549,6 +559,7 @@ impl HomeManager {
         for rel in new_files.keys() {
             let src = gen_dir.join("files").join(rel);
             let dst = home_dir.join(rel);
+            unlink_symlinked_parents(home_dir, rel, &mut backed_up)?;
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
@@ -717,6 +728,144 @@ fn resolve_and_fetch_sandbox(
     })
 }
 
+/// Makes every directory between `home_dir` and `rel` a real directory.
+///
+/// Another tool (e.g. Home Manager's `xdg.configFile.<dir>.source`) may have made
+/// `~/.config/ghostty` a symlink into a dotfiles repo. Linking files through it would back up
+/// and replace files *inside that repo*, so the symlink itself is moved aside to
+/// `<name>.graft-backup` instead; its target is left untouched.
+fn unlink_symlinked_parents(
+    home_dir: &Path,
+    rel: &str,
+    backed_up: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let parents: Vec<&str> = rel.split('/').collect();
+    let mut cur = home_dir.to_path_buf();
+    for comp in &parents[..parents.len().saturating_sub(1)] {
+        cur.push(comp);
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return Ok(());
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let mut backup = cur.clone().into_os_string();
+        backup.push(".graft-backup");
+        let backup = PathBuf::from(backup);
+        if backup.symlink_metadata().is_ok() {
+            return Err(format!(
+                "{} is a symlink and {} already exists; move one of them away first",
+                cur.display(),
+                backup.display()
+            ));
+        }
+        fs::rename(&cur, &backup).map_err(|e| {
+            format!(
+                "back up symlinked dir {} -> {}: {}",
+                cur.display(),
+                backup.display(),
+                e
+            )
+        })?;
+        backed_up.push(backup);
+    }
+    Ok(())
+}
+
+/// A `$HOME` file ready to be written into a generation.
+struct StagedFile {
+    content: Vec<u8>,
+    executable: bool,
+}
+
+/// Normalizes a `home.files` key to a path relative to `$HOME`, rejecting escapes.
+fn normalize_home_rel(raw: &str) -> Result<String, String> {
+    let rel = raw.trim_start_matches('/').trim_start_matches("~/");
+    if rel.is_empty() || rel.split('/').any(|c| c == "..") {
+        return Err(format!("invalid home file path '{}'", raw));
+    }
+    Ok(rel.trim_end_matches('/').to_string())
+}
+
+/// Turns `home.files` into concrete file contents.
+///
+/// Path sources are resolved against `base_dir` (the directory of the `.graft` file) and read
+/// now, so a generation is a snapshot: later edits to the source need another `home switch`.
+/// A directory source expands to one entry per file inside it, which leaves the target
+/// directory itself a real directory that the program can still write its own files into.
+/// A file named explicitly wins over the same path reached through a directory source.
+fn expand_home_files(
+    files: &BTreeMap<String, HomeFile>,
+    base_dir: &Path,
+) -> Result<BTreeMap<String, StagedFile>, String> {
+    let mut from_dirs = BTreeMap::new();
+    let mut explicit = BTreeMap::new();
+    for (raw, file) in files {
+        let rel = normalize_home_rel(raw)?;
+        match file {
+            HomeFile::Text(text) => {
+                explicit.insert(
+                    rel,
+                    StagedFile {
+                        content: text.clone().into_bytes(),
+                        executable: false,
+                    },
+                );
+            }
+            HomeFile::Source(src) => {
+                let path = base_dir.join(src);
+                let meta = fs::metadata(&path).map_err(|e| {
+                    format!("home file '{}': source {}: {}", rel, path.display(), e)
+                })?;
+                if meta.is_dir() {
+                    collect_source_dir(&path, &rel, &mut from_dirs, 0)?;
+                } else {
+                    explicit.insert(rel, read_source_file(&path, &meta)?);
+                }
+            }
+        }
+    }
+    from_dirs.extend(explicit);
+    Ok(from_dirs)
+}
+
+fn read_source_file(path: &Path, meta: &fs::Metadata) -> Result<StagedFile, String> {
+    let content = fs::read(path).map_err(|e| format!("read {}: {}", path.display(), e))?;
+    Ok(StagedFile {
+        content,
+        executable: meta.permissions().mode() & 0o111 != 0,
+    })
+}
+
+fn collect_source_dir(
+    dir: &Path,
+    rel: &str,
+    out: &mut BTreeMap<String, StagedFile>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 32 {
+        return Err(format!(
+            "home file source {} nests too deeply (symlink loop?)",
+            dir.display()
+        ));
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("read dir {}: {}", dir.display(), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read dir {}: {}", dir.display(), e))?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let child_rel = format!("{}/{}", rel, name);
+        // Follow symlinks so a dotfile repo may link to shared files.
+        let meta = fs::metadata(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
+        if meta.is_dir() {
+            collect_source_dir(&path, &child_rel, out, depth + 1)?;
+        } else if meta.is_file() {
+            out.insert(child_rel, read_source_file(&path, &meta)?);
+        }
+    }
+    Ok(())
+}
+
 fn link_bin_dir(
     src_bin_dir: &Path,
     dst_bin_dir: &Path,
@@ -812,6 +961,110 @@ mod tests {
         hm.collect_live_roots(&mut pkgs, &mut envs, &mut builds);
         let gc = store.gc(&pkgs, &envs, &builds, true).unwrap();
         assert_eq!(gc.removed_packages, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_home_files_from_paths_and_dirs() {
+        let base = std::env::temp_dir().join(format!("graft-home-src-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let store_dir = base.join("store");
+        let fake_home = base.join("userhome");
+        let cfg_dir = base.join("cfg");
+        let dots = cfg_dir.join("dotfiles");
+        fs::create_dir_all(dots.join("ghostty/themes")).unwrap();
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::write(dots.join("niri.kdl"), "layout {}\n").unwrap();
+        fs::write(dots.join("ghostty/config"), "font-size = 12\n").unwrap();
+        fs::write(dots.join("ghostty/themes/dusk"), "background = 000000\n").unwrap();
+        fs::write(dots.join("hook.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(dots.join("hook.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        // A Home Manager style directory symlink into a "dotfiles repo" that must stay untouched
+        let foreign = base.join("foreign-repo/ghostty");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join("config"), "font-size = 99\n").unwrap();
+        fs::create_dir_all(fake_home.join(".config")).unwrap();
+        symlink(&foreign, fake_home.join(".config/ghostty")).unwrap();
+
+        let store = Store::open(store_dir).unwrap();
+        let hm = HomeManager::open(&store).unwrap();
+        let spec = HomeSpec {
+            username: "jihoo".into(),
+            home_dir: fake_home.display().to_string(),
+            env: None,
+            packages: vec![],
+            builds: vec![],
+            files: BTreeMap::from([
+                (
+                    ".config/niri/config.kdl".into(),
+                    HomeFile::Source("./dotfiles/niri.kdl".into()),
+                ),
+                (
+                    ".config/ghostty".into(),
+                    HomeFile::Source("./dotfiles/ghostty".into()),
+                ),
+                // An explicit entry overrides the same file reached through a directory
+                (
+                    ".config/ghostty/themes/dusk".into(),
+                    "background = 111111\n".into(),
+                ),
+                (
+                    ".local/bin/hook".into(),
+                    HomeFile::Source("./dotfiles/hook.sh".into()),
+                ),
+            ]),
+            vars: BTreeMap::new(),
+            input_method: None,
+        };
+
+        let r = hm.switch(&spec, &store, &cfg_dir, false).unwrap();
+        let read = |p: &str| fs::read_to_string(fake_home.join(p)).unwrap();
+        assert_eq!(read(".config/niri/config.kdl"), "layout {}\n");
+        assert_eq!(read(".config/ghostty/config"), "font-size = 12\n");
+        assert_eq!(read(".config/ghostty/themes/dusk"), "background = 111111\n");
+        assert!(r
+            .manifest
+            .managed_files
+            .contains_key(".config/ghostty/config"));
+        assert!(!r.manifest.managed_files.contains_key(".config/ghostty"));
+        let hook = fs::metadata(fake_home.join(".local/bin/hook")).unwrap();
+        assert_ne!(hook.permissions().mode() & 0o111, 0);
+
+        // The symlinked dir was moved aside; the repo it pointed at is unchanged
+        assert!(!fs::symlink_metadata(fake_home.join(".config/ghostty"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(
+            fs::symlink_metadata(fake_home.join(".config/ghostty.graft-backup"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(foreign.join("config")).unwrap(),
+            "font-size = 99\n"
+        );
+        assert_eq!(fs::read_dir(&foreign).unwrap().count(), 1);
+
+        // Generations snapshot the source: editing it changes nothing until the next switch
+        fs::write(dots.join("niri.kdl"), "layout { gaps 8; }\n").unwrap();
+        assert_eq!(read(".config/niri/config.kdl"), "layout {}\n");
+        hm.switch(&spec, &store, &cfg_dir, false).unwrap();
+        assert_eq!(read(".config/niri/config.kdl"), "layout { gaps 8; }\n");
+
+        // Missing sources and escaping keys are errors, not silently written text
+        let mut missing = spec.clone();
+        missing
+            .files
+            .insert(".foo".into(), HomeFile::Source("./nope".into()));
+        let err = hm.switch(&missing, &store, &cfg_dir, true).unwrap_err();
+        assert!(err.contains("nope"), "{}", err);
+        let mut escape = spec.clone();
+        escape.files.insert("../evil".into(), "x".into());
+        assert!(hm.switch(&escape, &store, &cfg_dir, true).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

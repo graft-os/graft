@@ -873,7 +873,7 @@ oniguruma
                 assert_eq!(h.username, "jihoo");
                 assert_eq!(h.packages.len(), 1);
                 assert_eq!(h.builds.len(), 1);
-                assert_eq!(h.files[".gitconfig"], "[user]\n\tname = jihoo\n");
+                assert_eq!(h.files[".gitconfig"], "[user]\n\tname = jihoo\n".into());
                 assert_eq!(h.vars["EDITOR"], "nvim");
             }
             other => panic!("expected Home, got {:?}", other),
