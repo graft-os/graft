@@ -142,7 +142,9 @@ pub fn sandbox_extra_packages(
                     "fcitx5-frontend-qt5",
                 ]),
                 "fedora" => extra.extend(["fcitx5-gtk", "fcitx5-qt"]),
-                "opensuse" => extra.extend(["fcitx5-gtk3", "fcitx5-gtk4", "fcitx5-qt"]),
+                "opensuse" => {
+                    extra.extend(["fcitx5-gtk3", "fcitx5-gtk4", "fcitx5-qt5", "fcitx5-qt6"])
+                }
                 "void" => extra.extend(["fcitx5-gtk", "fcitx5-gtk+3", "fcitx5-qt"]),
                 _ => {}
             }
@@ -152,7 +154,7 @@ pub fn sandbox_extra_packages(
                 "debian" | "ubuntu" => extra.extend(["ibus-gtk3", "ibus-gtk4"]),
                 "fedora" => extra.extend(["ibus-gtk3", "ibus-gtk4"]),
                 "opensuse" => extra.extend(["ibus-gtk3", "ibus-gtk4"]),
-                "void" => extra.extend(["ibus-gtk3", "ibus-gtk4"]),
+                "void" => extra.extend(["ibus-gtk+3", "ibus-gtk4"]),
                 _ => {}
             }
         }
@@ -928,5 +930,14 @@ mod tests {
         let deb_pkgs = sandbox_extra_packages("debian", &no_gpu, Some("fcitx5"));
         assert!(!deb_pkgs.contains(&"libgl1-mesa-dri"));
         assert!(deb_pkgs.contains(&"fcitx5-frontend-gtk4"));
+
+        // Names checked against the live openSUSE Tumbleweed and Void `current` indices: a
+        // misspelled name is silently skipped, so the frontend would just be missing.
+        let suse = sandbox_extra_packages("opensuse", &no_gpu, Some("fcitx5"));
+        assert!(suse.contains(&"fcitx5-qt5") && suse.contains(&"fcitx5-qt6"));
+        assert!(!suse.contains(&"fcitx5-qt"));
+        let void_ibus = sandbox_extra_packages("void", &no_gpu, Some("ibus"));
+        assert!(void_ibus.contains(&"ibus-gtk+3"));
+        assert!(!void_ibus.contains(&"ibus-gtk3"));
     }
 }
