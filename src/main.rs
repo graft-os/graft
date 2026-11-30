@@ -795,7 +795,6 @@ oniguruma
 
             let base = system {
                 hostname = "nixos",
-                init = "systemd",
                 timezone = "Asia/Seoul",
                 locale = {
                     default = "en_US.UTF-8",
@@ -825,15 +824,12 @@ oniguruma
                         groups = ["wheel", "networkmanager"],
                     },
                 },
-                enable_units = ["NetworkManager.service"],
-                user_units = ["pipewire.service"],
             }
 
             let merged = base & {
                 extra_packages = debian.{ vim, git },
                 builds = [ myTool ],
                 apps = [ isolate arch.ghostty ],
-                enable_units = ["gdm.service"],
             }
 
             let myHome = home {
@@ -856,7 +852,6 @@ oniguruma
 
         match eval.bindings.get("merged") {
             Some(Value::System(s)) => {
-                assert_eq!(s.init, "systemd");
                 assert_eq!(s.timezone.as_deref(), Some("Asia/Seoul"));
                 assert_eq!(s.locale.as_ref().unwrap().default, "en_US.UTF-8");
                 assert_eq!(s.locale.as_ref().unwrap().extra["LC_TIME"], "ko_KR.UTF-8");
@@ -869,11 +864,6 @@ oniguruma
                 assert_eq!(s.filesystems.len(), 2);
                 assert_eq!(s.swap, vec!["/dev/disk/by-uuid/3333"]);
                 assert_eq!(s.users["jihoo"].uid, Some(1000));
-                assert_eq!(
-                    s.enable_units,
-                    vec!["NetworkManager.service", "gdm.service"]
-                );
-                assert_eq!(s.user_units, vec!["pipewire.service"]);
             }
             other => panic!("expected System, got {:?}", other),
         }

@@ -246,7 +246,6 @@ pub struct KernelModulesSpec {
 #[derive(Debug, Clone)]
 pub struct SystemSpec {
     pub hostname: String,
-    pub init: String, // "posix" | "graft-init" | "systemd"
     pub timezone: Option<String>,
     pub locale: Option<LocaleSpec>,
     pub bootloader: Option<BootloaderSpec>,
@@ -262,8 +261,6 @@ pub struct SystemSpec {
     pub files: BTreeMap<String, String>,
     pub vars: BTreeMap<String, String>,
     pub services: BTreeMap<String, ServiceSpec>,
-    pub enable_units: Vec<String>,
-    pub user_units: Vec<String>,
     /// Declarative desktop input method (e.g. `"fcitx5"`, `"ibus"`), used to augment
     /// sandboxed GUI closures with matching domain IM frontends.
     pub input_method: Option<String>,
@@ -480,9 +477,8 @@ impl fmt::Display for Value {
             Value::Build(b) => write!(f, "Build {{ name = \"{}\", run = cmd \"{}\" }}", b.name, b.run.rendered),
             Value::System(s) => write!(
                 f,
-                "System {{ hostname = \"{}\", init = \"{}\", base = {}, apps = {} isolated, builds = {}, users = {}, services = {}, files = {} }}",
+                "System {{ hostname = \"{}\", base = {}, apps = {} isolated, builds = {}, users = {}, services = {}, files = {} }}",
                 s.hostname,
-                s.init,
                 Value::Env(s.base.clone()),
                 s.apps.len(),
                 s.builds.len(),
@@ -596,7 +592,6 @@ impl Value {
             Value::System(s) => Ok(json!({
                 "type": "System",
                 "hostname": s.hostname,
-                "init": s.init,
                 "base": {
                     "domain": s.base.domain.to_string(),
                     "packages": s.base.packages.iter().map(|p| &p.name).collect::<Vec<_>>(),
@@ -1711,11 +1706,9 @@ impl Evaluator {
             }
             (BinaryOp::Merge, Value::System(mut sys), Value::Record(rec)) => {
                 let map = self.force_record_to_map(&rec)?;
+                check_system_keys(map.keys(), span)?;
                 if let Some(v) = map.get("hostname") {
                     sys.hostname = value_to_plain_string(v);
-                }
-                if let Some(v) = map.get("init") {
-                    sys.init = value_to_plain_string(v);
                 }
                 if let Some(v) = map.get("timezone") {
                     sys.timezone = Some(value_to_plain_string(v));
@@ -1836,22 +1829,6 @@ impl Evaluator {
                             let prev = sys.services.get(&svc_name).cloned();
                             let merged = parse_service_spec(&svc_name, &fields, prev.as_ref());
                             sys.services.insert(svc_name, merged);
-                        }
-                    }
-                }
-                if let Some(Value::List(units)) = map.get("enable_units") {
-                    for u in units {
-                        let s = value_to_plain_string(u);
-                        if !sys.enable_units.contains(&s) {
-                            sys.enable_units.push(s);
-                        }
-                    }
-                }
-                if let Some(Value::List(units)) = map.get("user_units") {
-                    for u in units {
-                        let s = value_to_plain_string(u);
-                        if !sys.user_units.contains(&s) {
-                            sys.user_units.push(s);
                         }
                     }
                 }
@@ -2310,14 +2287,11 @@ impl Evaluator {
                         ))
                     }
                 };
+                check_system_keys(rec.keys(), span)?;
                 let hostname = rec
                     .get("hostname")
                     .map(value_to_plain_string)
                     .unwrap_or_else(|| "graftos".to_string());
-                let init = rec
-                    .get("init")
-                    .map(value_to_plain_string)
-                    .unwrap_or_else(|| "posix".to_string());
                 let timezone = rec.get("timezone").map(value_to_plain_string);
                 let locale = match rec.get("locale") {
                     Some(Value::Record(lr)) => {
@@ -2474,22 +2448,9 @@ impl Evaluator {
                         }
                     }
                 }
-                let mut enable_units = Vec::new();
-                if let Some(Value::List(items)) = rec.get("enable_units") {
-                    for it in items {
-                        enable_units.push(value_to_plain_string(it));
-                    }
-                }
-                let mut user_units = Vec::new();
-                if let Some(Value::List(items)) = rec.get("user_units") {
-                    for it in items {
-                        user_units.push(value_to_plain_string(it));
-                    }
-                }
                 let input_method = rec.get("input_method").map(value_to_plain_string);
                 Ok(Value::System(SystemSpec {
                     hostname,
-                    init,
                     timezone,
                     locale,
                     bootloader,
@@ -2505,8 +2466,6 @@ impl Evaluator {
                     files,
                     vars,
                     services,
-                    enable_units,
-                    user_units,
                     input_method,
                 }))
             }
@@ -3126,6 +3085,57 @@ impl Evaluator {
     }
 }
 
+/// Keys a `system { ... }` record may set (anything else is a typo or a removed key).
+const SYSTEM_KEYS: &[&str] = &[
+    "hostname",
+    "timezone",
+    "locale",
+    "bootloader",
+    "kernel_modules",
+    "kernel",
+    "firmware",
+    "base",
+    "extra_packages",
+    "apps",
+    "builds",
+    "filesystems",
+    "swap",
+    "users",
+    "files",
+    "vars",
+    "services",
+    "input_method",
+];
+
+/// Rejects unknown `system` keys, explaining the ones GraftOS removed with systemd.
+fn check_system_keys<'a>(
+    keys: impl Iterator<Item = &'a String>,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    for key in keys {
+        if SYSTEM_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let hint = match key.as_str() {
+            "init" => " (GraftOS always boots graft-init: remove the key)".to_string(),
+            "enable_units" | "user_units" => {
+                " (GraftOS has no systemd: declare `services` instead)".to_string()
+            }
+            _ => SYSTEM_KEYS
+                .iter()
+                .find(|k| crate::lang::span::edit_distance(k, key) <= 2)
+                .map(|k| format!(" (did you mean `{}`?)", k))
+                .unwrap_or_default(),
+        };
+        return Err(Diagnostic::new(
+            DiagnosticKind::EvalError,
+            format!("unknown system key `{}`{}", key, hint),
+            span,
+        ));
+    }
+    Ok(())
+}
+
 fn parse_service_spec(
     name: &str,
     fields: &BTreeMap<String, Value>,
@@ -3424,6 +3434,42 @@ fn insert_nested_expr(map: &mut BTreeMap<String, Expr>, path: &[String], value: 
 mod tests {
     use super::*;
     use crate::lang::{check_and_eval, check_only};
+
+    #[test]
+    fn system_rejects_unknown_and_removed_keys() {
+        let base = r#"import alpine from registry.alpine { release = "3.21", arch = "x86_64" }
+"#;
+        let err = |body: &str| {
+            check_and_eval(&format!("{}{}", base, body))
+                .unwrap_err()
+                .message
+        };
+        let m = err(r#"let s = system { base = compose alpine.{ busybox }, init = "systemd" }"#);
+        assert!(
+            m.contains("unknown system key `init`") && m.contains("graft-init"),
+            "{}",
+            m
+        );
+        let m =
+            err(r#"let s = system { base = compose alpine.{ busybox }, enable_units = ["a"] }"#);
+        assert!(
+            m.contains("`enable_units`") && m.contains("declare `services`"),
+            "{}",
+            m
+        );
+        // also through `&` merges, with a typo suggestion
+        let m = err(r#"let s = system { base = compose alpine.{ busybox } } & { hostnmae = "x" }"#);
+        assert!(
+            m.contains("unknown system key `hostnmae`") && m.contains("did you mean `hostname`"),
+            "{}",
+            m
+        );
+        assert!(check_and_eval(&format!(
+            "{}let s = system {{ base = compose alpine.{{ busybox }}, hostname = \"ok\" }}",
+            base
+        ))
+        .is_ok());
+    }
 
     #[test]
     fn cyclic_self_reference_returns_clean_error() {

@@ -495,10 +495,10 @@ pub fn parse_xbps_index_plist(
                                         cur_pkg.provides.push(norm);
                                     }
                                 }
-                                "shlib-provides" => {
-                                    if !val.is_empty() && !cur_pkg.provides.contains(&val) {
-                                        cur_pkg.provides.push(val);
-                                    }
+                                "shlib-provides"
+                                    if !val.is_empty() && !cur_pkg.provides.contains(&val) =>
+                                {
+                                    cur_pkg.provides.push(val);
                                 }
                                 "conflicts" => {
                                     let norm = normalize_xbps_spec(&val);
