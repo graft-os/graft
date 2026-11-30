@@ -185,11 +185,8 @@ fn elf_interpreter(path: &Path) -> Option<String> {
 fn is_musl_rootfs(rootfs: &Path) -> bool {
     let has_musl = fs::read_dir(rootfs.join("lib"))
         .map(|rd| {
-            rd.flatten().any(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("ld-musl-")
-            })
+            rd.flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("ld-musl-"))
         })
         .unwrap_or(false);
     let has_glibc = [
@@ -211,7 +208,6 @@ fn is_musl_rootfs(rootfs: &Path) -> bool {
     });
     has_musl && !has_glibc
 }
-
 
 /// Where host NVIDIA userspace libraries are exposed inside a sandbox (on the tmpfs root, so the
 /// sandbox's own `/usr/lib` stays an untouched read-only bind of the domain rootfs).
@@ -387,7 +383,10 @@ fn add_nvidia_injects(injects: &mut Vec<Inject>, rootfs: &Path) -> bool {
     }
 
     for (src_dir, dst_dir) in [
-        ("/run/opengl-driver/share/glvnd/egl_vendor.d", "/etc/glvnd/egl_vendor.d"),
+        (
+            "/run/opengl-driver/share/glvnd/egl_vendor.d",
+            "/etc/glvnd/egl_vendor.d",
+        ),
         ("/usr/share/glvnd/egl_vendor.d", "/etc/glvnd/egl_vendor.d"),
         ("/run/opengl-driver/share/vulkan/icd.d", "/etc/vulkan/icd.d"),
         ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"),
@@ -395,7 +394,10 @@ fn add_nvidia_injects(injects: &mut Vec<Inject>, rootfs: &Path) -> bool {
             "/run/opengl-driver/share/egl/egl_external_platform.d",
             "/etc/egl/egl_external_platform.d",
         ),
-        ("/usr/share/egl/egl_external_platform.d", "/etc/egl/egl_external_platform.d"),
+        (
+            "/usr/share/egl/egl_external_platform.d",
+            "/etc/egl/egl_external_platform.d",
+        ),
     ] {
         let Ok(rd) = fs::read_dir(src_dir) else {
             continue;
@@ -526,7 +528,10 @@ fn add_host_font_injects(injects: &mut Vec<Inject>, scratch_dir: &Path) {
 /// Exposes `graft-exec` inside `/run/host/graft-exec/` so a sandboxed terminal with
 /// `host_shell = true` can invoke `--host` regardless of whether `graft-exec` was built
 /// statically or dynamically against a different host libc.
-fn add_host_bridge_injects(injects: &mut Vec<Inject>, scratch_dir: &Path) -> Result<String, String> {
+fn add_host_bridge_injects(
+    injects: &mut Vec<Inject>,
+    scratch_dir: &Path,
+) -> Result<String, String> {
     let self_exe = std::env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(|e| format!("resolve graft-exec path: {}", e))?;
@@ -604,7 +609,13 @@ fn add_host_bridge_injects(injects: &mut Vec<Inject>, scratch_dir: &Path) -> Res
         lib_mounts.join(":")
     );
     let wrapper = write_scratch_file(scratch_dir, "run-graft-exec", &script, 0o755)?;
-    add_inject(injects, wrapper, "/run/host/graft-exec/run", BindKind::Ro, false);
+    add_inject(
+        injects,
+        wrapper,
+        "/run/host/graft-exec/run",
+        BindKind::Ro,
+        false,
+    );
     Ok("/run/host/graft-exec/run".to_string())
 }
 
@@ -615,8 +626,21 @@ fn cwd_is_bindable(cwd: &str) -> bool {
         return false;
     }
     ![
-        "/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/boot", "/dev",
-        "/proc", "/sys", "/nix", "/graft", "/opt/graft",
+        "/usr",
+        "/etc",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/libx32",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/nix",
+        "/graft",
+        "/opt/graft",
     ]
     .iter()
     .any(|sys| is_same_or_under(cwd, sys))
@@ -638,8 +662,7 @@ pub fn splice_host_shell_args(
 
     // Do not inject shell flags when user invokes a meta/action subcommand (`+version`, `--help`, etc.)
     if let Some(first) = user_args.first() {
-        if first.starts_with('+')
-            || matches!(first.as_str(), "-h" | "--help" | "-V" | "--version")
+        if first.starts_with('+') || matches!(first.as_str(), "-h" | "--help" | "-V" | "--version")
         {
             return user_args.to_vec();
         }
@@ -691,7 +714,14 @@ pub fn build_bwrap_args(
     let mut injects: Vec<Inject> = Vec::new();
 
     // Devices (PID and network namespaces intentionally shared with the host)
-    for dev in ["/dev/dri", "/dev/shm", "/dev/snd", "/dev/input", "/dev/kfd", "/dev/video0"] {
+    for dev in [
+        "/dev/dri",
+        "/dev/shm",
+        "/dev/snd",
+        "/dev/input",
+        "/dev/kfd",
+        "/dev/video0",
+    ] {
         add_inject(&mut injects, dev, dev, BindKind::Dev, true);
     }
     add_inject(&mut injects, "/sys", "/sys", BindKind::Ro, true);
@@ -716,13 +746,26 @@ pub fn build_bwrap_args(
 
     // User home, working directory, and read-only Graft shim stores (so CLI shims work inside
     // sandboxed editors/IDEs like VS Code while preserving $PATH)
-    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty() && h != "/");
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty() && h != "/");
     if let Some(ref h) = home {
         add_inject(&mut injects, h.clone(), h, BindKind::Rw, true);
         let dot_graft = format!("{}/.graft", h.trim_end_matches('/'));
-        add_inject(&mut injects, dot_graft.clone(), &dot_graft, BindKind::Ro, true);
+        add_inject(
+            &mut injects,
+            dot_graft.clone(),
+            &dot_graft,
+            BindKind::Ro,
+            true,
+        );
     }
-    for store_dir in ["/graft/apps", "/graft/bin", "/opt/graft/apps", "/opt/graft/bin"] {
+    for store_dir in [
+        "/graft/apps",
+        "/graft/bin",
+        "/opt/graft/apps",
+        "/opt/graft/bin",
+    ] {
         add_inject(&mut injects, store_dir, store_dir, BindKind::Ro, true);
     }
     for extra_ro in &spec.extra_ro_binds {
@@ -762,7 +805,12 @@ pub fn build_bwrap_args(
     };
 
     // Canonical FHS: the domain rootfs mirrored at `/` on bwrap's tmpfs root (zero env injection)
-    let mut args: Vec<OsString> = vec!["--dev".into(), "/dev".into(), "--proc".into(), "/proc".into()];
+    let mut args: Vec<OsString> = vec![
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+    ];
     let injected: Vec<String> = injects.iter().map(|i| i.dst.clone()).collect();
     mirror_rootfs(rootfs, "", &injected, &mut args);
 
@@ -929,9 +977,12 @@ mod tests {
             extra_ro_binds: vec![],
             extra_binds: vec![],
         };
-        let args = build_bwrap_args(&spec, &rootfs, &scratch, &["https://example.com".into()])
-            .unwrap();
-        let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().to_string()).collect();
+        let args =
+            build_bwrap_args(&spec, &rootfs, &scratch, &["https://example.com".into()]).unwrap();
+        let args: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
         let joined = args.join(" ");
         let has = |triple: &[&str]| args.windows(triple.len()).any(|w| w == triple);
         let r = |p: &str| rootfs.join(p).display().to_string();
@@ -942,19 +993,41 @@ mod tests {
         assert!(has(&["--symlink", "usr/lib", "/lib"]), "{}", joined);
         // `/etc` is split so whitelisted host files can be mounted even if the rootfs lacks them
         assert!(has(&["--dir", "/etc"]), "{}", joined);
-        assert!(has(&["--ro-bind", &r("etc/os-release"), "/etc/os-release"]), "{}", joined);
+        assert!(
+            has(&["--ro-bind", &r("etc/os-release"), "/etc/os-release"]),
+            "{}",
+            joined
+        );
         if Path::new("/etc/resolv.conf").exists() {
-            assert!(has(&["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf"]), "{}", joined);
+            assert!(
+                has(&["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf"]),
+                "{}",
+                joined
+            );
         }
         if Path::new("/dev/dri").exists() {
             assert!(has(&["--dev-bind", "/dev/dri", "/dev/dri"]), "{}", joined);
         }
-        assert!(!has(&["--ro-bind", "/etc", "/etc"]), "must not wholesale bind /etc");
-        assert!(!joined.contains("--unshare-pid"), "must share PID namespace with host");
+        assert!(
+            !has(&["--ro-bind", "/etc", "/etc"]),
+            "must not wholesale bind /etc"
+        );
+        assert!(
+            !joined.contains("--unshare-pid"),
+            "must share PID namespace with host"
+        );
         if !Path::new("/proc/driver/nvidia/version").exists() {
-            assert!(!joined.contains("--setenv"), "must inject zero env vars: {}", joined);
+            assert!(
+                !joined.contains("--setenv"),
+                "must inject zero env vars: {}",
+                joined
+            );
         }
-        assert!(joined.ends_with("-- /usr/bin/firefox https://example.com"), "{}", joined);
+        assert!(
+            joined.ends_with("-- /usr/bin/firefox https://example.com"),
+            "{}",
+            joined
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -971,18 +1044,33 @@ mod tests {
         mirror_rootfs(
             &rootfs,
             "",
-            &["/etc/ssl/certs/ca-certificates.crt".to_string(), "/home/u".to_string()],
+            &[
+                "/etc/ssl/certs/ca-certificates.crt".to_string(),
+                "/home/u".to_string(),
+            ],
             &mut args,
         );
-        let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().to_string()).collect();
+        let args: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
         let r = |p: &str| rootfs.join(p).display().to_string();
         let expected: Vec<String> = [
-            "--dir", "/etc",
-            "--dir", "/etc/ssl",
-            "--dir", "/etc/ssl/certs",
-            "--ro-bind", &r("etc/ssl/openssl.cnf"), "/etc/ssl/openssl.cnf",
-            "--ro-bind", &r("etc/xdg"), "/etc/xdg",
-            "--ro-bind", &r("usr"), "/usr",
+            "--dir",
+            "/etc",
+            "--dir",
+            "/etc/ssl",
+            "--dir",
+            "/etc/ssl/certs",
+            "--ro-bind",
+            &r("etc/ssl/openssl.cnf"),
+            "/etc/ssl/openssl.cnf",
+            "--ro-bind",
+            &r("etc/xdg"),
+            "/etc/xdg",
+            "--ro-bind",
+            &r("usr"),
+            "/usr",
         ]
         .iter()
         .map(|s| s.to_string())

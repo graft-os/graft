@@ -166,7 +166,11 @@ pub fn cmd_home(action: HomeAction) -> Result<ExitCode, String> {
             let res = hm.switch_with_lock(&spec, &store, base_dir, lock_opt.as_ref(), dry_run)?;
             println!(
                 "{} Home Generation #{} ({})",
-                if res.dry_run { "DRY-RUN" } else { "SWITCHED ->" },
+                if res.dry_run {
+                    "DRY-RUN"
+                } else {
+                    "SWITCHED ->"
+                },
                 res.manifest.generation,
                 res.manifest.username
             );
@@ -316,8 +320,7 @@ pub fn cmd_store(action: Option<StoreAction>, json: bool) -> Result<ExitCode, St
             for p in rep.corrupted_builds.iter().take(20) {
                 println!("    ! {}", p.display());
             }
-            let any_corrupt =
-                !rep.corrupted_objects.is_empty() || !rep.corrupted_builds.is_empty();
+            let any_corrupt = !rep.corrupted_objects.is_empty() || !rep.corrupted_builds.is_empty();
             if rep.repaired {
                 println!("  Removed packages  : {}", rep.removed_packages);
                 println!("  Removed envs      : {}", rep.removed_envs);
@@ -564,7 +567,10 @@ pub fn install_installable(
                             .cloned()
                             .ok_or("no toolchain environment found in graft.lock")?
                     } else {
-                        let tc = spec.toolchain.as_ref().ok_or("build.toolchain is required")?;
+                        let tc = spec
+                            .toolchain
+                            .as_ref()
+                            .ok_or("build.toolchain is required")?;
                         resolve_and_fetch_env(tc, store, refresh)?
                     };
                     let (tc_hash, tc_rootfs) =
@@ -668,9 +674,16 @@ pub fn install_installable(
                             );
                             return Ok(());
                         }
-                        let sdir = store.root.join("envs").join(&act_hash).join("profile-shims");
-                        let spec_dir =
-                            store.root.join("envs").join(&act_hash).join("profile-specs");
+                        let sdir = store
+                            .root
+                            .join("envs")
+                            .join(&act_hash)
+                            .join("profile-shims");
+                        let spec_dir = store
+                            .root
+                            .join("envs")
+                            .join(&act_hash)
+                            .join("profile-specs");
                         runtime::sandbox::write_sandbox_shims(
                             &sdir,
                             &spec_dir,

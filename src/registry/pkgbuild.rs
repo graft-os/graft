@@ -58,7 +58,11 @@ pub fn parse_srcinfo(text: &str, carch: &str) -> Result<SrcInfo, String> {
         let (k, v) = (k.trim(), v.trim());
         let key = match k.strip_suffix(&format!("_{}", carch)) {
             Some(base) => base,
-            None if k.contains('_') && ["depends_", "makedepends_", "checkdepends_"].iter().any(|p| k.starts_with(p)) => {
+            None if k.contains('_')
+                && ["depends_", "makedepends_", "checkdepends_"]
+                    .iter()
+                    .any(|p| k.starts_with(p)) =>
+            {
                 // Dependencies for a different architecture.
                 continue;
             }
@@ -102,9 +106,9 @@ pub enum RecipeSource {
 
 impl RecipeSource {
     pub fn parse(spec: &str) -> Result<Self, String> {
-        let (kind, name) = spec.split_once(':').ok_or_else(|| {
-            format!("expected `aur:<name>` or `arch:<name>`, got '{}'", spec)
-        })?;
+        let (kind, name) = spec
+            .split_once(':')
+            .ok_or_else(|| format!("expected `aur:<name>` or `arch:<name>`, got '{}'", spec))?;
         if name.is_empty()
             || !name
                 .chars()
@@ -115,7 +119,10 @@ impl RecipeSource {
         match kind {
             "aur" => Ok(Self::Aur(name.to_string())),
             "arch" => Ok(Self::Arch(name.to_string())),
-            other => Err(format!("unknown recipe source '{}' (use aur:<name> or arch:<name>)", other)),
+            other => Err(format!(
+                "unknown recipe source '{}' (use aur:<name> or arch:<name>)",
+                other
+            )),
         }
     }
 
@@ -129,8 +136,14 @@ impl RecipeSource {
     pub fn snapshot_url(&self, rev: Option<&str>) -> String {
         match self {
             Self::Aur(n) => match rev {
-                Some(r) => format!("https://aur.archlinux.org/cgit/aur.git/snapshot/aur-{}.tar.gz", r),
-                None => format!("https://aur.archlinux.org/cgit/aur.git/snapshot/{}.tar.gz", n),
+                Some(r) => format!(
+                    "https://aur.archlinux.org/cgit/aur.git/snapshot/aur-{}.tar.gz",
+                    r
+                ),
+                None => format!(
+                    "https://aur.archlinux.org/cgit/aur.git/snapshot/{}.tar.gz",
+                    n
+                ),
             },
             Self::Arch(n) => {
                 let r = rev.unwrap_or("main");
@@ -257,7 +270,10 @@ fn unpack_snapshot(tar_bytes: &[u8], dest: &Path) -> Result<(), String> {
     let mut ar = tar::Archive::new(Cursor::new(tar_bytes));
     for entry in ar.entries().map_err(|e| format!("tar: {}", e))? {
         let mut entry = entry.map_err(|e| format!("tar entry: {}", e))?;
-        let path = entry.path().map_err(|e| format!("tar path: {}", e))?.into_owned();
+        let path = entry
+            .path()
+            .map_err(|e| format!("tar path: {}", e))?
+            .into_owned();
         let mut comps = path.components();
         comps.next(); // top-level directory
         let rel: PathBuf = comps.collect();
@@ -265,7 +281,10 @@ fn unpack_snapshot(tar_bytes: &[u8], dest: &Path) -> Result<(), String> {
             continue;
         }
         if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
-            return Err(format!("refusing unsafe path '{}' in snapshot", path.display()));
+            return Err(format!(
+                "refusing unsafe path '{}' in snapshot",
+                path.display()
+            ));
         }
         let out = dest.join(&rel);
         match entry.header().entry_type() {
@@ -277,7 +296,9 @@ fn unpack_snapshot(tar_bytes: &[u8], dest: &Path) -> Result<(), String> {
                     fs::create_dir_all(p).map_err(|e| format!("mkdir {}: {}", p.display(), e))?;
                 }
                 let mut buf = Vec::new();
-                entry.read_to_end(&mut buf).map_err(|e| format!("read {}: {}", rel.display(), e))?;
+                entry
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("read {}: {}", rel.display(), e))?;
                 fs::write(&out, buf).map_err(|e| format!("write {}: {}", out.display(), e))?;
             }
             // GitLab archives carry a pax global header; symlinks/devices are not expected in recipes.
@@ -391,14 +412,19 @@ pkgname = yay-bin
 
     #[test]
     fn recipe_sources_and_urls() {
-        assert_eq!(RecipeSource::parse("aur:yay-bin").unwrap(), RecipeSource::Aur("yay-bin".into()));
+        assert_eq!(
+            RecipeSource::parse("aur:yay-bin").unwrap(),
+            RecipeSource::Aur("yay-bin".into())
+        );
         assert!(RecipeSource::parse("yay").is_err());
         assert!(RecipeSource::parse("aur:../x").is_err());
         assert_eq!(
             RecipeSource::Arch("libstdc++".into()).snapshot_url(None),
             "https://gitlab.archlinux.org/archlinux/packaging/packages/libstdcplusplus/-/archive/main/libstdcplusplus-main.tar.gz"
         );
-        assert!(RecipeSource::Aur("yay".into()).snapshot_url(None).ends_with("/snapshot/yay.tar.gz"));
+        assert!(RecipeSource::Aur("yay".into())
+            .snapshot_url(None)
+            .ends_with("/snapshot/yay.tar.gz"));
     }
 
     #[test]
@@ -408,7 +434,8 @@ pkgname = yay-bin
         h.set_size(5);
         h.set_mode(0o644);
         h.set_entry_type(tar::EntryType::Regular);
-        b.append_data(&mut h, "yay-bin/PKGBUILD", &b"hello"[..]).unwrap();
+        b.append_data(&mut h, "yay-bin/PKGBUILD", &b"hello"[..])
+            .unwrap();
         let bytes = b.into_inner().unwrap();
         let dir = std::env::temp_dir().join(format!("graft-pkgbuild-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

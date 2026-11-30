@@ -120,7 +120,11 @@ impl AppSpec {
         h.update(b"\n");
         if let AppMode::Sandbox(opts) = &self.mode {
             h.update(if opts.gpu { b"gpu=1\n" } else { b"gpu=0\n" });
-            h.update(if opts.host_shell { b"hs=1\n" } else { b"hs=0\n" });
+            h.update(if opts.host_shell {
+                b"hs=1\n"
+            } else {
+                b"hs=0\n"
+            });
             for a in &opts.host_shell_args {
                 h.update(b"hsa=");
                 h.update(a.as_bytes());
@@ -404,7 +408,10 @@ fn record_from_values(values: BTreeMap<String, Value>) -> Value {
         closure_env.insert(var, v);
     }
     Value::Record(OpenRecord {
-        layers: vec![RecordLayer { fields, closure_env }],
+        layers: vec![RecordLayer {
+            fields,
+            closure_env,
+        }],
     })
 }
 
@@ -811,7 +818,11 @@ impl Evaluator {
             _ => return Err(err("pkgbuild expects a record".into())),
         };
         for k in rec.keys() {
-            if !["src", "registry", "extra", "exclude", "check", "main", "vars"].contains(&k.as_str()) {
+            if ![
+                "src", "registry", "extra", "exclude", "check", "main", "vars",
+            ]
+            .contains(&k.as_str())
+            {
                 return Err(err(format!(
                     "pkgbuild: unknown field `{}` (allowed: src, registry, extra, exclude, check, main, vars)",
                     k
@@ -820,17 +831,26 @@ impl Evaluator {
         }
         let src = match rec.get("src") {
             Some(Value::Path(p)) | Some(Value::Str(p)) => p.clone(),
-            _ => return Err(err("pkgbuild.src must be the path of a recipe directory (e.g. ./pkgbuilds/yay-bin)".into())),
+            _ => return Err(err(
+                "pkgbuild.src must be the path of a recipe directory (e.g. ./pkgbuilds/yay-bin)"
+                    .into(),
+            )),
         };
         let domain = match rec.get("registry") {
-            Some(Value::Registry(d)) if matches!(d.provider.as_str(), "arch" | "cachyos") => d.clone(),
+            Some(Value::Registry(d)) if matches!(d.provider.as_str(), "arch" | "cachyos") => {
+                d.clone()
+            }
             Some(Value::Registry(d)) => {
                 return Err(err(format!(
                     "pkgbuild.registry must be an Arch-family registry (arch or cachyos), got {}",
                     d
                 )))
             }
-            _ => return Err(err("pkgbuild.registry is required (e.g. `registry = arch`)".into())),
+            _ => {
+                return Err(err(
+                    "pkgbuild.registry is required (e.g. `registry = arch`)".into(),
+                ))
+            }
         };
         let check = matches!(rec.get("check"), Some(Value::Bool(true)));
         let dir = resolve_import_path(self.base_dir.as_deref(), &src);
@@ -838,7 +858,9 @@ impl Evaluator {
         let mut exclude: Vec<String> = Vec::new();
         if let Some(v) = rec.get("exclude") {
             let Value::List(items) = v else {
-                return Err(err("pkgbuild.exclude must be a list of package names".into()));
+                return Err(err(
+                    "pkgbuild.exclude must be a list of package names".into()
+                ));
             };
             for it in items {
                 exclude.push(value_to_plain_string(it));
@@ -874,12 +896,22 @@ impl Evaluator {
                 for it in items {
                     match it {
                         Value::Pkg(p) => v.push(p.clone()),
-                        other => return Err(err(format!("pkgbuild.extra items must be Pkg, got {}", other))),
+                        other => {
+                            return Err(err(format!(
+                                "pkgbuild.extra items must be Pkg, got {}",
+                                other
+                            )))
+                        }
                     }
                 }
                 v
             }
-            Some(other) => return Err(err(format!("pkgbuild.extra must be Env or List<Pkg>, got {}", other))),
+            Some(other) => {
+                return Err(err(format!(
+                    "pkgbuild.extra must be Env or List<Pkg>, got {}",
+                    other
+                )))
+            }
         };
         for p in extra {
             if p.domain != domain {
@@ -927,7 +959,10 @@ impl Evaluator {
     ) -> Result<Vec<RepoSource>, Diagnostic> {
         let err = |msg: String| Diagnostic::new(DiagnosticKind::EvalError, msg, span);
         let Value::List(items) = val else {
-            return Err(err(format!("registry.{}: `repos` must be a list of records", provider)));
+            return Err(err(format!(
+                "registry.{}: `repos` must be a list of records",
+                provider
+            )));
         };
         let apt = matches!(provider, "debian" | "ubuntu");
         let pacman = matches!(provider, "arch" | "cachyos");
@@ -940,7 +975,10 @@ impl Evaluator {
         let mut out: Vec<RepoSource> = Vec::new();
         for item in items {
             let Value::Record(r) = item else {
-                return Err(err(format!("registry.{}: every `repos` entry must be a record", provider)));
+                return Err(err(format!(
+                    "registry.{}: every `repos` entry must be a record",
+                    provider
+                )));
             };
             let fields = self.force_record_to_map(r)?;
             for k in fields.keys() {
@@ -982,11 +1020,21 @@ impl Evaluator {
                 )));
             }
             if out.iter().any(|r| r.name == name) {
-                return Err(err(format!("registry.{}: duplicate repo name '{}'", provider, name)));
+                return Err(err(format!(
+                    "registry.{}: duplicate repo name '{}'",
+                    provider, name
+                )));
             }
-            let url = get_str("url")?
-                .ok_or_else(|| err(format!("registry.{}: repo '{}' needs a `url`", provider, name)))?;
-            if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("file://")) {
+            let url = get_str("url")?.ok_or_else(|| {
+                err(format!(
+                    "registry.{}: repo '{}' needs a `url`",
+                    provider, name
+                ))
+            })?;
+            if !(url.starts_with("https://")
+                || url.starts_with("http://")
+                || url.starts_with("file://"))
+            {
                 return Err(err(format!(
                     "registry.{}: repo '{}' url must start with https://, http:// or file:// (got '{}')",
                     provider, name, url
@@ -1047,7 +1095,10 @@ impl Evaluator {
         Ok(out)
     }
 
-    pub fn force_record_to_map(&self, rec: &OpenRecord) -> Result<BTreeMap<String, Value>, Diagnostic> {
+    pub fn force_record_to_map(
+        &self,
+        rec: &OpenRecord,
+    ) -> Result<BTreeMap<String, Value>, Diagnostic> {
         let mut keys = Vec::new();
         for layer in &rec.layers {
             for k in layer.fields.keys() {
@@ -1236,15 +1287,17 @@ impl Evaluator {
                         expr.span,
                     )
                 }),
-            ExprKind::SuperRef => super_rec
-                .map(|r| Value::Record((**r).clone()))
-                .ok_or_else(|| {
-                    Diagnostic::new(
-                        DiagnosticKind::EvalError,
-                        "'super' is not available (no base record layer)",
-                        expr.span,
-                    )
-                }),
+            ExprKind::SuperRef => {
+                super_rec
+                    .map(|r| Value::Record((**r).clone()))
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            "'super' is not available (no base record layer)",
+                            expr.span,
+                        )
+                    })
+            }
             ExprKind::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for it in items {
@@ -1388,10 +1441,15 @@ impl Evaluator {
             ExprKind::Unary { op, expr: inner } => {
                 let v = self.eval_expr(inner, env, self_rec, super_rec)?;
                 match (op, v) {
-                    (UnaryOp::Neg, Value::Int(n)) => n
-                        .checked_neg()
-                        .map(Value::Int)
-                        .ok_or_else(|| Diagnostic::new(DiagnosticKind::EvalError, "integer overflow in negation", expr.span)),
+                    (UnaryOp::Neg, Value::Int(n)) => {
+                        n.checked_neg().map(Value::Int).ok_or_else(|| {
+                            Diagnostic::new(
+                                DiagnosticKind::EvalError,
+                                "integer overflow in negation",
+                                expr.span,
+                            )
+                        })
+                    }
                     (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
                     _ => Err(Diagnostic::new(
                         DiagnosticKind::EvalError,
@@ -1404,7 +1462,12 @@ impl Evaluator {
                 op: BinaryOp::Pipe,
                 left,
                 right,
-            } => self.eval_expr(&Expr::pipe_call(left, right, expr.span), env, self_rec, super_rec),
+            } => self.eval_expr(
+                &Expr::pipe_call(left, right, expr.span),
+                env,
+                self_rec,
+                super_rec,
+            ),
             ExprKind::Binary { op, left, right } => {
                 // Short-circuit booleans
                 if *op == BinaryOp::And {
@@ -1455,18 +1518,33 @@ impl Evaluator {
         span: Span,
     ) -> Result<Value, Diagnostic> {
         match (op, left, right) {
-            (BinaryOp::Add, Value::Int(a), Value::Int(b)) => a
-                .checked_add(b)
-                .map(Value::Int)
-                .ok_or_else(|| Diagnostic::new(DiagnosticKind::EvalError, "integer overflow in addition", span)),
-            (BinaryOp::Sub, Value::Int(a), Value::Int(b)) => a
-                .checked_sub(b)
-                .map(Value::Int)
-                .ok_or_else(|| Diagnostic::new(DiagnosticKind::EvalError, "integer overflow in subtraction", span)),
-            (BinaryOp::Mul, Value::Int(a), Value::Int(b)) => a
-                .checked_mul(b)
-                .map(Value::Int)
-                .ok_or_else(|| Diagnostic::new(DiagnosticKind::EvalError, "integer overflow in multiplication", span)),
+            (BinaryOp::Add, Value::Int(a), Value::Int(b)) => {
+                a.checked_add(b).map(Value::Int).ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "integer overflow in addition",
+                        span,
+                    )
+                })
+            }
+            (BinaryOp::Sub, Value::Int(a), Value::Int(b)) => {
+                a.checked_sub(b).map(Value::Int).ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "integer overflow in subtraction",
+                        span,
+                    )
+                })
+            }
+            (BinaryOp::Mul, Value::Int(a), Value::Int(b)) => {
+                a.checked_mul(b).map(Value::Int).ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "integer overflow in multiplication",
+                        span,
+                    )
+                })
+            }
             (BinaryOp::Div, Value::Int(a), Value::Int(b)) => {
                 if b == 0 {
                     Err(Diagnostic::new(
@@ -1476,16 +1554,28 @@ impl Evaluator {
                     ))
                 } else {
                     a.checked_div(b).map(Value::Int).ok_or_else(|| {
-                        Diagnostic::new(DiagnosticKind::EvalError, "integer overflow in division", span)
+                        Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            "integer overflow in division",
+                            span,
+                        )
                     })
                 }
             }
             (BinaryOp::Mod, Value::Int(a), Value::Int(b)) => {
                 if b == 0 {
-                    Err(Diagnostic::new(DiagnosticKind::EvalError, "modulo by zero", span))
+                    Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        "modulo by zero",
+                        span,
+                    ))
                 } else {
                     a.checked_rem_euclid(b).map(Value::Int).ok_or_else(|| {
-                        Diagnostic::new(DiagnosticKind::EvalError, "integer overflow in modulo", span)
+                        Diagnostic::new(
+                            DiagnosticKind::EvalError,
+                            "integer overflow in modulo",
+                            span,
+                        )
                     })
                 }
             }
@@ -1493,7 +1583,10 @@ impl Evaluator {
                 if a.len() + b.len() > MAX_STRING_BYTES {
                     return Err(Diagnostic::new(
                         DiagnosticKind::EvalError,
-                        format!("string concatenation exceeds {} MiB", MAX_STRING_BYTES >> 20),
+                        format!(
+                            "string concatenation exceeds {} MiB",
+                            MAX_STRING_BYTES >> 20
+                        ),
                         span,
                     ));
                 }
@@ -1713,8 +1806,10 @@ impl Evaluator {
                         if let Value::Record(urec) = uval {
                             let fields = self.force_record_to_map(&urec)?;
                             let prev = sys.users.get(&uname).cloned();
-                            sys.users
-                                .insert(uname.clone(), parse_user_spec(&uname, &fields, prev.as_ref()));
+                            sys.users.insert(
+                                uname.clone(),
+                                parse_user_spec(&uname, &fields, prev.as_ref()),
+                            );
                         }
                     }
                 }
@@ -1932,58 +2027,59 @@ impl Evaluator {
                 )),
             },
             "sandbox" => {
-                let parse_opts = |rec: &BTreeMap<String, Value>| -> Result<SandboxOptions, Diagnostic> {
-                    let mut opts = SandboxOptions::default();
-                    if let Some(v) = rec.get("gpu") {
-                        match v {
-                            Value::Bool(b) => opts.gpu = *b,
-                            other => {
-                                return Err(Diagnostic::new(
-                                    DiagnosticKind::EvalError,
-                                    format!("sandbox.gpu must be Bool, got {}", other),
-                                    span,
-                                ))
+                let parse_opts =
+                    |rec: &BTreeMap<String, Value>| -> Result<SandboxOptions, Diagnostic> {
+                        let mut opts = SandboxOptions::default();
+                        if let Some(v) = rec.get("gpu") {
+                            match v {
+                                Value::Bool(b) => opts.gpu = *b,
+                                other => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::EvalError,
+                                        format!("sandbox.gpu must be Bool, got {}", other),
+                                        span,
+                                    ))
+                                }
                             }
                         }
-                    }
-                    if let Some(v) = rec.get("host_shell") {
-                        match v {
-                            Value::Bool(b) => opts.host_shell = *b,
-                            other => {
-                                return Err(Diagnostic::new(
-                                    DiagnosticKind::EvalError,
-                                    format!("sandbox.host_shell must be Bool, got {}", other),
-                                    span,
-                                ))
+                        if let Some(v) = rec.get("host_shell") {
+                            match v {
+                                Value::Bool(b) => opts.host_shell = *b,
+                                other => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::EvalError,
+                                        format!("sandbox.host_shell must be Bool, got {}", other),
+                                        span,
+                                    ))
+                                }
                             }
                         }
-                    }
-                    if let Some(v) = rec.get("host_shell_args") {
-                        match v {
-                            Value::List(items) => {
-                                opts.host_shell_args =
-                                    items.iter().map(value_to_plain_string).collect();
-                            }
-                            other => {
-                                return Err(Diagnostic::new(
-                                    DiagnosticKind::EvalError,
-                                    format!(
-                                        "sandbox.host_shell_args must be List<String>, got {}",
-                                        other
-                                    ),
-                                    span,
-                                ))
+                        if let Some(v) = rec.get("host_shell_args") {
+                            match v {
+                                Value::List(items) => {
+                                    opts.host_shell_args =
+                                        items.iter().map(value_to_plain_string).collect();
+                                }
+                                other => {
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::EvalError,
+                                        format!(
+                                            "sandbox.host_shell_args must be List<String>, got {}",
+                                            other
+                                        ),
+                                        span,
+                                    ))
+                                }
                             }
                         }
-                    }
-                    if opts.host_shell && opts.host_shell_args.is_empty() {
-                        // Default POSIX-style `-e {}` when user opts into `host_shell = true`
-                        // without specifying custom flags; terminal presets override via
-                        // `host_shell_args` (e.g. `["--command={}"]` for ghostty).
-                        opts.host_shell_args = vec!["-e".to_string(), "{}".to_string()];
-                    }
-                    Ok(opts)
-                };
+                        if opts.host_shell && opts.host_shell_args.is_empty() {
+                            // Default POSIX-style `-e {}` when user opts into `host_shell = true`
+                            // without specifying custom flags; terminal presets override via
+                            // `host_shell_args` (e.g. `["--command={}"]` for ghostty).
+                            opts.host_shell_args = vec!["-e".to_string(), "{}".to_string()];
+                        }
+                        Ok(opts)
+                    };
                 let mut iter = args.into_iter();
                 let first = iter.next();
                 let second = iter.next();
@@ -2603,7 +2699,8 @@ impl Evaluator {
                         ));
                     };
                     let mut entry = self.force_record_to_map(&rec)?;
-                    let (Some(Value::Str(name)), Some(value)) = (entry.remove("name"), entry.remove("value"))
+                    let (Some(Value::Str(name)), Some(value)) =
+                        (entry.remove("name"), entry.remove("value"))
                     else {
                         return Err(Diagnostic::new(
                             DiagnosticKind::EvalError,
@@ -2714,8 +2811,7 @@ impl Evaluator {
                 let mut it = args.into_iter();
                 match (it.next(), it.next()) {
                     (Some(Value::Str(sep)), Some(Value::List(items))) => {
-                        let parts: Vec<String> =
-                            items.iter().map(value_to_plain_string).collect();
+                        let parts: Vec<String> = items.iter().map(value_to_plain_string).collect();
                         Ok(Value::Str(parts.join(&sep)))
                     }
                     _ => Err(Diagnostic::new(
@@ -2777,9 +2873,7 @@ impl Evaluator {
                     let map = self.force_record_to_map(&rec)?;
                     Ok(Value::List(map.into_keys().map(Value::Str).collect()))
                 }
-                Some(Value::Module(m)) => {
-                    Ok(Value::List(m.into_keys().map(Value::Str).collect()))
-                }
+                Some(Value::Module(m)) => Ok(Value::List(m.into_keys().map(Value::Str).collect())),
                 Some(other) => Err(Diagnostic::new(
                     DiagnosticKind::EvalError,
                     format!("keys expects a Record, got {}", other),
@@ -2861,7 +2955,11 @@ impl Evaluator {
                     other => {
                         return Err(Diagnostic::new(
                             DiagnosticKind::EvalError,
-                            format!("{} expects a String field name, got {:?}", name, other.map(|v| v.to_string())),
+                            format!(
+                                "{} expects a String field name, got {:?}",
+                                name,
+                                other.map(|v| v.to_string())
+                            ),
                             span,
                         ))
                     }
@@ -3121,11 +3219,8 @@ fn parse_user_spec(
         .or_else(|| fields.get("initialPassword"))
         .map(value_to_plain_string)
         .or_else(|| base.and_then(|b| b.initial_password.clone()));
-    let password_hash = password_hash.or_else(|| {
-        fields
-            .get("hashedPassword")
-            .map(value_to_plain_string)
-    });
+    let password_hash =
+        password_hash.or_else(|| fields.get("hashedPassword").map(value_to_plain_string));
     let is_normal_user = match fields
         .get("is_normal_user")
         .or_else(|| fields.get("isNormalUser"))
@@ -3294,12 +3389,7 @@ fn value_to_plain_string(v: &Value) -> String {
     }
 }
 
-fn insert_nested_expr(
-    map: &mut BTreeMap<String, Expr>,
-    path: &[String],
-    value: Expr,
-    span: Span,
-) {
+fn insert_nested_expr(map: &mut BTreeMap<String, Expr>, path: &[String], value: Expr, span: Span) {
     if path.is_empty() {
         return;
     }
@@ -3403,7 +3493,11 @@ mod tests {
             let bad = compose debian.{ bash } & compose arch.{ jq }
         "#;
         let err = check_only(bad_src).unwrap_err();
-        assert!(err.message.contains("ABI domain mismatch"), "{}", err.message);
+        assert!(
+            err.message.contains("ABI domain mismatch"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
@@ -3421,8 +3515,14 @@ mod tests {
             let hasSub = contains("debian-trixie", "trixie")
         "#;
         let (_, out) = check_and_eval(src).unwrap();
-        assert!(matches!(out.bindings.get("hasFour"), Some(Value::Bool(true))));
-        assert!(matches!(out.bindings.get("hasSub"), Some(Value::Bool(true))));
+        assert!(matches!(
+            out.bindings.get("hasFour"),
+            Some(Value::Bool(true))
+        ));
+        assert!(matches!(
+            out.bindings.get("hasSub"),
+            Some(Value::Bool(true))
+        ));
         match out.bindings.get("big") {
             Some(Value::List(xs)) => assert_eq!(xs.len(), 3),
             other => panic!("expected 3-item list, got {:?}", other),
@@ -3486,7 +3586,10 @@ mod tests {
             let ok = assert(len(dedup) == 3, "expected 3 unique tools")
         "#;
         let (_, out) = check_and_eval(src).expect("builtins should eval");
-        assert_eq!(out.bindings["ks"].to_json().unwrap(), serde_json::json!(["a", "b"]));
+        assert_eq!(
+            out.bindings["ks"].to_json().unwrap(),
+            serde_json::json!(["a", "b"])
+        );
         assert_eq!(
             out.bindings["dedup"].to_json().unwrap(),
             serde_json::json!(["jq", "curl", "git"])
@@ -3495,10 +3598,17 @@ mod tests {
             out.bindings["flat"].to_json().unwrap(),
             serde_json::json!([1, 2, 3, 4, 5])
         );
-        assert_eq!(out.bindings["ok"].to_json().unwrap(), serde_json::json!(true));
+        assert_eq!(
+            out.bindings["ok"].to_json().unwrap(),
+            serde_json::json!(true)
+        );
 
         let fail = check_and_eval("let x = assert(false, \"boom\")").unwrap_err();
-        assert!(fail.message.contains("assertion failed: boom"), "{}", fail.message);
+        assert!(
+            fail.message.contains("assertion failed: boom"),
+            "{}",
+            fail.message
+        );
     }
 
     #[test]
@@ -3527,7 +3637,9 @@ mod tests {
         assert_eq!(types["big"].to_string(), "Bool");
 
         // `x |> f(a)` hashes exactly like `f(a, x)`.
-        let p = crate::lang::parser::Parser::parse_source("let a = xs |> map(f)\nlet b = map(f, xs)").unwrap();
+        let p =
+            crate::lang::parser::Parser::parse_source("let a = xs |> map(f)\nlet b = map(f, xs)")
+                .unwrap();
         let hashes: Vec<String> = p
             .items
             .iter()
@@ -3539,9 +3651,17 @@ mod tests {
         assert_eq!(hashes[0], hashes[1]);
 
         let err = check_only(r#"let bad = [1] |> map(\x -> x ++ "s")"#).unwrap_err();
-        assert!(err.message.contains("cannot concatenate"), "{}", err.message);
+        assert!(
+            err.message.contains("cannot concatenate"),
+            "{}",
+            err.message
+        );
         let err = check_only(r#"let bad = [1] |> any(\x -> x + 1)"#).unwrap_err();
-        assert!(err.message.contains("any predicate must return Bool"), "{}", err.message);
+        assert!(
+            err.message.contains("any predicate must return Bool"),
+            "{}",
+            err.message
+        );
         let err = check_and_eval("let z = 1 % 0").unwrap_err();
         assert!(err.message.contains("modulo by zero"), "{}", err.message);
     }
@@ -3561,17 +3681,37 @@ mod tests {
         let (types, out) = check_and_eval(src).expect("should eval");
         let j = |k: &str| out.bindings[k].to_json().unwrap();
         assert_eq!(j("names"), serde_json::json!(["tty1", "tty2"]));
-        assert_eq!(j("labels"), serde_json::json!({ "http": "http:80", "https": "https:443" }));
+        assert_eq!(
+            j("labels"),
+            serde_json::json!({ "http": "http:80", "https": "https:443" })
+        );
         assert_eq!(j("r"), serde_json::json!("always"));
-        assert_eq!(types["labels"].to_string(), "{ http: String, https: String }");
+        assert_eq!(
+            types["labels"].to_string(),
+            "{ http: String, https: String }"
+        );
 
-        let dup = check_and_eval(r#"let d = fromEntries([{ name = "a", value = 1 }, { name = "a", value = 2 }])"#)
-            .unwrap_err();
-        assert!(dup.message.contains("duplicate name 'a'"), "{}", dup.message);
+        let dup = check_and_eval(
+            r#"let d = fromEntries([{ name = "a", value = 1 }, { name = "a", value = 2 }])"#,
+        )
+        .unwrap_err();
+        assert!(
+            dup.message.contains("duplicate name 'a'"),
+            "{}",
+            dup.message
+        );
         let bad = check_only(r#"let d = fromEntries([{ key = "a", value = 1 }])"#).unwrap_err();
-        assert!(bad.message.contains("fromEntries expects"), "{}", bad.message);
+        assert!(
+            bad.message.contains("fromEntries expects"),
+            "{}",
+            bad.message
+        );
         let bad = check_only(r#"let d = mapValues(\k, v -> v ++ "x", { a = 1 })"#).unwrap_err();
-        assert!(bad.message.contains("cannot concatenate"), "{}", bad.message);
+        assert!(
+            bad.message.contains("cannot concatenate"),
+            "{}",
+            bad.message
+        );
     }
 
     #[test]
@@ -3588,13 +3728,22 @@ mod tests {
         "#;
         let (_, out) = check_and_eval(src).expect("should eval");
         let j = |k: &str| out.bindings[k].to_json().unwrap();
-        assert_eq!(j("r"), serde_json::json!(2), "closure keeps the x it captured");
+        assert_eq!(
+            j("r"),
+            serde_json::json!(2),
+            "closure keeps the x it captured"
+        );
         assert_eq!(j("shadow"), serde_json::json!(101));
         assert_eq!(j("n"), serde_json::json!(10000));
         assert_eq!(j("deep"), serde_json::json!(1249975000));
 
-        let err = check_and_eval(r#"let s = foldl(\acc, x -> acc ++ acc, "ab", range(0, 40))"#).unwrap_err();
-        assert!(err.message.contains("string concatenation exceeds"), "{}", err.message);
+        let err = check_and_eval(r#"let s = foldl(\acc, x -> acc ++ acc, "ab", range(0, 40))"#)
+            .unwrap_err();
+        assert!(
+            err.message.contains("string concatenation exceeds"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
@@ -3609,9 +3758,15 @@ mod tests {
         "#;
         let (types, out) = check_and_eval(src).expect("sandbox forms should typecheck and eval");
         assert_eq!(types["apps"].to_string(), "List<App>");
-        let Value::App(cli) = &out.bindings["cli"] else { panic!("expected App") };
-        let Value::App(gui) = &out.bindings["gui"] else { panic!("expected App") };
-        let Value::App(term) = &out.bindings["term"] else { panic!("expected App") };
+        let Value::App(cli) = &out.bindings["cli"] else {
+            panic!("expected App")
+        };
+        let Value::App(gui) = &out.bindings["gui"] else {
+            panic!("expected App")
+        };
+        let Value::App(term) = &out.bindings["term"] else {
+            panic!("expected App")
+        };
         assert!(!cli.is_sandbox());
         assert!(gui.is_sandbox());
         assert!(term.is_sandbox());
@@ -3626,8 +3781,12 @@ mod tests {
             let b = sandbox arch.firefox
         "#;
         let (_, out2) = check_and_eval(src2).unwrap();
-        let Value::App(a) = &out2.bindings["a"] else { panic!() };
-        let Value::App(b) = &out2.bindings["b"] else { panic!() };
+        let Value::App(a) = &out2.bindings["a"] else {
+            panic!()
+        };
+        let Value::App(b) = &out2.bindings["b"] else {
+            panic!()
+        };
         assert_ne!(a.canonical_hash(), b.canonical_hash());
 
         let bad_shell = r#"
@@ -3636,6 +3795,10 @@ mod tests {
         "#;
         let err = check_and_eval(bad_shell).unwrap_err();
         assert_eq!(err.kind, DiagnosticKind::ValidationError);
-        assert!(err.message.contains("shell.tools cannot contain sandbox"), "{}", err.message);
+        assert!(
+            err.message.contains("shell.tools cannot contain sandbox"),
+            "{}",
+            err.message
+        );
     }
 }

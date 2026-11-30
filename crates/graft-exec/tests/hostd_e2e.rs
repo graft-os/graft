@@ -49,16 +49,27 @@ fn hostd_transfers_fds_translates_env_and_propagates_exit_code() {
         .output()
         .expect("run graft-exec --host");
 
-    assert_eq!(out.status.code(), Some(42), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(42),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("TERM=xterm-ghostty\n"), "{}", stdout);
     assert!(
-        stdout.contains(&format!("TI={}/usr/share/terminfo:", sandbox_root.display())),
+        stdout.contains(&format!(
+            "TI={}/usr/share/terminfo:",
+            sandbox_root.display()
+        )),
         "{}",
         stdout
     );
     assert!(
-        stdout.contains(&format!("GR={}/usr/share/ghostty\n", sandbox_root.display())),
+        stdout.contains(&format!(
+            "GR={}/usr/share/ghostty\n",
+            sandbox_root.display()
+        )),
         "{}",
         stdout
     );
@@ -100,7 +111,10 @@ fn hostd_transfers_fds_translates_env_and_propagates_exit_code() {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    assert!(saw_hup, "closing host client must send SIGHUP to host shell process group");
+    assert!(
+        saw_hup,
+        "closing host client must send SIGHUP to host shell process group"
+    );
 
     let _ = daemon.kill();
     let _ = daemon.wait();
@@ -156,10 +170,16 @@ fn host_shell_gets_the_pty_as_controlling_terminal() {
         assert_eq!(pty::unlockpt(m), 0);
         let mut buf = [0 as std::ffi::c_char; 128];
         assert_eq!(pty::ptsname_r(m, buf.as_mut_ptr(), buf.len()), 0);
-        let name = std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().to_string();
+        let name = std::ffi::CStr::from_ptr(buf.as_ptr())
+            .to_string_lossy()
+            .to_string();
         (fs::File::from_raw_fd(m), name)
     };
-    let slave = fs::OpenOptions::new().read(true).write(true).open(&slave_path).unwrap();
+    let slave = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&slave_path)
+        .unwrap();
 
     let mut cmd = Command::new(exe);
     cmd.args([
@@ -200,7 +220,9 @@ fn host_shell_gets_the_pty_as_controlling_terminal() {
         }
         let _ = tx.send(String::from_utf8_lossy(&out).to_string());
     });
-    let output = rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| "<timeout>".into());
+    let output = rx
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| "<timeout>".into());
     let mut status = None;
     for _ in 0..200 {
         if let Some(s) = client.try_wait().unwrap() {
@@ -216,6 +238,10 @@ fn host_shell_gets_the_pty_as_controlling_terminal() {
     let _ = daemon.wait();
     let _ = fs::remove_dir_all(&base);
 
-    assert!(output.contains("CTTY_OK"), "host shell has no controlling tty: {:?}", output);
+    assert!(
+        output.contains("CTTY_OK"),
+        "host shell has no controlling tty: {:?}",
+        output
+    );
     assert_eq!(status.and_then(|s| s.code()), Some(7));
 }

@@ -230,14 +230,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             program,
             args,
         } => {
-            let status = runtime::exec_in_rootfs(
-                &rootfs,
-                &program,
-                &args,
-                &BTreeMap::new(),
-                None,
-                None,
-            )?;
+            let status =
+                runtime::exec_in_rootfs(&rootfs, &program, &args, &BTreeMap::new(), None, None)?;
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
     }
@@ -246,7 +240,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{default_shell_pkg_for, parse_installable, parse_registry_spec, InstallableRef};
+    use crate::cli::{
+        default_shell_pkg_for, parse_installable, parse_registry_spec, InstallableRef,
+    };
     use crate::commands::create_out_link;
     use crate::commands::exec::resolve_build_binary;
     use crate::commands::resolve::lockfile_matches_value;
@@ -495,7 +491,11 @@ Description: Pattern scanning and text processing language
             repos: Default::default(),
         };
         let mut idx = registry::RegistryIndex::new(domain);
-        registry::debian::parse_debian_packages(fake_deb, "https://deb.debian.org/debian", &mut idx);
+        registry::debian::parse_debian_packages(
+            fake_deb,
+            "https://deb.debian.org/debian",
+            &mut idx,
+        );
 
         let graph = solver::resolve(&idx, &["mawk".to_string()]).expect("should resolve mawk");
         let names: Vec<&str> = graph.packages.iter().map(|p| p.name.as_str()).collect();
@@ -533,8 +533,11 @@ x86_64
 glibc
 oniguruma
 ";
-        let pkg = registry::arch::parse_arch_desc(desc, "https://geo.mirror.pkgbuild.com/extra/os/x86_64")
-            .expect("should parse arch desc");
+        let pkg = registry::arch::parse_arch_desc(
+            desc,
+            "https://geo.mirror.pkgbuild.com/extra/os/x86_64",
+        )
+        .expect("should parse arch desc");
         assert_eq!(pkg.name, "jq");
         assert_eq!(pkg.version, "1.7.1-2");
         assert_eq!(pkg.depends, vec!["glibc", "oniguruma"]);
@@ -866,7 +869,10 @@ oniguruma
                 assert_eq!(s.filesystems.len(), 2);
                 assert_eq!(s.swap, vec!["/dev/disk/by-uuid/3333"]);
                 assert_eq!(s.users["jihoo"].uid, Some(1000));
-                assert_eq!(s.enable_units, vec!["NetworkManager.service", "gdm.service"]);
+                assert_eq!(
+                    s.enable_units,
+                    vec!["NetworkManager.service", "gdm.service"]
+                );
                 assert_eq!(s.user_units, vec!["pipewire.service"]);
             }
             other => panic!("expected System, got {:?}", other),
@@ -1003,27 +1009,31 @@ oniguruma
         fs::create_dir_all(&t2).unwrap();
         let link = ol_dir.join("result");
         create_out_link(&link, &t1).unwrap();
-        assert_eq!(fs::read_link(&link).unwrap(), fs::canonicalize(&t1).unwrap());
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            fs::canonicalize(&t1).unwrap()
+        );
         create_out_link(&link, &t2).unwrap();
-        assert_eq!(fs::read_link(&link).unwrap(), fs::canonicalize(&t2).unwrap());
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            fs::canonicalize(&t2).unwrap()
+        );
         let plain = ol_dir.join("plain-file");
         fs::write(&plain, b"keep").unwrap();
         assert!(create_out_link(&plain, &t1).is_err());
         let _ = fs::remove_dir_all(&ol_dir);
-        assert!(
-            Cli::try_parse_from([
-                "graft",
-                "develop",
-                "graft.graft",
-                "-e",
-                "FOO=bar",
-                "--env",
-                "BAZ=1=2",
-                "-c",
-                "env"
-            ])
-            .is_ok()
-        );
+        assert!(Cli::try_parse_from([
+            "graft",
+            "develop",
+            "graft.graft",
+            "-e",
+            "FOO=bar",
+            "--env",
+            "BAZ=1=2",
+            "-c",
+            "env"
+        ])
+        .is_ok());
         assert_eq!(
             parse_env_overrides(&["FOO=bar".into(), "A=b=c".into()]).unwrap(),
             vec![("FOO".into(), "bar".into()), ("A".into(), "b=c".into())]

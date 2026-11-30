@@ -135,7 +135,8 @@ pub fn run_develop(
                     .collect(),
             };
             let locked_env = resolve_and_fetch_env(&env_spec, &store, refresh)?;
-            let (_, rootfs) = store.materialize_fhs_env(&locked_env.domain, &locked_env.packages)?;
+            let (_, rootfs) =
+                store.materialize_fhs_env(&locked_env.domain, &locked_env.packages)?;
 
             let label = format!("{}#{}", domain.provider, packages.join(","));
             let mut vars = BTreeMap::new();
@@ -326,7 +327,8 @@ pub fn run_installable(
                     .collect(),
             };
             let locked_env = resolve_and_fetch_env(&env_spec, &store, refresh)?;
-            let (_, rootfs) = store.materialize_fhs_env(&locked_env.domain, &locked_env.packages)?;
+            let (_, rootfs) =
+                store.materialize_fhs_env(&locked_env.domain, &locked_env.packages)?;
             let bin_name = resolve_run_binary(
                 &store,
                 &locked_env,
@@ -341,14 +343,8 @@ pub fn run_installable(
                 bin_name,
                 active_backend.label()
             );
-            let status = runtime::exec_in_rootfs(
-                &rootfs,
-                &bin_name,
-                args,
-                &cli_vars,
-                None,
-                force_backend,
-            )?;
+            let status =
+                runtime::exec_in_rootfs(&rootfs, &bin_name, args, &cli_vars, None, force_backend)?;
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
         InstallableRef::File { path, target } => {
@@ -504,13 +500,8 @@ pub fn run_installable(
                     };
                     let (_, rootfs) =
                         store.materialize_fhs_env(&locked_env.domain, &locked_env.packages)?;
-                    let bin_name = resolve_run_binary(
-                        &store,
-                        &locked_env,
-                        &rootfs,
-                        program,
-                        Some(&pkg.name),
-                    )?;
+                    let bin_name =
+                        resolve_run_binary(&store, &locked_env, &rootfs, program, Some(&pkg.name))?;
                     eprintln!(
                         "==> Running '{}' ({}) -> `{}` (backend: {})",
                         pkg.name,

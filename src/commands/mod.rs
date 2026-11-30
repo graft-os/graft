@@ -62,7 +62,8 @@ pub fn eval_target_with_priority(
     let src = read_source(file)?;
     let filename = file.display().to_string();
     set_current_source(file.to_path_buf());
-    let (_, output) = lang::check_and_eval_file(&src, file).map_err(|d| d.render(&filename, &src))?;
+    let (_, output) =
+        lang::check_and_eval_file(&src, file).map_err(|d| d.render(&filename, &src))?;
 
     if let Some(name) = target {
         let val = output

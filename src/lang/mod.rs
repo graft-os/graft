@@ -92,8 +92,8 @@ pub fn find_package_reference(src: &str, name: &str) -> Option<span::Span> {
             TokenKind::RBrace => in_projection = false,
             _ => {}
         }
-        let after_registry_kw = i >= 2
-            && matches!(&tokens[i - 2].kind, TokenKind::Ident(r) if r == "registry");
+        let after_registry_kw =
+            i >= 2 && matches!(&tokens[i - 2].kind, TokenKind::Ident(r) if r == "registry");
         if is_name(&tok.kind)
             && !after_registry_kw
             && (in_projection || (i > 0 && tokens[i - 1].kind == TokenKind::Dot))
@@ -143,7 +143,10 @@ pub fn annotate_resolution_error(err: &str, filename: &str, src: &str) -> Option
     let (message, help) = match err.find(" (did you mean: ") {
         Some(i) => (
             err[..i].trim().to_string(),
-            Some(format!("did you mean: {}", err[i + 16..].trim_end_matches(')'))),
+            Some(format!(
+                "did you mean: {}",
+                err[i + 16..].trim_end_matches(')')
+            )),
         ),
         None => (err.trim().to_string(), None),
     };

@@ -218,7 +218,10 @@ pub fn run_pkgbuild_command(action: PkgbuildAction) -> Result<ExitCode, String> 
                 dest.display()
             );
             println!("  depends     : {}", dep_names(&info.depends).join(", "));
-            println!("  makedepends : {}", dep_names(&info.makedepends).join(", "));
+            println!(
+                "  makedepends : {}",
+                dep_names(&info.makedepends).join(", ")
+            );
             println!();
             println!(
                 "Review {} before building: PKGBUILDs are shell scripts run by makepkg.",
@@ -289,7 +292,14 @@ pub fn run_repl(file: Option<PathBuf>) -> Result<ExitCode, String> {
     let mut had_error = false;
     loop {
         if interactive {
-            print!("{}", if buffer.is_empty() { "graft> " } else { "  ...> " });
+            print!(
+                "{}",
+                if buffer.is_empty() {
+                    "graft> "
+                } else {
+                    "  ...> "
+                }
+            );
             let _ = std::io::stdout().flush();
         }
         let Some(line) = lines.next() else { break };

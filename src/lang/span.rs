@@ -103,7 +103,10 @@ impl Diagnostic {
         if let Some(help) = &self.help {
             msg.push_str(&format!("\nhelp: {}", help));
         }
-        let msg = msg.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
+        let msg = msg
+            .replace('%', "%25")
+            .replace('\r', "%0D")
+            .replace('\n', "%0A");
         format!(
             "::error file={},line={},col={},endLine={},endColumn={},title={}::{}",
             prop(filename),
@@ -236,9 +239,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
         curr[0] = i + 1;
         for (j, &bc) in bv.iter().enumerate() {
             let cost = if ac == bc { 0 } else { 1 };
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
         }
         std::mem::swap(&mut prev, &mut curr);
     }

@@ -65,8 +65,7 @@ impl HomeManager {
         let path = self.gen_dir(id).join("manifest.json");
         let data = fs::read_to_string(&path)
             .map_err(|e| format!("failed reading {}: {}", path.display(), e))?;
-        serde_json::from_str(&data)
-            .map_err(|e| format!("failed parsing {}: {}", path.display(), e))
+        serde_json::from_str(&data).map_err(|e| format!("failed parsing {}: {}", path.display(), e))
     }
 
     pub fn list_generations(&self) -> Vec<HomeManifest> {
@@ -156,7 +155,10 @@ impl HomeManager {
             } else {
                 resolve_and_fetch(env_spec, store)?
             };
-            if !solver::domain_matches_host_graphics(&locked.domain, host_graphics_domain.as_deref()) {
+            if !solver::domain_matches_host_graphics(
+                &locked.domain,
+                host_graphics_domain.as_deref(),
+            ) {
                 let gui_pkgs =
                     solver::detect_gui_or_gpu_packages(locked.packages.iter().map(|p| &p.name));
                 if !gui_pkgs.is_empty() {
@@ -210,15 +212,9 @@ impl HomeManager {
                 app.primary_pkg.as_deref().unwrap_or("app")
             );
             let locked = if let Some(lf) = lock {
-                lf.environments
-                    .get(&lock_key)
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!(
-                            "missing '{}' in graft.lock (re-run `graft lock`)",
-                            lock_key
-                        )
-                    })?
+                lf.environments.get(&lock_key).cloned().ok_or_else(|| {
+                    format!("missing '{}' in graft.lock (re-run `graft lock`)", lock_key)
+                })?
             } else if let Some(sopts) = app.sandbox_options() {
                 resolve_and_fetch_sandbox(
                     &app.env,
@@ -262,13 +258,22 @@ impl HomeManager {
                 .unwrap_or_else(|| format!("pkg-{}", idx));
 
             if let Some(sopts) = app.sandbox_options() {
-                let (act_hash, act_rootfs) = runtime::sandbox::materialize_activated_sandbox_rootfs(
-                    &store.root,
-                    &base_hash,
-                    &base_rootfs,
-                )?;
-                let shim_dir = store.root.join("envs").join(&act_hash).join("sandbox-shims");
-                let spec_dir = store.root.join("envs").join(&act_hash).join("sandbox-specs");
+                let (act_hash, act_rootfs) =
+                    runtime::sandbox::materialize_activated_sandbox_rootfs(
+                        &store.root,
+                        &base_hash,
+                        &base_rootfs,
+                    )?;
+                let shim_dir = store
+                    .root
+                    .join("envs")
+                    .join(&act_hash)
+                    .join("sandbox-shims");
+                let spec_dir = store
+                    .root
+                    .join("envs")
+                    .join(&act_hash)
+                    .join("sandbox-specs");
                 let exec_cands = vec![
                     home_exec_bin.display().to_string(),
                     "graft-exec".to_string(),
@@ -302,15 +307,9 @@ impl HomeManager {
         for (bidx, bspec) in spec.builds.iter().enumerate() {
             let lock_key = format!("home.build-{}-{}", bidx, bspec.name);
             let tc_locked = if let Some(lf) = lock {
-                lf.environments
-                    .get(&lock_key)
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!(
-                            "missing '{}' in graft.lock (re-run `graft lock`)",
-                            lock_key
-                        )
-                    })?
+                lf.environments.get(&lock_key).cloned().ok_or_else(|| {
+                    format!("missing '{}' in graft.lock (re-run `graft lock`)", lock_key)
+                })?
             } else {
                 let tc = bspec
                     .toolchain
@@ -336,7 +335,10 @@ impl HomeManager {
             }
             package_hashes.push((format!("build-tc-{}", bspec.name), tc_hash));
             for (idx, dep_eh) in res.dep_env_hashes.iter().enumerate() {
-                package_hashes.push((format!("build-dep-tc-{}-{}", bspec.name, idx), dep_eh.clone()));
+                package_hashes.push((
+                    format!("build-dep-tc-{}-{}", bspec.name, idx),
+                    dep_eh.clone(),
+                ));
             }
             for (idx, dep_bh) in res.dep_build_hashes.iter().enumerate() {
                 build_hashes.push((format!("build-dep-{}-{}", bspec.name, idx), dep_bh.clone()));
@@ -402,11 +404,9 @@ impl HomeManager {
             }
             let staged = files_dir.join(rel);
             if let Some(parent) = staged.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("mkdir home file parent: {}", e))?;
+                fs::create_dir_all(parent).map_err(|e| format!("mkdir home file parent: {}", e))?;
             }
-            fs::write(&staged, content)
-                .map_err(|e| format!("write home file '{}': {}", rel, e))?;
+            fs::write(&staged, content).map_err(|e| format!("write home file '{}': {}", rel, e))?;
             managed_files.insert(rel.to_string(), sha256_hex(content.as_bytes()));
         }
 
@@ -502,12 +502,8 @@ impl HomeManager {
         };
         let gens = self.list_generations();
         let cur = self.current_generation();
-        let mut keep_ids: BTreeSet<u64> = gens
-            .iter()
-            .rev()
-            .take(keep)
-            .map(|m| m.generation)
-            .collect();
+        let mut keep_ids: BTreeSet<u64> =
+            gens.iter().rev().take(keep).map(|m| m.generation).collect();
         if let Some(c) = cur {
             keep_ids.insert(c);
         }
@@ -573,13 +569,17 @@ impl HomeManager {
                     ));
                     if backup.symlink_metadata().is_err() {
                         fs::rename(&dst, &backup).map_err(|e| {
-                            format!("backup existing {} -> {}: {}", dst.display(), backup.display(), e)
+                            format!(
+                                "backup existing {} -> {}: {}",
+                                dst.display(),
+                                backup.display(),
+                                e
+                            )
                         })?;
                         backed_up.push(backup);
                     } else if meta.file_type().is_dir() {
-                        fs::remove_dir_all(&dst).map_err(|e| {
-                            format!("remove existing dir {}: {}", dst.display(), e)
-                        })?;
+                        fs::remove_dir_all(&dst)
+                            .map_err(|e| format!("remove existing dir {}: {}", dst.display(), e))?;
                     } else {
                         let _ = fs::remove_file(&dst);
                     }
@@ -594,7 +594,9 @@ impl HomeManager {
 
     fn switch_atomic(&self, gen_id: u64) -> Result<(), String> {
         let link = self.current_link();
-        let tmp = self.root.join(format!(".current-tmp-{}", std::process::id()));
+        let tmp = self
+            .root
+            .join(format!(".current-tmp-{}", std::process::id()));
         if tmp.symlink_metadata().is_ok() {
             let _ = fs::remove_file(&tmp);
         }
@@ -707,7 +709,11 @@ fn resolve_and_fetch_sandbox(
         // Keep only the user's requested packages as `roots` so Mesa/IM helper binaries don't leak to PATH
         roots: orig_roots,
         packages: locked_pkgs,
-        variant: Some(runtime::sandbox::sandbox_lock_variant(opts, input_method, vars)),
+        variant: Some(runtime::sandbox::sandbox_lock_variant(
+            opts,
+            input_method,
+            vars,
+        )),
     })
 }
 

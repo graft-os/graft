@@ -171,7 +171,9 @@ impl<'a> Parser<'a> {
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|e| format!("invalid utf8 number: {}", e))?;
-        let n: f64 = s.parse().map_err(|e| format!("invalid number '{}': {}", s, e))?;
+        let n: f64 = s
+            .parse()
+            .map_err(|e| format!("invalid number '{}': {}", s, e))?;
         Ok(Json::Num(n))
     }
 
@@ -289,7 +291,10 @@ mod tests {
         let v = parse(raw).unwrap();
         assert_eq!(v.get_str("argv0"), Some("ghostty"));
         assert_eq!(v.get_bool("ok"), Some(true));
-        assert_eq!(v.get_str_vec("args"), vec!["--command={}", "a\"b\nc", "한글"]);
+        assert_eq!(
+            v.get_str_vec("args"),
+            vec!["--command={}", "a\"b\nc", "한글"]
+        );
         let back = parse(&to_string(&v)).unwrap();
         assert_eq!(v, back);
     }

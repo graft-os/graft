@@ -96,7 +96,11 @@ impl Session {
             match item {
                 Item::Let { name, .. } => {
                     let ty = types.get(name).map(|t| t.to_string()).unwrap_or_default();
-                    let val = out.bindings.get(name).map(|v| v.to_string()).unwrap_or_default();
+                    let val = out
+                        .bindings
+                        .get(name)
+                        .map(|v| v.to_string())
+                        .unwrap_or_default();
                     lines.push(format!("{} : {} = {}", name, ty, val));
                 }
                 Item::ImportRegistry { alias, .. } | Item::ImportFile { alias, .. } => {
@@ -108,7 +112,11 @@ impl Session {
         }
         if has_expr {
             let ty = types.get("_").map(|t| t.to_string()).unwrap_or_default();
-            let val = out.bindings.get("_").map(|v| v.to_string()).unwrap_or_default();
+            let val = out
+                .bindings
+                .get("_")
+                .map(|v| v.to_string())
+                .unwrap_or_default();
             lines.push(format!("{} : {}", val, ty));
             // Only pure definitions are kept, so bare expressions are never replayed.
             if program.items.iter().any(|i| !matches!(i, Item::Expr(_))) {
@@ -162,11 +170,11 @@ impl Session {
                 };
                 let mut checker = TypeChecker::with_base_dir(self.base_dir.clone());
                 match checker.check_program(&prog) {
-                    Ok(types) => Outcome::Output(
-                        types.get("_").map(|t| t.to_string()).unwrap_or_else(|| {
-                            "(not an expression; use :env to see bindings)".into()
-                        }),
-                    ),
+                    Ok(types) => {
+                        Outcome::Output(types.get("_").map(|t| t.to_string()).unwrap_or_else(
+                            || "(not an expression; use :env to see bindings)".into(),
+                        ))
+                    }
                     Err(d) => Outcome::Error(self.render(&d, &src)),
                 }
             }
@@ -216,7 +224,10 @@ mod tests {
         let mut s = Session::new(None);
         assert_eq!(out(&mut s, "let x = 41"), "x : Int = 41");
         assert_eq!(out(&mut s, "x + 1"), "42 : Int");
-        assert_eq!(out(&mut s, "let r = { a = x, b = \"${toString(self.a)}!\" }"), "r : { a: Int, b: String } = { a = 41, b = \"41!\" }");
+        assert_eq!(
+            out(&mut s, "let r = { a = x, b = \"${toString(self.a)}!\" }"),
+            "r : { a: Int, b: String } = { a = 41, b = \"41!\" }"
+        );
         assert_eq!(out(&mut s, ":t r.b"), "String");
         assert!(out(&mut s, ":env").contains("x : Int"));
     }
@@ -224,9 +235,18 @@ mod tests {
     #[test]
     fn inputs_are_not_glued_onto_the_previous_definition() {
         let mut s = Session::new(None);
-        assert_eq!(out(&mut s, "let xs = range(1, 4)"), "xs : List<Int> = [1, 2, 3]");
-        assert_eq!(out(&mut s, "xs |> map(\\x -> x * 2)"), "[2, 4, 6] : List<Int>");
-        assert_eq!(out(&mut s, ":t { a = 1 } |> mapValues(\\k, v -> toString v)"), "{ a: String }");
+        assert_eq!(
+            out(&mut s, "let xs = range(1, 4)"),
+            "xs : List<Int> = [1, 2, 3]"
+        );
+        assert_eq!(
+            out(&mut s, "xs |> map(\\x -> x * 2)"),
+            "[2, 4, 6] : List<Int>"
+        );
+        assert_eq!(
+            out(&mut s, ":t { a = 1 } |> mapValues(\\k, v -> toString v)"),
+            "{ a: String }"
+        );
         assert_eq!(out(&mut s, "let ys = xs"), "ys : List<Int> = [1, 2, 3]");
         assert_eq!(out(&mut s, "ys"), "[1, 2, 3] : List<Int>");
     }
@@ -236,7 +256,10 @@ mod tests {
         let mut s = Session::new(None);
         assert_eq!(s.submit("let xs = [1,"), Outcome::NeedMore);
         assert_eq!(out(&mut s, "let xs = [1,\n 2]"), "xs : List<Int> = [1, 2]");
-        assert!(matches!(s.submit("let bad = xs ++ \"s\""), Outcome::Error(_)));
+        assert!(matches!(
+            s.submit("let bad = xs ++ \"s\""),
+            Outcome::Error(_)
+        ));
         assert_eq!(out(&mut s, "len(xs)"), "2 : Int");
         assert!(matches!(s.submit(":nope"), Outcome::Error(_)));
         assert_eq!(s.submit(":q"), Outcome::Quit);

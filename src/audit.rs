@@ -134,7 +134,12 @@ pub fn osv_ecosystem(provider: &str, release: &str) -> Result<String, String> {
                 "bookworm" | "12" => "12",
                 "trixie" | "13" => "13",
                 "forky" | "14" => "14",
-                other => return Err(format!("no OSV feed for Debian release '{}' (stable releases only)", other)),
+                other => {
+                    return Err(format!(
+                        "no OSV feed for Debian release '{}' (stable releases only)",
+                        other
+                    ))
+                }
             };
             Ok(format!("Debian:{}", n))
         }
@@ -147,7 +152,12 @@ pub fn osv_ecosystem(provider: &str, release: &str) -> Result<String, String> {
                 "plucky" => "25.04",
                 "questing" => "25.10",
                 "resolute" => "26.04:LTS",
-                other => return Err(format!("no OSV feed mapping for Ubuntu release '{}'", other)),
+                other => {
+                    return Err(format!(
+                        "no OSV feed mapping for Ubuntu release '{}'",
+                        other
+                    ))
+                }
             };
             Ok(format!("Ubuntu:{}", v))
         }
@@ -163,18 +173,26 @@ pub fn osv_ecosystem(provider: &str, release: &str) -> Result<String, String> {
 
 fn post_json(url: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
     if is_offline() {
-        return Err(format!("offline mode (GRAFT_OFFLINE=1): refused network request to {}", url));
+        return Err(format!(
+            "offline mode (GRAFT_OFFLINE=1): refused network request to {}",
+            url
+        ));
     }
     let agent = crate::registry::http_agent();
     let mut last = String::new();
     for attempt in 0..3u64 {
-        match agent.post(url).set("Content-Type", "application/json").send_string(&body.to_string()) {
+        match agent
+            .post(url)
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string())
+        {
             Ok(resp) => {
                 let mut buf = Vec::new();
                 resp.into_reader()
                     .read_to_end(&mut buf)
                     .map_err(|e| format!("error reading {}: {}", url, e))?;
-                return serde_json::from_slice(&buf).map_err(|e| format!("invalid JSON from {}: {}", url, e));
+                return serde_json::from_slice(&buf)
+                    .map_err(|e| format!("invalid JSON from {}: {}", url, e));
             }
             Err(ureq::Error::Status(code, _)) if (400..500).contains(&code) && code != 429 => {
                 return Err(format!("HTTP {} from {}", code, url));
@@ -191,7 +209,10 @@ fn osv_vuln(id: &str, modified: &str, cache_dir: &Path) -> Result<serde_json::Va
     if id.contains(['/', '\\', '?', '#']) || id.is_empty() {
         return Err(format!("invalid OSV id '{}'", id));
     }
-    let file = cache_dir.join("indices").join("osv").join(format!("{}.json", id));
+    let file = cache_dir
+        .join("indices")
+        .join("osv")
+        .join(format!("{}.json", id));
     if let Ok(text) = fs::read_to_string(&file) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
             let fresh = modified.is_empty() || v["modified"].as_str() == Some(modified);
@@ -222,8 +243,18 @@ pub fn cvss3_base_score(vector: &str) -> Option<f64> {
     }
     let m: BTreeMap<&str, &str> = parts.filter_map(|p| p.split_once(':')).collect();
     let scope_changed = *m.get("S")? == "C";
-    let av = match *m.get("AV")? { "N" => 0.85, "A" => 0.62, "L" => 0.55, "P" => 0.2, _ => return None };
-    let ac = match *m.get("AC")? { "L" => 0.77, "H" => 0.44, _ => return None };
+    let av = match *m.get("AV")? {
+        "N" => 0.85,
+        "A" => 0.62,
+        "L" => 0.55,
+        "P" => 0.2,
+        _ => return None,
+    };
+    let ac = match *m.get("AC")? {
+        "L" => 0.77,
+        "H" => 0.44,
+        _ => return None,
+    };
     let pr = match (*m.get("PR")?, scope_changed) {
         ("N", _) => 0.85,
         ("L", false) => 0.62,
@@ -232,9 +263,18 @@ pub fn cvss3_base_score(vector: &str) -> Option<f64> {
         ("H", true) => 0.5,
         _ => return None,
     };
-    let ui = match *m.get("UI")? { "N" => 0.85, "R" => 0.62, _ => return None };
+    let ui = match *m.get("UI")? {
+        "N" => 0.85,
+        "R" => 0.62,
+        _ => return None,
+    };
     let cia = |k: &str| -> Option<f64> {
-        match *m.get(k)? { "H" => Some(0.56), "L" => Some(0.22), "N" => Some(0.0), _ => None }
+        match *m.get(k)? {
+            "H" => Some(0.56),
+            "L" => Some(0.22),
+            "N" => Some(0.0),
+            _ => None,
+        }
     };
     let iss = 1.0 - (1.0 - cia("C")?) * (1.0 - cia("I")?) * (1.0 - cia("A")?);
     let impact = if scope_changed {
@@ -290,7 +330,12 @@ fn osv_severity(vuln: &serde_json::Value, affected: &serde_json::Value) -> (Seve
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|s| s["type"].as_str().map(|t| t.starts_with("CVSS_V3")).unwrap_or(false))
+        .filter(|s| {
+            s["type"]
+                .as_str()
+                .map(|t| t.starts_with("CVSS_V3"))
+                .unwrap_or(false)
+        })
         .find_map(|s| s["score"].as_str().and_then(cvss3_base_score));
     let distro = vuln["severity"]
         .as_array()
@@ -298,8 +343,16 @@ fn osv_severity(vuln: &serde_json::Value, affected: &serde_json::Value) -> (Seve
         .flatten()
         .filter(|s| s["type"].as_str() == Some("Ubuntu"))
         .find_map(|s| s["score"].as_str().and_then(Severity::parse))
-        .or_else(|| affected["ecosystem_specific"]["urgency"].as_str().and_then(Severity::parse))
-        .or_else(|| vuln["database_specific"]["severity"].as_str().and_then(Severity::parse));
+        .or_else(|| {
+            affected["ecosystem_specific"]["urgency"]
+                .as_str()
+                .and_then(Severity::parse)
+        })
+        .or_else(|| {
+            vuln["database_specific"]["severity"]
+                .as_str()
+                .and_then(Severity::parse)
+        });
     let sev = match distro {
         Some(s) if s != Severity::Unknown => s,
         _ => score.map(Severity::from_score).unwrap_or(Severity::Unknown),
@@ -315,7 +368,8 @@ fn audit_osv(
     out: &mut Vec<Finding>,
 ) -> Result<(), String> {
     // One query per (source, version); remember which binaries/envs it covers.
-    let mut queries: BTreeMap<(String, String), (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    let mut queries: BTreeMap<(String, String), (BTreeSet<String>, BTreeSet<String>)> =
+        BTreeMap::new();
     for p in pkgs {
         let e = queries
             .entry((p.source_name().to_string(), p.source_ver().to_string()))
@@ -336,14 +390,21 @@ fn audit_osv(
         for (i, r) in resp["results"].as_array().into_iter().flatten().enumerate() {
             for v in r["vulns"].as_array().into_iter().flatten() {
                 if let Some(id) = v["id"].as_str() {
-                    hits.push((chunk_no * 500 + i, id.to_string(), v["modified"].as_str().unwrap_or("").to_string()));
+                    hits.push((
+                        chunk_no * 500 + i,
+                        id.to_string(),
+                        v["modified"].as_str().unwrap_or("").to_string(),
+                    ));
                 }
             }
         }
     }
 
     // Fetch details in parallel (bounded), cached by `modified`.
-    let unique: BTreeMap<String, String> = hits.iter().map(|(_, id, m)| (id.clone(), m.clone())).collect();
+    let unique: BTreeMap<String, String> = hits
+        .iter()
+        .map(|(_, id, m)| (id.clone(), m.clone()))
+        .collect();
     let ids: Vec<(String, String)> = unique.into_iter().collect();
     let details: BTreeMap<String, serde_json::Value> = std::thread::scope(|s| {
         let workers = 16.min(ids.len().max(1));
@@ -386,7 +447,10 @@ fn audit_osv(
             .as_array()
             .into_iter()
             .flatten()
-            .find(|a| a["package"]["ecosystem"].as_str() == Some(ecosystem) && a["package"]["name"].as_str() == Some(src))
+            .find(|a| {
+                a["package"]["ecosystem"].as_str() == Some(ecosystem)
+                    && a["package"]["name"].as_str() == Some(src)
+            })
             .cloned()
             .unwrap_or(serde_json::Value::Null);
         let (severity, cvss_score) = osv_severity(v, &affected);
@@ -456,16 +520,26 @@ fn arch_tracker(cache_dir: &Path, refresh: bool) -> Result<Vec<serde_json::Value
 
 /// Matches packages against Arch security tracker groups (AVG). A group applies when the
 /// installed version is at least the known-affected one and below the fix (if any).
-pub fn match_arch_groups(groups: &[serde_json::Value], pkgs: &[&AuditPackage], domain: &str) -> Vec<Finding> {
+pub fn match_arch_groups(
+    groups: &[serde_json::Value],
+    pkgs: &[&AuditPackage],
+    domain: &str,
+) -> Vec<Finding> {
     let mut out = Vec::new();
     for g in groups {
         if g["status"].as_str() == Some("Not affected") {
             continue;
         }
-        let names: Vec<&str> = g["packages"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
+        let names: Vec<&str> = g["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str())
+            .collect();
         let affected = g["affected"].as_str().unwrap_or("");
         let fixed = g["fixed"].as_str();
-        let mut by_version: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>, String)> = BTreeMap::new();
+        let mut by_version: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>, String)> =
+            BTreeMap::new();
         for p in pkgs {
             if !names.contains(&p.name.as_str()) && !names.contains(&p.source_name()) {
                 continue;
@@ -473,7 +547,8 @@ pub fn match_arch_groups(groups: &[serde_json::Value], pkgs: &[&AuditPackage], d
             let v = p.version.as_str();
             let applies = match fixed {
                 Some(f) => {
-                    (affected.is_empty() || version::compare(v, affected) != std::cmp::Ordering::Less)
+                    (affected.is_empty()
+                        || version::compare(v, affected) != std::cmp::Ordering::Less)
                         && version::compare(v, f) == std::cmp::Ordering::Less
                 }
                 // Open groups name the version known to be affected and are often never closed
@@ -493,8 +568,16 @@ pub fn match_arch_groups(groups: &[serde_json::Value], pkgs: &[&AuditPackage], d
             out.push(Finding {
                 url: format!("https://security.archlinux.org/{}", id),
                 id,
-                aliases: g["issues"].as_array().into_iter().flatten().filter_map(|i| i.as_str().map(str::to_string)).collect(),
-                severity: g["severity"].as_str().and_then(Severity::parse).unwrap_or(Severity::Unknown),
+                aliases: g["issues"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| i.as_str().map(str::to_string))
+                    .collect(),
+                severity: g["severity"]
+                    .as_str()
+                    .and_then(Severity::parse)
+                    .unwrap_or(Severity::Unknown),
                 cvss_score: None,
                 package: src,
                 installed_version: ver,
@@ -587,9 +670,12 @@ pub fn print_report(report: &AuditReport, opts: &ReportOptions) -> Result<bool, 
     let shown: Vec<&Finding> = report
         .findings
         .iter()
-        .filter(|f| f.severity >= opts.min_severity && (!opts.fixable_only || f.fixed_version.is_some()))
+        .filter(|f| {
+            f.severity >= opts.min_severity && (!opts.fixable_only || f.fixed_version.is_some())
+        })
         .collect();
-    let failing = opts.fail_on
+    let failing = opts
+        .fail_on
         .map(|t| {
             report
                 .findings
@@ -603,7 +689,11 @@ pub fn print_report(report: &AuditReport, opts: &ReportOptions) -> Result<bool, 
     for f in &report.findings {
         *counts.entry(f.severity).or_default() += 1;
     }
-    let fixable = report.findings.iter().filter(|f| f.fixed_version.is_some()).count();
+    let fixable = report
+        .findings
+        .iter()
+        .filter(|f| f.fixed_version.is_some())
+        .count();
 
     if opts.json {
         let out = serde_json::json!({
@@ -614,17 +704,29 @@ pub fn print_report(report: &AuditReport, opts: &ReportOptions) -> Result<bool, 
             "skipped": report.skipped.iter().map(|(d, r)| serde_json::json!({ "domain": d, "reason": r })).collect::<Vec<_>>(),
             "failed": failing,
         });
-        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
     } else {
-        println!("graft audit: {} package(s) checked", report.packages_checked);
+        println!(
+            "graft audit: {} package(s) checked",
+            report.packages_checked
+        );
         for (d, r) in &report.skipped {
             println!("  [skip] {}: {}", d, r);
         }
         if shown.is_empty() {
-            println!("  no vulnerabilities at or above '{}'", opts.min_severity.label());
+            println!(
+                "  no vulnerabilities at or above '{}'",
+                opts.min_severity.label()
+            );
         }
         for f in &shown {
-            let score = f.cvss_score.map(|s| format!("{:.1}", s)).unwrap_or_else(|| "   ".into());
+            let score = f
+                .cvss_score
+                .map(|s| format!("{:.1}", s))
+                .unwrap_or_else(|| "   ".into());
             let ids = if f.aliases.is_empty() || f.aliases == [f.id.clone()] {
                 f.id.clone()
             } else if f.aliases.len() <= 2 {
@@ -650,7 +752,12 @@ pub fn print_report(report: &AuditReport, opts: &ReportOptions) -> Result<bool, 
             } else {
                 f.binaries.join(", ")
             };
-            println!("             {} [{}] {}", bins, f.envs.join(", "), f.summary);
+            println!(
+                "             {} [{}] {}",
+                bins,
+                f.envs.join(", "),
+                f.summary
+            );
         }
         let summary: Vec<String> = counts
             .iter()
@@ -670,7 +777,11 @@ pub fn print_report(report: &AuditReport, opts: &ReportOptions) -> Result<bool, 
                 "         {} hidden by --min-severity {}{}",
                 report.findings.len() - shown.len(),
                 opts.min_severity.label(),
-                if opts.fixable_only { " / --fixable" } else { "" }
+                if opts.fixable_only {
+                    " / --fixable"
+                } else {
+                    ""
+                }
             );
         }
     }
@@ -683,11 +794,18 @@ fn upstream_version(v: &str) -> &str {
 }
 
 /// Audits `pkgs`, grouping them by distribution release.
-pub fn audit(pkgs: &[AuditPackage], cache_dir: &Path, refresh: bool) -> Result<AuditReport, String> {
+pub fn audit(
+    pkgs: &[AuditPackage],
+    cache_dir: &Path,
+    refresh: bool,
+) -> Result<AuditReport, String> {
     let mut report = AuditReport::default();
     let mut by_domain: BTreeMap<(String, String), Vec<&AuditPackage>> = BTreeMap::new();
     for p in pkgs {
-        by_domain.entry((p.provider.clone(), p.release.clone())).or_default().push(p);
+        by_domain
+            .entry((p.provider.clone(), p.release.clone()))
+            .or_default()
+            .push(p);
     }
     let mut arch_groups: Option<Vec<serde_json::Value>> = None;
     for ((provider, release), list) in by_domain {
@@ -695,7 +813,12 @@ pub fn audit(pkgs: &[AuditPackage], cache_dir: &Path, refresh: bool) -> Result<A
         match provider.as_str() {
             "debian" | "ubuntu" | "alpine" => match osv_ecosystem(&provider, &release) {
                 Ok(eco) => {
-                    eprintln!("==> Auditing {} package(s) of {} against OSV ({})", list.len(), domain, eco);
+                    eprintln!(
+                        "==> Auditing {} package(s) of {} against OSV ({})",
+                        list.len(),
+                        domain,
+                        eco
+                    );
                     audit_osv(&list, &eco, &domain, cache_dir, &mut report.findings)?;
                     report.packages_checked += list.len();
                 }
@@ -705,23 +828,36 @@ pub fn audit(pkgs: &[AuditPackage], cache_dir: &Path, refresh: bool) -> Result<A
                 if arch_groups.is_none() {
                     arch_groups = Some(arch_tracker(cache_dir, refresh)?);
                 }
-                eprintln!("==> Auditing {} package(s) of {} against the Arch security tracker", list.len(), domain);
-                report
-                    .findings
-                    .extend(match_arch_groups(arch_groups.as_deref().unwrap_or(&[]), &list, &domain));
+                eprintln!(
+                    "==> Auditing {} package(s) of {} against the Arch security tracker",
+                    list.len(),
+                    domain
+                );
+                report.findings.extend(match_arch_groups(
+                    arch_groups.as_deref().unwrap_or(&[]),
+                    &list,
+                    &domain,
+                ));
                 report.packages_checked += list.len();
             }
             "nix" => report.skipped.push((
                 domain,
                 "Nix store paths have no per-path advisory feed; not audited".into(),
             )),
-            other => report.skipped.push((domain, format!("no vulnerability source for provider '{}'", other))),
+            other => report.skipped.push((
+                domain,
+                format!("no vulnerability source for provider '{}'", other),
+            )),
         }
     }
     report.findings.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
-            .then_with(|| b.cvss_score.unwrap_or(0.0).total_cmp(&a.cvss_score.unwrap_or(0.0)))
+            .then_with(|| {
+                b.cvss_score
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.cvss_score.unwrap_or(0.0))
+            })
             .then_with(|| a.package.cmp(&b.package))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -735,21 +871,45 @@ mod tests {
     #[test]
     fn cvss3_scores_match_the_spec_calculator() {
         // Reference values from the FIRST CVSS 3.1 calculator.
-        assert_eq!(cvss3_base_score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"), Some(9.8));
-        assert_eq!(cvss3_base_score("CVSS:3.1/AV:L/AC:H/PR:N/UI:N/S:C/C:H/I:H/A:H"), Some(8.1));
-        assert_eq!(cvss3_base_score("CVSS:3.1/AV:P/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"), Some(4.6));
-        assert_eq!(cvss3_base_score("CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:L/A:N"), Some(3.3));
-        assert_eq!(cvss3_base_score("CVSS:3.0/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"), Some(6.1));
-        assert_eq!(cvss3_base_score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"), Some(0.0));
+        assert_eq!(
+            cvss3_base_score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"),
+            Some(9.8)
+        );
+        assert_eq!(
+            cvss3_base_score("CVSS:3.1/AV:L/AC:H/PR:N/UI:N/S:C/C:H/I:H/A:H"),
+            Some(8.1)
+        );
+        assert_eq!(
+            cvss3_base_score("CVSS:3.1/AV:P/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"),
+            Some(4.6)
+        );
+        assert_eq!(
+            cvss3_base_score("CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:L/A:N"),
+            Some(3.3)
+        );
+        assert_eq!(
+            cvss3_base_score("CVSS:3.0/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"),
+            Some(6.1)
+        );
+        assert_eq!(
+            cvss3_base_score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"),
+            Some(0.0)
+        );
         assert_eq!(cvss3_base_score("CVSS:4.0/AV:N"), None);
     }
 
     #[test]
     fn ecosystems_and_severity_parsing() {
         assert_eq!(osv_ecosystem("debian", "trixie").unwrap(), "Debian:13");
-        assert_eq!(osv_ecosystem("debian", "trixie@20251101T000000Z").unwrap(), "Debian:13");
+        assert_eq!(
+            osv_ecosystem("debian", "trixie@20251101T000000Z").unwrap(),
+            "Debian:13"
+        );
         assert!(osv_ecosystem("debian", "sid").is_err());
-        assert_eq!(osv_ecosystem("ubuntu", "noble").unwrap(), "Ubuntu:24.04:LTS");
+        assert_eq!(
+            osv_ecosystem("ubuntu", "noble").unwrap(),
+            "Ubuntu:24.04:LTS"
+        );
         assert_eq!(osv_ecosystem("alpine", "3.21").unwrap(), "Alpine:v3.21");
         assert_eq!(Severity::parse("unimportant"), Some(Severity::Negligible));
         assert_eq!(Severity::parse("not yet assigned"), Some(Severity::Unknown));
@@ -762,15 +922,24 @@ mod tests {
             "ranges": [{ "type": "ECOSYSTEM", "events": [{ "introduced": "0" }, { "fixed": "1.7.1-6+deb13u3" }] }],
             "ecosystem_specific": { "urgency": "not yet assigned" }
         });
-        assert_eq!(osv_fixed_version(&affected, "1.7.1-6").as_deref(), Some("1.7.1-6+deb13u3"));
+        assert_eq!(
+            osv_fixed_version(&affected, "1.7.1-6").as_deref(),
+            Some("1.7.1-6+deb13u3")
+        );
         assert_eq!(osv_fixed_version(&affected, "1.7.1-6+deb13u3"), None);
         let vuln = serde_json::json!({ "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" }] });
         // Unassigned distro urgency falls back to CVSS.
-        assert_eq!(osv_severity(&vuln, &affected), (Severity::Critical, Some(9.8)));
+        assert_eq!(
+            osv_severity(&vuln, &affected),
+            (Severity::Critical, Some(9.8))
+        );
         let low = serde_json::json!({ "ecosystem_specific": { "urgency": "low" } });
         assert_eq!(osv_severity(&vuln, &low).0, Severity::Low);
         let ubuntu = serde_json::json!({ "severity": [{ "type": "Ubuntu", "score": "medium" }] });
-        assert_eq!(osv_severity(&ubuntu, &serde_json::Value::Null).0, Severity::Medium);
+        assert_eq!(
+            osv_severity(&ubuntu, &serde_json::Value::Null).0,
+            Severity::Medium
+        );
     }
 
     fn pkg(name: &str, version: &str, source: Option<&str>) -> AuditPackage {
@@ -802,7 +971,10 @@ mod tests {
         ];
         let refs: Vec<&AuditPackage> = p.iter().collect();
         let f = match_arch_groups(&groups, &refs, "arch:latest");
-        let ids: Vec<(&str, &str)> = f.iter().map(|x| (x.id.as_str(), x.installed_version.as_str())).collect();
+        let ids: Vec<(&str, &str)> = f
+            .iter()
+            .map(|x| (x.id.as_str(), x.installed_version.as_str()))
+            .collect();
         // libxml2 2.14.5 is a newer upstream than the open group's 2.14.4: not matched.
         assert_eq!(ids, vec![("AVG-2", "9.0.1224-1")]);
         let same = [pkg("libxml2", "2.14.4-3", None)];

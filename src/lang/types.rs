@@ -43,7 +43,11 @@ pub struct RepoSource {
 }
 
 impl AbiDomain {
-    pub fn new(provider: impl Into<String>, release: impl Into<String>, arch: impl Into<String>) -> Self {
+    pub fn new(
+        provider: impl Into<String>,
+        release: impl Into<String>,
+        arch: impl Into<String>,
+    ) -> Self {
         Self {
             provider: provider.into(),
             release: release.into(),
@@ -69,7 +73,15 @@ impl AbiDomain {
         let mut names: Vec<String> = self
             .repos
             .iter()
-            .map(|r| format!("{}={}|{}|{}", r.name, r.url, r.suite, r.components.join(",")))
+            .map(|r| {
+                format!(
+                    "{}={}|{}|{}",
+                    r.name,
+                    r.url,
+                    r.suite,
+                    r.components.join(",")
+                )
+            })
             .collect();
         names.sort();
         format!("{}+{}", self, names.join("+"))
@@ -236,15 +248,30 @@ impl TypeChecker {
         env.insert("keys".to_string(), Type::Any);
         env.insert("unique".to_string(), Type::Any);
         env.insert("flatten".to_string(), Type::Any);
-        for poly in ["foldl", "optionals", "has", "getOr", "sort", "reverse", "head", "tail"] {
+        for poly in [
+            "foldl",
+            "optionals",
+            "has",
+            "getOr",
+            "sort",
+            "reverse",
+            "head",
+            "tail",
+        ] {
             env.insert(poly.to_string(), Type::Any);
         }
         env.insert(
             "range".to_string(),
-            Type::Fn(vec![Type::Int, Type::Int], Box::new(Type::List(Box::new(Type::Int)))),
+            Type::Fn(
+                vec![Type::Int, Type::Int],
+                Box::new(Type::List(Box::new(Type::Int))),
+            ),
         );
         for case in ["upper", "lower"] {
-            env.insert(case.to_string(), Type::Fn(vec![Type::Str], Box::new(Type::Str)));
+            env.insert(
+                case.to_string(),
+                Type::Fn(vec![Type::Str], Box::new(Type::Str)),
+            );
         }
         env.insert(
             "assert".to_string(),
@@ -369,7 +396,11 @@ impl TypeChecker {
         // argument types: memoize to keep mutually calling helpers from blowing up.
         let key = (
             std::rc::Rc::as_ptr(&def) as usize,
-            arg_tys.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
+            arg_tys
+                .iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
         );
         if let Some((_, t)) = self.specialize_cache.get(&key) {
             return Ok(Some(t.clone()));
@@ -412,13 +443,13 @@ impl TypeChecker {
                 let (what, whose) = if name == "<lambda>" {
                     ("lambda applied to".to_string(), "this lambda".to_string())
                 } else {
-                    (format!("calling '{}' with", name), format!("the body of '{}'", name))
+                    (
+                        format!("calling '{}' with", name),
+                        format!("the body of '{}'", name),
+                    )
                 };
-                let mut diag = Diagnostic::new(
-                    d.kind,
-                    format!("{} ({}): {}", what, sig, d.message),
-                    span,
-                );
+                let mut diag =
+                    Diagnostic::new(d.kind, format!("{} ({}): {}", what, sig, d.message), span);
                 diag.help = Some(match d.help {
                     Some(h) => h,
                     None => format!(
@@ -431,7 +462,10 @@ impl TypeChecker {
         }
     }
 
-    pub fn check_program(&mut self, program: &Program) -> Result<BTreeMap<String, Type>, Diagnostic> {
+    pub fn check_program(
+        &mut self,
+        program: &Program,
+    ) -> Result<BTreeMap<String, Type>, Diagnostic> {
         let mut exported = BTreeMap::new();
         for item in &program.items {
             self.check_item(item, &mut exported)?;
@@ -453,7 +487,9 @@ impl TypeChecker {
                 diags.push(d);
                 let name = match item {
                     Item::Let { name, .. } => Some(name),
-                    Item::ImportRegistry { alias, .. } | Item::ImportFile { alias, .. } => Some(alias),
+                    Item::ImportRegistry { alias, .. } | Item::ImportFile { alias, .. } => {
+                        Some(alias)
+                    }
                     Item::Expr(_) => None,
                 };
                 if let Some(n) = name {
@@ -509,7 +545,8 @@ impl TypeChecker {
                             *span,
                         )
                     })?;
-                    let mut sub = TypeChecker::with_base_dir(mod_path.parent().map(Path::to_path_buf));
+                    let mut sub =
+                        TypeChecker::with_base_dir(mod_path.parent().map(Path::to_path_buf));
                     sub.loading = self.loading.clone();
                     sub.loading.push(canon);
                     let sub_types = sub.check_program(&sub_prog).map_err(|d| {
@@ -570,8 +607,12 @@ impl TypeChecker {
         inferred: Type,
         expected: &Type,
     ) -> Result<Type, Diagnostic> {
-        if let (Type::Fn(params, _), ExprKind::Lambda { params: lparams, .. }) =
-            (expected, &value.kind)
+        if let (
+            Type::Fn(params, _),
+            ExprKind::Lambda {
+                params: lparams, ..
+            },
+        ) = (expected, &value.kind)
         {
             if params.len() == lparams.len() {
                 if let Some(ret) = self.specialize_fn_arg(value, params, value.span)? {
@@ -598,7 +639,9 @@ impl TypeChecker {
                 ),
                 span,
             );
-            if let Some(s) = suggest_similar(provider, SUPPORTED_PROVIDERS.iter().copied(), 2).first() {
+            if let Some(s) =
+                suggest_similar(provider, SUPPORTED_PROVIDERS.iter().copied(), 2).first()
+            {
                 d = d.with_help(format!("did you mean `registry.{}`?", s));
             }
             return Err(d);
@@ -700,8 +743,10 @@ impl TypeChecker {
                 for p in parts {
                     if let StringPart::Interp(e) = p {
                         let t = self.check_expr(e, self_ty, super_ty)?;
-                        if !matches!(t, Type::Str | Type::Int | Type::Bool | Type::Path | Type::Any)
-                        {
+                        if !matches!(
+                            t,
+                            Type::Str | Type::Int | Type::Bool | Type::Path | Type::Any
+                        ) {
                             return Err(Diagnostic::new(
                                 DiagnosticKind::TypeError,
                                 format!("cannot interpolate {} into a plain String", t),
@@ -822,9 +867,11 @@ impl TypeChecker {
                                 format!("record has no field '{}'", field),
                                 expr.span,
                             );
-                            let hints = suggest_similar(field, fields.keys().map(String::as_str), 2);
+                            let hints =
+                                suggest_similar(field, fields.keys().map(String::as_str), 2);
                             if !hints.is_empty() {
-                                diag = diag.with_help(format!("did you mean '{}'?", hints.join("' or '")));
+                                diag = diag
+                                    .with_help(format!("did you mean '{}'?", hints.join("' or '")));
                             }
                             Err(diag)
                         }
@@ -1240,7 +1287,10 @@ impl TypeChecker {
                 if !matches!(elem, Type::Int | Type::Str | Type::Any) {
                     return Err(Diagnostic::new(
                         DiagnosticKind::TypeError,
-                        format!("sort expects List<Int> or List<String>, found List<{}>", elem),
+                        format!(
+                            "sort expects List<Int> or List<String>, found List<{}>",
+                            elem
+                        ),
                         args[0].span,
                     ));
                 }
@@ -1265,7 +1315,9 @@ impl TypeChecker {
             "getOr" => {
                 expect_record_and_key(&tys)?;
                 // A literal key that the (closed or open) record type declares: use its type.
-                if let (Type::Record { fields, .. }, ExprKind::Str(parts)) = (&tys[0], &args[1].kind) {
+                if let (Type::Record { fields, .. }, ExprKind::Str(parts)) =
+                    (&tys[0], &args[1].kind)
+                {
                     if let [StringPart::Literal(key)] = parts.as_slice() {
                         if let Some(ft) = fields.get(key) {
                             if !is_assignable(&tys[2], ft) && !matches!(tys[2], Type::Any) {
@@ -1292,7 +1344,10 @@ impl TypeChecker {
                         if params.len() != 2 {
                             return Err(Diagnostic::new(
                                 DiagnosticKind::TypeError,
-                                format!("foldl function must take 2 parameters (acc, x), found {}", params.len()),
+                                format!(
+                                    "foldl function must take 2 parameters (acc, x), found {}",
+                                    params.len()
+                                ),
                                 args[0].span,
                             ));
                         }
@@ -1301,12 +1356,19 @@ impl TypeChecker {
                         {
                             return Ok(t);
                         }
-                        Ok(if matches!(**ret, Type::Any) { tys[1].clone() } else { (**ret).clone() })
+                        Ok(if matches!(**ret, Type::Any) {
+                            tys[1].clone()
+                        } else {
+                            (**ret).clone()
+                        })
                     }
                     Type::Any => Ok(tys[1].clone()),
                     other => Err(Diagnostic::new(
                         DiagnosticKind::TypeError,
-                        format!("foldl expects a function as first argument, found {}", other),
+                        format!(
+                            "foldl expects a function as first argument, found {}",
+                            other
+                        ),
                         args[0].span,
                     )),
                 }
@@ -1378,7 +1440,9 @@ impl TypeChecker {
                     };
                 }
                 "sandbox" => {
-                    let check_sandbox_opts = |fields: &BTreeMap<String, Type>, opt_span: Span| -> Result<(), Diagnostic> {
+                    let check_sandbox_opts = |fields: &BTreeMap<String, Type>,
+                                              opt_span: Span|
+                     -> Result<(), Diagnostic> {
                         if let Some(gpu_ty) = fields.get("gpu") {
                             if !matches!(gpu_ty, Type::Bool | Type::Any) {
                                 return Err(Diagnostic::new(
@@ -1640,10 +1704,7 @@ impl TypeChecker {
                             if !matches!(tc, Type::Env(_) | Type::Any) {
                                 return Err(Diagnostic::new(
                                     DiagnosticKind::TypeError,
-                                    format!(
-                                        "build.toolchain must be Env<Domain>, found {}",
-                                        tc
-                                    ),
+                                    format!("build.toolchain must be Env<Domain>, found {}", tc),
                                     args[0].span,
                                 ));
                             }
@@ -1668,11 +1729,15 @@ impl TypeChecker {
                         }
                         if let Some(inputs_ty) = fields.get("inputs") {
                             match inputs_ty {
-                                Type::List(inner) if matches!(**inner, Type::Build | Type::Any) => {}
+                                Type::List(inner) if matches!(**inner, Type::Build | Type::Any) => {
+                                }
                                 other => {
                                     return Err(Diagnostic::new(
                                         DiagnosticKind::TypeError,
-                                        format!("build.inputs must be List<Build>, found {}", other),
+                                        format!(
+                                            "build.inputs must be List<Build>, found {}",
+                                            other
+                                        ),
                                         args[0].span,
                                     ));
                                 }
@@ -1710,7 +1775,10 @@ impl TypeChecker {
                             if !matches!(kernel_ty, Type::Pkg(_) | Type::Any) {
                                 return Err(Diagnostic::new(
                                     DiagnosticKind::TypeError,
-                                    format!("system.kernel must be Pkg<Domain>, found {}", kernel_ty),
+                                    format!(
+                                        "system.kernel must be Pkg<Domain>, found {}",
+                                        kernel_ty
+                                    ),
                                     args[0].span,
                                 ));
                             }
@@ -1742,11 +1810,15 @@ impl TypeChecker {
                         }
                         if let Some(builds_ty) = fields.get("builds") {
                             match builds_ty {
-                                Type::List(inner) if matches!(**inner, Type::Build | Type::Any) => {}
+                                Type::List(inner) if matches!(**inner, Type::Build | Type::Any) => {
+                                }
                                 other => {
                                     return Err(Diagnostic::new(
                                         DiagnosticKind::TypeError,
-                                        format!("system.builds must be List<Build>, found {}", other),
+                                        format!(
+                                            "system.builds must be List<Build>, found {}",
+                                            other
+                                        ),
                                         args[0].span,
                                     ));
                                 }
@@ -1819,7 +1891,8 @@ impl TypeChecker {
                         }
                         if let Some(builds_ty) = fields.get("builds") {
                             match builds_ty {
-                                Type::List(inner) if matches!(**inner, Type::Build | Type::Any) => {}
+                                Type::List(inner) if matches!(**inner, Type::Build | Type::Any) => {
+                                }
                                 other => {
                                     return Err(Diagnostic::new(
                                         DiagnosticKind::TypeError,
@@ -1873,8 +1946,7 @@ impl TypeChecker {
                         )),
                     };
                 }
-                "sort" | "reverse" | "head" | "tail" | "optionals" | "foldl" | "has"
-                | "getOr" => {
+                "sort" | "reverse" | "head" | "tail" | "optionals" | "foldl" | "has" | "getOr" => {
                     return self.check_list_record_builtin(name, args, span, self_ty, super_ty);
                 }
                 "filter" | "any" | "all" => {
@@ -1907,7 +1979,10 @@ impl TypeChecker {
                         other => {
                             return Err(Diagnostic::new(
                                 DiagnosticKind::TypeError,
-                                format!("{} expects a function as first argument, found {}", name, other),
+                                format!(
+                                    "{} expects a function as first argument, found {}",
+                                    name, other
+                                ),
                                 args[0].span,
                             ));
                         }
@@ -1919,7 +1994,10 @@ impl TypeChecker {
                         Type::Any => Ok(Type::List(Box::new(Type::Any))),
                         other => Err(Diagnostic::new(
                             DiagnosticKind::TypeError,
-                            format!("{} expects a List as second argument, found {}", name, other),
+                            format!(
+                                "{} expects a List as second argument, found {}",
+                                name, other
+                            ),
                             args[1].span,
                         )),
                     };
@@ -1938,7 +2016,10 @@ impl TypeChecker {
                         Type::List(_) | Type::Str | Type::Any => Ok(Type::Bool),
                         other => Err(Diagnostic::new(
                             DiagnosticKind::TypeError,
-                            format!("contains expects a List or String as first argument, found {}", other),
+                            format!(
+                                "contains expects a List or String as first argument, found {}",
+                                other
+                            ),
                             args[0].span,
                         )),
                     };
@@ -2059,7 +2140,10 @@ impl TypeChecker {
                         }),
                         other => Err(Diagnostic::new(
                             DiagnosticKind::TypeError,
-                            format!("mapValues expects a Record as second argument, found {}", other),
+                            format!(
+                                "mapValues expects a Record as second argument, found {}",
+                                other
+                            ),
                             args[1].span,
                         )),
                     };
@@ -2164,12 +2248,7 @@ impl TypeChecker {
                     if !is_assignable(a, p) {
                         return Err(Diagnostic::new(
                             DiagnosticKind::TypeError,
-                            format!(
-                                "argument {} has type {}, expected {}",
-                                i + 1,
-                                a,
-                                p
-                            ),
+                            format!("argument {} has type {}, expected {}", i + 1, a, p),
                             args[i].span,
                         ));
                     }
@@ -2198,7 +2277,10 @@ impl TypeChecker {
 fn expr_uses_self(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::SelfRef => true,
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Path(_) | ExprKind::Var(_)
+        ExprKind::Int(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Path(_)
+        | ExprKind::Var(_)
         | ExprKind::SuperRef => false,
         ExprKind::Str(parts) | ExprKind::Cmd(parts) => parts.iter().any(|p| match p {
             StringPart::Literal(_) => false,
@@ -2384,8 +2466,10 @@ mod specialization_tests {
 
     #[test]
     fn literal_juxtaposition_is_application() {
-        let (types, out) = check_and_eval("let g = \\s -> \"${s}!\"\nlet z = g \"hi\"\nlet n = (\\x -> x + 1) 1\n")
-            .unwrap();
+        let (types, out) = check_and_eval(
+            "let g = \\s -> \"${s}!\"\nlet z = g \"hi\"\nlet n = (\\x -> x + 1) 1\n",
+        )
+        .unwrap();
         assert!(!types.contains_key("_"), "no stray top-level expression");
         assert_eq!(out.bindings["z"].to_string(), "\"hi!\"");
         assert_eq!(out.bindings["n"].to_string(), "2");
@@ -2394,7 +2478,11 @@ mod specialization_tests {
     #[test]
     fn unannotated_lambda_is_checked_at_call_site() {
         let err = check_only("let f = \\a -> a + 1\nlet y = f \"s\"\n").unwrap_err();
-        assert!(err.message.contains("calling 'f' with (String)"), "{}", err.message);
+        assert!(
+            err.message.contains("calling 'f' with (String)"),
+            "{}",
+            err.message
+        );
         // Well-typed calls still pass and get a precise result type.
         let types = check_only("let wrap = \\x -> [x]\nlet a = wrap 1\n").unwrap();
         assert_eq!(types["a"].to_string(), "List<Int>");
@@ -2441,7 +2529,12 @@ mod multi_error_tests {
         )
         .unwrap();
         let (types, diags) = TypeChecker::new().check_program_all(&prog);
-        assert_eq!(diags.len(), 2, "{:?}", diags.iter().map(|d| &d.message).collect::<Vec<_>>());
+        assert_eq!(
+            diags.len(),
+            2,
+            "{:?}",
+            diags.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
         // `w = y` must not report "undefined variable 'y'".
         assert!(diags.iter().all(|d| !d.message.contains("undefined")));
         assert_eq!(types["ok"].to_string(), "Int");
@@ -2489,7 +2582,9 @@ let t = tail(pkgs)
         assert!(check_only("let xs = map(\\x -> x + 1, [\"a\"])\n").is_err());
         assert!(check_only("let b = foldl(\\a, x -> a ++ x, 0, [1])\n").is_err());
         assert!(check_only("let r = {name = \"x\"}\nlet b = getOr(r, \"name\", 3)\n").is_err());
-        let types = check_only("let ys = map(\\x -> [x], [1])\nlet zs = filter(\\x -> x > 1, [1, 2])\n").unwrap();
+        let types =
+            check_only("let ys = map(\\x -> [x], [1])\nlet zs = filter(\\x -> x > 1, [1, 2])\n")
+                .unwrap();
         assert_eq!(types["ys"].to_string(), "List<List<Int>>");
         assert_eq!(types["zs"].to_string(), "List<Int>");
     }
@@ -2497,15 +2592,29 @@ let t = tail(pkgs)
     #[test]
     fn lambdas_are_checked_against_function_annotations() {
         use crate::lang::check_only;
-        let types = check_only("let add: fn(Int, Int) -> Int = \\a, b -> a + b\nlet n = add(1, 2)").unwrap();
+        let types = check_only("let add: fn(Int, Int) -> Int = \\a, b -> a + b\nlet n = add(1, 2)")
+            .unwrap();
         assert_eq!(types["add"].to_string(), "fn(Int, Int) -> Int");
         let err = check_only("let f: fn(Int, Int) -> Int = \\a, b -> a ++ b").unwrap_err();
-        assert!(err.message.contains("cannot concatenate"), "{}", err.message);
+        assert!(
+            err.message.contains("cannot concatenate"),
+            "{}",
+            err.message
+        );
         let err = check_only("let f: fn(Int) -> String = \\a -> a + 1").unwrap_err();
-        assert!(err.message.contains("annotation expects fn(Int) -> String"), "{}", err.message);
+        assert!(
+            err.message.contains("annotation expects fn(Int) -> String"),
+            "{}",
+            err.message
+        );
         let err = check_only("let w: fn(Int) -> Int = \\a -> a\nlet bad = w(\"s\")").unwrap_err();
-        assert!(err.message.contains("argument 1 has type String"), "{}", err.message);
-        assert!(check_only("let u = let g: fn(String) -> String = \\s -> upper s in g(\"x\")").is_ok());
+        assert!(
+            err.message.contains("argument 1 has type String"),
+            "{}",
+            err.message
+        );
+        assert!(
+            check_only("let u = let g: fn(String) -> String = \\s -> upper s in g(\"x\")").is_ok()
+        );
     }
 }
-

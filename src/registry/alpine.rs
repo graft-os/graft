@@ -40,13 +40,18 @@ pub fn load_alpine_index(
                     mirror, release_tag, repo, domain.arch
                 );
                 let base_url = format!("{}/{}/{}/{}", mirror, release_tag, repo, domain.arch);
-                let cache_file = cache_dir
-                    .join("indices")
-                    .join(format!("alpine-{}-{}-{}.tar.gz", release_tag, repo, domain.arch));
+                let cache_file = cache_dir.join("indices").join(format!(
+                    "alpine-{}-{}-{}.tar.gz",
+                    release_tag, repo, domain.arch
+                ));
                 s.spawn(move || -> Result<(String, String), String> {
                     let bytes = if cache_is_fresh(&cache_file, false, refresh) {
                         fs::read(&cache_file).map_err(|e| {
-                            format!("failed reading cached index {}: {}", cache_file.display(), e)
+                            format!(
+                                "failed reading cached index {}: {}",
+                                cache_file.display(),
+                                e
+                            )
                         })?
                     } else {
                         eprintln!("  [fetch] {}", index_url);
@@ -59,8 +64,11 @@ pub fn load_alpine_index(
                             .chars()
                             .filter(|c| c.is_ascii_alphanumeric())
                             .collect::<String>();
-                        let tmp = cache_file
-                            .with_extension(format!("tmp-{}-{}", std::process::id(), tid));
+                        let tmp = cache_file.with_extension(format!(
+                            "tmp-{}-{}",
+                            std::process::id(),
+                            tid
+                        ));
                         if fs::write(&tmp, &buf).is_ok() {
                             let _ = fs::rename(&tmp, &cache_file);
                         }
@@ -240,8 +248,8 @@ D:!dash-binsh
         let dash = idx.get_latest("dash-binsh").unwrap();
         assert!(dash.depends.is_empty());
         assert_eq!(dash.conflicts, vec!["busybox-binsh"]);
-        let err = solver::resolve(&idx, &["dash-binsh".into(), "busybox-binsh".into()])
-            .unwrap_err();
+        let err =
+            solver::resolve(&idx, &["dash-binsh".into(), "busybox-binsh".into()]).unwrap_err();
         assert!(err.contains("conflict"), "{}", err);
     }
 }

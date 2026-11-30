@@ -340,7 +340,11 @@ fn build_dep_inputs_in_dag(
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
-                if first_err.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                if first_err
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some()
+                {
                     break;
                 }
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -636,10 +640,11 @@ fn run_build_with_inputs_opts(
     }
     let _job_permit = dag.map(|ctx| ctx.jobs.acquire());
 
-    let tmp_root = store
-        .root
-        .join("builds")
-        .join(format!(".tmp-{}-{}", input_hash, next_build_tmp_tag()));
+    let tmp_root =
+        store
+            .root
+            .join("builds")
+            .join(format!(".tmp-{}-{}", input_hash, next_build_tmp_tag()));
     let tmp_out = tmp_root.join("out");
     let tmp_work = tmp_root.join("work");
     fs::create_dir_all(&tmp_out).map_err(|e| format!("mkdir build out: {}", e))?;
@@ -656,7 +661,8 @@ fn run_build_with_inputs_opts(
     }
 
     let mut vars = spec.vars.clone();
-    vars.entry("TZ".to_string()).or_insert_with(|| "UTC".to_string());
+    vars.entry("TZ".to_string())
+        .or_insert_with(|| "UTC".to_string());
     vars.insert("GRAFT_BUILD_NAME".to_string(), spec.name.clone());
 
     let mounted_inputs: Vec<(String, String, PathBuf)> = dep_inputs
@@ -740,7 +746,11 @@ fn run_build_with_inputs_opts(
             runtime::exec_in_rootfs(
                 &tc_rootfs,
                 "sh",
-                &["-eu".to_string(), "-c".to_string(), spec.run.rendered.clone()],
+                &[
+                    "-eu".to_string(),
+                    "-c".to_string(),
+                    spec.run.rendered.clone(),
+                ],
                 &vars,
                 None,
                 Some(IsolationBackend::DirectLoader),
@@ -765,8 +775,7 @@ fn run_build_with_inputs_opts(
     }
     fs::create_dir_all(&build_root).map_err(|e| format!("mkdir build root: {}", e))?;
     fs::rename(&tmp_out, &out_dir).map_err(|e| format!("commit build output: {}", e))?;
-    fs::write(&ca_marker, &output_ca_hash)
-        .map_err(|e| format!("write ca hash marker: {}", e))?;
+    fs::write(&ca_marker, &output_ca_hash).map_err(|e| format!("write ca hash marker: {}", e))?;
     let _ = fs::remove_dir_all(&tmp_root);
 
     Ok(BuildResult {
@@ -941,7 +950,10 @@ fn run_bwrap_build(
         .arg("--setenv")
         .arg("GRAFT_ENV")
         .arg("1");
-    if tc_rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file() {
+    if tc_rootfs
+        .join("etc/ssl/certs/ca-certificates.crt")
+        .is_file()
+    {
         cmd.arg("--setenv")
             .arg("SSL_CERT_FILE")
             .arg("/etc/ssl/certs/ca-certificates.crt");
@@ -1039,7 +1051,10 @@ fn run_unshare_build(
         .env("HOME", "/tmp")
         .env("LANG", "C.UTF-8")
         .env("GRAFT_ENV", "1");
-    if tc_rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file() {
+    if tc_rootfs
+        .join("etc/ssl/certs/ca-certificates.crt")
+        .is_file()
+    {
         cmd.env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt");
     }
     for (k, v) in vars {
@@ -1052,13 +1067,19 @@ fn run_unshare_build(
 fn should_skip_src_entry(name: &str) -> bool {
     matches!(
         name,
-        ".git" | "target" | "build" | "builddir" | "result" | "node_modules" | ".graft" | ".graft-os"
+        ".git"
+            | "target"
+            | "build"
+            | "builddir"
+            | "result"
+            | "node_modules"
+            | ".graft"
+            | ".graft-os"
     )
 }
 
 fn collect_entries(root: &Path, cur: &Path, out: &mut Vec<HashEntry>) -> Result<(), String> {
-    let meta =
-        fs::symlink_metadata(cur).map_err(|e| format!("lstat {}: {}", cur.display(), e))?;
+    let meta = fs::symlink_metadata(cur).map_err(|e| format!("lstat {}: {}", cur.display(), e))?;
     let ft = meta.file_type();
     if ft.is_symlink() {
         let rel = cur
@@ -1106,8 +1127,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         }
         let s = entry.path();
         let d = dst.join(&fname);
-        let meta =
-            fs::symlink_metadata(&s).map_err(|e| format!("lstat {}: {}", s.display(), e))?;
+        let meta = fs::symlink_metadata(&s).map_err(|e| format!("lstat {}: {}", s.display(), e))?;
         if meta.file_type().is_symlink() {
             if let Ok(target) = fs::read_link(&s) {
                 let _ = std::os::unix::fs::symlink(target, &d);
@@ -1158,15 +1178,14 @@ mod tests {
 
     #[test]
     fn streaming_hash_matches_in_memory_hash_for_large_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "graft-stream-hash-{}",
-            next_build_tmp_tag()
-        ));
+        let dir = std::env::temp_dir().join(format!("graft-stream-hash-{}", next_build_tmp_tag()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("big.bin");
         // > 3 chunks (200 KiB)
-        let data: Vec<u8> = (0..200_000usize).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        let data: Vec<u8> = (0..200_000usize)
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
         fs::write(&file, &data).unwrap();
 
         let streamed = crate::store::sha256_file(&file).unwrap();
@@ -1261,7 +1280,14 @@ mod tests {
             }
         });
 
-        assert_eq!(runs.load(Ordering::SeqCst), 1, "diamond node must execute exactly once");
-        assert!(peak.load(Ordering::SeqCst) <= 2, "semaphore must cap concurrent jobs to 2");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "diamond node must execute exactly once"
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "semaphore must cap concurrent jobs to 2"
+        );
     }
 }

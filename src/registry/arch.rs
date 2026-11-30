@@ -76,7 +76,11 @@ pub fn cachyos_repos(level: &str) -> Result<(&'static str, Vec<&'static str>), S
         )),
         "znver4" => Ok((
             "znver4",
-            vec!["cachyos-znver4", "cachyos-core-znver4", "cachyos-extra-znver4"],
+            vec![
+                "cachyos-znver4",
+                "cachyos-core-znver4",
+                "cachyos-extra-znver4",
+            ],
         )),
         "x86_64" | "generic" | "latest" => Ok(("x86_64", vec![])),
         other => Err(format!(
@@ -193,8 +197,11 @@ pub fn load_arch_index(
                                     .chars()
                                     .filter(|c| c.is_ascii_alphanumeric())
                                     .collect::<String>();
-                                let tmp = cache_file
-                                    .with_extension(format!("tmp-{}-{}", std::process::id(), tid));
+                                let tmp = cache_file.with_extension(format!(
+                                    "tmp-{}-{}",
+                                    std::process::id(),
+                                    tid
+                                ));
                                 if fs::write(&tmp, &buf).is_ok() {
                                     let _ = fs::rename(&tmp, &cache_file);
                                 }
@@ -251,17 +258,22 @@ pub fn load_arch_index(
 /// declared closure, so model the assumption explicitly: everything links glibc, and glibc now
 /// pulls GCC's runtime (`libgcc` + `libstdc++` on current Arch, `gcc-libs` before the split).
 fn add_implicit_base_runtime(index: &mut RegistryIndex) {
-    let implicit: Vec<&str> = if index.packages.contains_key("libgcc") && index.packages.contains_key("libstdc++") {
-        vec!["libgcc", "libstdc++"]
-    } else if index.packages.contains_key("gcc-libs") {
-        vec!["gcc-libs"]
-    } else {
-        return;
-    };
+    let implicit: Vec<&str> =
+        if index.packages.contains_key("libgcc") && index.packages.contains_key("libstdc++") {
+            vec!["libgcc", "libstdc++"]
+        } else if index.packages.contains_key("gcc-libs") {
+            vec!["gcc-libs"]
+        } else {
+            return;
+        };
     if let Some(versions) = index.packages.get_mut("glibc") {
         for v in versions {
             for dep in &implicit {
-                if !v.depends.iter().any(|d| crate::registry::strip_version_constraint(d) == *dep) {
+                if !v
+                    .depends
+                    .iter()
+                    .any(|d| crate::registry::strip_version_constraint(d) == *dep)
+                {
                     v.depends.push(dep.to_string());
                 }
             }

@@ -386,8 +386,10 @@ impl<'a> Lexer<'a> {
                     }
                     self.pos += c.len_utf8();
                 }
-                self.comments
-                    .push(Span::new(self.base_offset + start, self.base_offset + self.pos));
+                self.comments.push(Span::new(
+                    self.base_offset + start,
+                    self.base_offset + self.pos,
+                ));
                 continue;
             }
             // `#` line comment (also convenient!)
@@ -399,8 +401,10 @@ impl<'a> Lexer<'a> {
                     }
                     self.pos += c.len_utf8();
                 }
-                self.comments
-                    .push(Span::new(self.base_offset + start, self.base_offset + self.pos));
+                self.comments.push(Span::new(
+                    self.base_offset + start,
+                    self.base_offset + self.pos,
+                ));
                 continue;
             }
             // `/* ... */` block comment
@@ -423,8 +427,10 @@ impl<'a> Lexer<'a> {
                         Span::new(self.base_offset + start, self.base_offset + self.pos),
                     ));
                 }
-                self.comments
-                    .push(Span::new(self.base_offset + start, self.base_offset + self.pos));
+                self.comments.push(Span::new(
+                    self.base_offset + start,
+                    self.base_offset + self.pos,
+                ));
                 continue;
             }
             break;
@@ -793,7 +799,8 @@ mod tests {
 
     #[test]
     fn multiline_string_dedents_and_preserves_shell_escapes() {
-        let src = "let s = \"\"\"\n    echo \"hi ${name}\"\n    echo \"\\${HOME:-/tmp}\\n\"\n  \"\"\"";
+        let src =
+            "let s = \"\"\"\n    echo \"hi ${name}\"\n    echo \"\\${HOME:-/tmp}\\n\"\n  \"\"\"";
         let toks = Lexer::new(src).tokenize().expect("should lex multiline");
         let parts = match &toks[3].kind {
             TokenKind::StringParts(p) => p,

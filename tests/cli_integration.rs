@@ -109,7 +109,11 @@ fn cli_init_doctor_store_profile_home_and_gc_work_offline() {
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
     assert!(String::from_utf8_lossy(&init.stdout).contains("Python Debian Trixie"));
 
     // `graft check` with no args defaults to `./graft.graft` (matching `graft init` instructions!)
@@ -119,7 +123,11 @@ fn cli_init_doctor_store_profile_home_and_gc_work_offline() {
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
 
     // `graft eval --json` with no args also defaults to `./graft.graft`
     let eval_default = Command::new(graft_bin())
@@ -128,7 +136,11 @@ fn cli_init_doctor_store_profile_home_and_gc_work_offline() {
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(eval_default.status.success(), "{}", String::from_utf8_lossy(&eval_default.stderr));
+    assert!(
+        eval_default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&eval_default.stderr)
+    );
 
     // Refuses overwrite without --force
     let init2 = Command::new(graft_bin())
@@ -247,14 +259,22 @@ let default = shell {
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(si.status.success(), "{}", String::from_utf8_lossy(&si.stderr));
+    assert!(
+        si.status.success(),
+        "{}",
+        String::from_utf8_lossy(&si.stderr)
+    );
 
     let rm = Command::new(graft_bin())
         .args(["remove", "graft"])
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(rm.status.success(), "{}", String::from_utf8_lossy(&rm.stderr));
+    assert!(
+        rm.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rm.stderr)
+    );
 
     let diff = Command::new(graft_bin())
         .args(["profile", "diff", "1", "2"])
@@ -275,9 +295,17 @@ let default = shell {
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(gc.status.success(), "{}", String::from_utf8_lossy(&gc.stderr));
+    assert!(
+        gc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gc.stderr)
+    );
     let gc_out = String::from_utf8_lossy(&gc.stdout);
-    assert!(gc_out.contains("Pruned profile generation(s): [1]"), "{}", gc_out);
+    assert!(
+        gc_out.contains("Pruned profile generation(s): [1]"),
+        "{}",
+        gc_out
+    );
     assert!(gc_out.contains("Removed packages : 1"), "{}", gc_out);
 
     // Offline mode refuses network fetches immediately and `store clean-cache` clears indices only
@@ -298,7 +326,11 @@ let default = shell {
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
     assert!(String::from_utf8_lossy(&clean.stdout).contains("Cleared 1 cached index file(s)"));
     assert!(!store.join("indices/fake-index.gz").exists());
 
@@ -402,7 +434,11 @@ let default = home {{
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
     assert!(!home_dir.join(".bashrc.graft-backup").exists());
 
     // Switch generation #1
@@ -412,7 +448,11 @@ let default = home {{
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(sw1.status.success(), "{}", String::from_utf8_lossy(&sw1.stderr));
+    assert!(
+        sw1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sw1.stderr)
+    );
     assert!(home_dir.join(".bashrc.graft-backup").exists());
     assert!(fs::read_to_string(home_dir.join(".bashrc"))
         .unwrap()
@@ -447,7 +487,11 @@ let default = home {{
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(sw2.status.success(), "{}", String::from_utf8_lossy(&sw2.stderr));
+    assert!(
+        sw2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sw2.stderr)
+    );
     assert!(fs::read_to_string(home_dir.join(".bashrc"))
         .unwrap()
         .contains("managed gen 2"));
@@ -458,7 +502,11 @@ let default = home {{
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(diff.status.success(), "{}", String::from_utf8_lossy(&diff.stderr));
+    assert!(
+        diff.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
     let diff_out = String::from_utf8_lossy(&diff.stdout);
     assert!(diff_out.contains("EDITOR"), "{}", diff_out);
     assert!(diff_out.contains(".bashrc"), "{}", diff_out);
@@ -469,7 +517,11 @@ let default = home {{
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(rb.status.success(), "{}", String::from_utf8_lossy(&rb.stderr));
+    assert!(
+        rb.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rb.stderr)
+    );
     assert!(fs::read_to_string(home_dir.join(".bashrc"))
         .unwrap()
         .contains("managed gen 1"));
@@ -480,7 +532,11 @@ let default = home {{
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(pr1.status.success(), "{}", String::from_utf8_lossy(&pr1.stderr));
+    assert!(
+        pr1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pr1.stderr)
+    );
     assert!(String::from_utf8_lossy(&pr1.stdout).contains("No old home generations"));
 
     // Switch back to #2 and prune keeping 1 -> removes #1 cleanly
@@ -495,7 +551,11 @@ let default = home {{
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(pr2.status.success(), "{}", String::from_utf8_lossy(&pr2.stderr));
+    assert!(
+        pr2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pr2.stderr)
+    );
     assert!(String::from_utf8_lossy(&pr2.stdout).contains("Pruned 1 home generation(s): [1]"));
 
     // Lock `home.graft`, verify `--check`, and replay `home switch --locked` 100% offline!
@@ -509,7 +569,11 @@ let default = home {{
         .env("GRAFT_OFFLINE", "1")
         .output()
         .unwrap();
-    assert!(lk.status.success(), "{}", String::from_utf8_lossy(&lk.stderr));
+    assert!(
+        lk.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lk.stderr)
+    );
     let lkc = Command::new(graft_bin())
         .args(["lock", "--check"])
         .arg(&cfg)
@@ -518,7 +582,11 @@ let default = home {{
         .env("GRAFT_STORE", &store)
         .output()
         .unwrap();
-    assert!(lkc.status.success(), "{}", String::from_utf8_lossy(&lkc.stderr));
+    assert!(
+        lkc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lkc.stderr)
+    );
     let sw_locked = Command::new(graft_bin())
         .args(["home", "switch", "--locked"])
         .arg(&cfg)
@@ -548,7 +616,11 @@ let default = home {{
             .unwrap();
         assert!(comp.status.success(), "completions {} failed", sh);
         let out = String::from_utf8_lossy(&comp.stdout);
-        assert!(out.contains("develop") && out.contains("upgrade"), "{}", out);
+        assert!(
+            out.contains("develop") && out.contains("upgrade"),
+            "{}",
+            out
+        );
     }
     let bad_comp = Command::new(graft_bin())
         .args(["completions", "tcsh"])
@@ -604,16 +676,28 @@ fn cli_check_emits_json_and_github_annotations() {
 fn language_reference_examples_evaluate() {
     let doc = fs::read_to_string(manifest_dir().join("docs/language.md")).unwrap();
     let dir = temp_dir("doc-examples");
-    fs::copy(manifest_dir().join("examples/common.graft"), dir.join("common.graft")).unwrap();
+    fs::copy(
+        manifest_dir().join("examples/common.graft"),
+        dir.join("common.graft"),
+    )
+    .unwrap();
     // The `repos` example references a vendor key relative to the file.
     fs::create_dir_all(dir.join("keys")).unwrap();
-    fs::copy(manifest_dir().join("examples/keys/docker.asc"), dir.join("keys/docker.asc")).unwrap();
+    fs::copy(
+        manifest_dir().join("examples/keys/docker.asc"),
+        dir.join("keys/docker.asc"),
+    )
+    .unwrap();
     let mut count = 0;
     for (i, block) in doc.split("```ml\n").skip(1).enumerate() {
         let code = block.split("```").next().unwrap();
         let file = dir.join(format!("block{}.graft", i));
         fs::write(&file, code).unwrap();
-        let out = Command::new(graft_bin()).arg("eval").arg(&file).output().unwrap();
+        let out = Command::new(graft_bin())
+            .arg("eval")
+            .arg(&file)
+            .output()
+            .unwrap();
         assert!(
             out.status.success(),
             "docs/language.md block {} failed:\n{}\n{}",
@@ -661,13 +745,13 @@ fn cli_mock_http_e2e_lock_verify_offline_install_and_gc() {
     let base_apk = make_targz(&[
         ("usr/bin/base-tool", 0o755, b"#!/bin/sh\necho base-ok\n"),
         ("bin/sh", 0o755, b"\x7fELF-static-sh-stub"),
-        ("lib/ld-musl-x86_64.so.1", 0o755, b"\x7fELF-musl-loader-stub"),
+        (
+            "lib/ld-musl-x86_64.so.1",
+            0o755,
+            b"\x7fELF-musl-loader-stub",
+        ),
     ]);
-    let app_apk = make_targz(&[(
-        "usr/bin/app-tool",
-        0o755,
-        b"#!/bin/sh\necho app-ok\n",
-    )]);
+    let app_apk = make_targz(&[("usr/bin/app-tool", 0o755, b"#!/bin/sh\necho app-ok\n")]);
 
     let main_index_text = format!(
         "C:Q1base==\nP:base-tool\nV:1.0-r0\nA:x86_64\nS:{}\nI:4096\nT:Base helper tool\nL:MIT\n\n\
@@ -729,11 +813,7 @@ fn cli_mock_http_e2e_lock_verify_offline_install_and_gc() {
                                 Ok(0) | Err(_) => break,
                                 Ok(_) => {}
                             }
-                            let path = req_line
-                                .split_whitespace()
-                                .nth(1)
-                                .unwrap_or("")
-                                .to_string();
+                            let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
                             loop {
                                 let mut hdr = String::new();
                                 match reader.read_line(&mut hdr) {

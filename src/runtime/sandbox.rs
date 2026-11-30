@@ -174,8 +174,8 @@ fn hardlink_tree(src: &Path, dst: &Path) -> Result<(), String> {
         };
         let ft = meta.file_type();
         if ft.is_symlink() {
-            let target = fs::read_link(&sp)
-                .map_err(|e| format!("read_link {}: {}", sp.display(), e))?;
+            let target =
+                fs::read_link(&sp).map_err(|e| format!("read_link {}: {}", sp.display(), e))?;
             if dp.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&dp);
             }
@@ -295,7 +295,10 @@ fn run_canonical_activation_triggers(rootfs: &Path) -> Result<(), String> {
 
     // 1. GSettings schemas
     if rootfs.join("usr/share/glib-2.0/schemas").is_dir() {
-        run_in_root("/usr/bin/glib-compile-schemas", &["/usr/share/glib-2.0/schemas"]);
+        run_in_root(
+            "/usr/bin/glib-compile-schemas",
+            &["/usr/share/glib-2.0/schemas"],
+        );
     }
 
     // 2. GDK-Pixbuf loaders.cache
@@ -373,7 +376,11 @@ pub fn materialize_activated_sandbox_rootfs(
 
     let envs_dir = store_root.join("envs");
     fs::create_dir_all(&envs_dir).map_err(|e| format!("mkdir envs: {}", e))?;
-    let tmp_dir = envs_dir.join(format!(".tmp-act-{}-{}", &act_hash[..12], std::process::id()));
+    let tmp_dir = envs_dir.join(format!(
+        ".tmp-act-{}-{}",
+        &act_hash[..12],
+        std::process::id()
+    ));
     let tmp_rootfs = tmp_dir.join("rootfs");
     if tmp_dir.exists() {
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -413,8 +420,7 @@ pub fn write_sandbox_shims(
     opts: &SandboxOptions,
     extra_ro_binds: &[String],
 ) -> Result<Vec<String>, String> {
-    fs::create_dir_all(shim_dir)
-        .map_err(|e| format!("mkdir {}: {}", shim_dir.display(), e))?;
+    fs::create_dir_all(shim_dir).map_err(|e| format!("mkdir {}: {}", shim_dir.display(), e))?;
     fs::create_dir_all(spec_dir_host)
         .map_err(|e| format!("mkdir {}: {}", spec_dir_host.display(), e))?;
 
@@ -451,11 +457,8 @@ pub fn write_sandbox_shims(
             }
             let target_rel = format!("{}/{}", bin_sub, name);
             let spec_file_host = spec_dir_host.join(format!("{}.json", name));
-            let spec_file_runtime = format!(
-                "{}/{}.json",
-                spec_dir_runtime.trim_end_matches('/'),
-                name
-            );
+            let spec_file_runtime =
+                format!("{}/{}.json", spec_dir_runtime.trim_end_matches('/'), name);
 
             let spec = LaunchSpec {
                 argv0: name.clone(),
@@ -497,7 +500,11 @@ pub fn write_sandbox_shims(
 
 /// Rewrites `Exec=` and `TryExec=` lines in `.desktop` and D-Bus `.service` files to point at
 /// `<shim_prefix>/<bin>` whenever the referenced binary is in `exposed_bins`.
-pub fn rewrite_export_exec_lines(content: &str, shim_prefix: &str, exposed_bins: &[String]) -> String {
+pub fn rewrite_export_exec_lines(
+    content: &str,
+    shim_prefix: &str,
+    exposed_bins: &[String],
+) -> String {
     rewrite_exec_lines(content, shim_prefix, exposed_bins).0
 }
 
@@ -624,7 +631,10 @@ fn copy_dir_merge_no_clobber(src: &Path, dst: &Path) -> Result<(), String> {
 /// Installs `graft-exec` at `dst` atomically (temp file + rename): `dst` may be the binary of a
 /// running `graft-hostd`, and writing into an executing file fails with `ETXTBSY`.
 pub fn install_exec_binary(src: &Path, dst: &Path) -> Result<(), String> {
-    if fs::canonicalize(src).ok().is_some_and(|s| fs::canonicalize(dst).ok() == Some(s)) {
+    if fs::canonicalize(src)
+        .ok()
+        .is_some_and(|s| fs::canonicalize(dst).ok() == Some(s))
+    {
         return Ok(());
     }
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
@@ -760,7 +770,10 @@ mod tests {
         if !bwrap_ok {
             // Without bwrap the activation must fail instead of caching a trigger-less root.
             assert!(res.is_err());
-            assert!(!store_root.join("envs").join(activated_env_hash("deadbeef1234")).exists());
+            assert!(!store_root
+                .join("envs")
+                .join(activated_env_hash("deadbeef1234"))
+                .exists());
             let _ = fs::remove_dir_all(&base);
             return;
         }
@@ -817,15 +830,33 @@ mod tests {
         .unwrap();
         fs::create_dir_all(rootfs.join("usr/share/icons/hicolor/48x48/apps")).unwrap();
         fs::create_dir_all(rootfs.join("usr/share/icons/Adwaita/48x48")).unwrap();
-        fs::write(rootfs.join("usr/share/icons/hicolor/48x48/apps/ghostty.png"), b"PNG").unwrap();
-        fs::write(rootfs.join("usr/share/icons/hicolor/index.theme"), b"[Icon Theme]").unwrap();
-        fs::write(rootfs.join("usr/share/icons/Adwaita/index.theme"), b"[Icon Theme]").unwrap();
+        fs::write(
+            rootfs.join("usr/share/icons/hicolor/48x48/apps/ghostty.png"),
+            b"PNG",
+        )
+        .unwrap();
+        fs::write(
+            rootfs.join("usr/share/icons/hicolor/index.theme"),
+            b"[Icon Theme]",
+        )
+        .unwrap();
+        fs::write(
+            rootfs.join("usr/share/icons/Adwaita/index.theme"),
+            b"[Icon Theme]",
+        )
+        .unwrap();
 
         let share_dst = base.join("share");
         export_sandbox_assets(&share_dst, &rootfs, "/usr/local/bin", &["ghostty".into()]).unwrap();
-        assert!(!share_dst.join("dbus-1/services/ca.desrt.dconf.service").exists());
-        assert!(!share_dst.join("applications/org.fcitx.Fcitx5.desktop").exists());
-        assert!(share_dst.join("icons/hicolor/48x48/apps/ghostty.png").is_file());
+        assert!(!share_dst
+            .join("dbus-1/services/ca.desrt.dconf.service")
+            .exists());
+        assert!(!share_dst
+            .join("applications/org.fcitx.Fcitx5.desktop")
+            .exists());
+        assert!(share_dst
+            .join("icons/hicolor/48x48/apps/ghostty.png")
+            .is_file());
         assert!(!share_dst.join("icons/hicolor/index.theme").exists());
         assert!(!share_dst.join("icons/Adwaita").exists());
 
@@ -837,7 +868,11 @@ mod tests {
             "{}",
             desktop
         );
-        assert!(desktop.contains("TryExec=/usr/local/bin/ghostty\n"), "{}", desktop);
+        assert!(
+            desktop.contains("TryExec=/usr/local/bin/ghostty\n"),
+            "{}",
+            desktop
+        );
 
         let dbus =
             fs::read_to_string(share_dst.join("dbus-1/services/com.mitchellh.ghostty.service"))

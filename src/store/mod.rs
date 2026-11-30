@@ -278,9 +278,7 @@ impl StoreLock {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     {
-                        let _guard = LOCK_RECLAIM_GUARD
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
+                        let _guard = LOCK_RECLAIM_GUARD.lock().unwrap_or_else(|p| p.into_inner());
                         if is_lock_stale(&lock_path) {
                             let _ = fs::remove_file(&lock_path);
                             continue;
@@ -474,7 +472,11 @@ impl Store {
             }
             if !found_for_root {
                 if let Some((prefix, _)) = root.split_once('-') {
-                    if rootfs.join("usr/bin").join(prefix).symlink_metadata().is_ok()
+                    if rootfs
+                        .join("usr/bin")
+                        .join(prefix)
+                        .symlink_metadata()
+                        .is_ok()
                         || rootfs.join("bin").join(prefix).symlink_metadata().is_ok()
                     {
                         let p = prefix.to_string();
@@ -714,10 +716,10 @@ impl Store {
 
         let pkg_dir = self.package_dir(&sha256);
         if !self.package_ready(&sha256) {
-            let tmp_dir = self
-                .root
-                .join("packages")
-                .join(format!(".tmp-{}-{}", sha256, next_tmp_tag()));
+            let tmp_dir =
+                self.root
+                    .join("packages")
+                    .join(format!(".tmp-{}-{}", sha256, next_tmp_tag()));
             if tmp_dir.exists() {
                 let _ = fs::remove_dir_all(&tmp_dir);
             }
@@ -896,11 +898,17 @@ impl Store {
                 lzma_rs::xz_decompress(&mut reader, &mut out)
                     .map_err(|e| match e {
                         lzma_rs::error::Error::IoError(io) => io,
-                        other => std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string()),
+                        other => {
+                            std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string())
+                        }
                     })
                     .and_then(|()| out.flush())
             });
-            let mut pipe = ChannelReader { rx, cur: Vec::new(), pos: 0 };
+            let mut pipe = ChannelReader {
+                rx,
+                cur: Vec::new(),
+                pos: 0,
+            };
             let extracted = self.extract_tar_reader(&mut pipe, dest_dir);
             if extracted.is_ok() {
                 // Consume trailing padding so the decoder reaches the end of the xz stream and
@@ -925,8 +933,8 @@ impl Store {
     /// Streaming `.deb` (`ar`) extractor that reads `ar` member headers from disk and streams
     /// `data.tar.*` directly into the CAS tar extractor.
     fn extract_deb_file(&self, deb_path: &Path, dest_dir: &Path) -> Result<(), String> {
-        let mut file = fs::File::open(deb_path)
-            .map_err(|e| format!("open {}: {}", deb_path.display(), e))?;
+        let mut file =
+            fs::File::open(deb_path).map_err(|e| format!("open {}: {}", deb_path.display(), e))?;
         let mut magic = [0u8; 8];
         file.read_exact(&mut magic)
             .map_err(|_| "invalid .deb archive: missing ar magic header".to_string())?;
@@ -1009,8 +1017,8 @@ impl Store {
 
     /// Streaming `.apk` / `.tar.gz` extractor handling concatenated gzip tar streams directly from disk.
     fn extract_apk_file(&self, apk_path: &Path, dest_dir: &Path) -> Result<(), String> {
-        let file = fs::File::open(apk_path)
-            .map_err(|e| format!("open {}: {}", apk_path.display(), e))?;
+        let file =
+            fs::File::open(apk_path).map_err(|e| format!("open {}: {}", apk_path.display(), e))?;
         let mut reader = BufReader::new(file);
         loop {
             let buf = reader
@@ -1136,7 +1144,10 @@ impl Store {
             let uid = entry.header().uid().unwrap_or(0);
             let gid = entry.header().gid().unwrap_or(0);
             if (uid != 0 || gid != 0)
-                && matches!(entry_type, EntryType::Directory | EntryType::Regular | EntryType::Symlink)
+                && matches!(
+                    entry_type,
+                    EntryType::Directory | EntryType::Regular | EntryType::Symlink
+                )
             {
                 owners.insert(rel_path.to_string_lossy().to_string(), (uid, gid));
             }
@@ -1158,8 +1169,7 @@ impl Store {
                 }
                 EntryType::Regular => {
                     if let Some(parent) = target_path.parent() {
-                        fs::create_dir_all(parent)
-                            .map_err(|e| format!("mkdir parent: {}", e))?;
+                        fs::create_dir_all(parent).map_err(|e| format!("mkdir parent: {}", e))?;
                     }
                     let obj_path = self
                         .store_object_from_reader(&mut entry, mode)
@@ -1210,7 +1220,9 @@ impl Store {
                                 remove_any(&target_path);
                             }
                             let src_is_file = src.starts_with(dest_dir)
-                                && fs::symlink_metadata(&src).map(|m| m.is_file()).unwrap_or(false);
+                                && fs::symlink_metadata(&src)
+                                    .map(|m| m.is_file())
+                                    .unwrap_or(false);
                             if src_is_file {
                                 let _ = fs::hard_link(&src, &target_path);
                             }
@@ -1277,7 +1289,9 @@ impl Store {
         let mut bad_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
         if let Ok(shards) = fs::read_dir(self.root.join("objects")) {
             for shard in shards.flatten() {
-                let Ok(objs) = fs::read_dir(shard.path()) else { continue };
+                let Ok(objs) = fs::read_dir(shard.path()) else {
+                    continue;
+                };
                 for obj in objs.flatten() {
                     let name = obj.file_name().to_string_lossy().to_string();
                     if name.starts_with('.') || name.len() < 64 {
@@ -1323,7 +1337,9 @@ impl Store {
         }
         if !bad_inodes.is_empty() {
             for (sub, counter) in [("packages", 0usize), ("envs", 1usize)] {
-                let Ok(rd) = fs::read_dir(self.root.join(sub)) else { continue };
+                let Ok(rd) = fs::read_dir(self.root.join(sub)) else {
+                    continue;
+                };
                 for entry in rd.flatten() {
                     if tree_contains_inode(&entry.path(), &bad_inodes) {
                         remove_any(&entry.path());
@@ -1709,7 +1725,18 @@ impl Store {
 fn ensure_fhs_compat_symlinks(rootfs: &Path) {
     // Mount points used by the bwrap / unshare runtime and builder (`--ro-bind rootfs /` cannot create them)
     // `nix/store` is the overlay target for `isolate nix.<pkg>` tools (see `runtime::NIX_STORE_MANIFEST`).
-    for d in ["work", "out", "tmp", "proc", "dev", "inputs", "graft-shims", "graft-envs", "graft-out", "nix/store"] {
+    for d in [
+        "work",
+        "out",
+        "tmp",
+        "proc",
+        "dev",
+        "inputs",
+        "graft-shims",
+        "graft-envs",
+        "graft-out",
+        "nix/store",
+    ] {
         let p = rootfs.join(d);
         if p.symlink_metadata().is_err() {
             let _ = fs::create_dir_all(&p);
@@ -1749,9 +1776,9 @@ fn ensure_fhs_compat_symlinks(rootfs: &Path) {
         .unwrap_or(false)
     {
         for applet in [
-            "sh", "ash", "env", "ls", "cat", "echo", "mkdir", "rm", "cp", "mv", "grep",
-            "sed", "awk", "tr", "uname", "pwd", "head", "tail", "wc", "sort", "uniq",
-            "chmod", "touch", "dirname", "basename",
+            "sh", "ash", "env", "ls", "cat", "echo", "mkdir", "rm", "cp", "mv", "grep", "sed",
+            "awk", "tr", "uname", "pwd", "head", "tail", "wc", "sort", "uniq", "chmod", "touch",
+            "dirname", "basename",
         ] {
             let link_path = rootfs.join("bin").join(applet);
             if link_path.symlink_metadata().is_err() {
@@ -1952,7 +1979,9 @@ fn collect_crt_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
         let p = entry.path();
-        let Ok(meta) = p.symlink_metadata() else { continue };
+        let Ok(meta) = p.symlink_metadata() else {
+            continue;
+        };
         if meta.is_dir() {
             collect_crt_files(&p, out);
         } else if meta.is_file()
@@ -1981,11 +2010,15 @@ fn count_entries(dir: &Path) -> usize {
 pub fn resolve_dir_in_root(root: &Path, path: &Path) -> PathBuf {
     let mut cur = path.to_path_buf();
     for _ in 0..16 {
-        let Ok(meta) = fs::symlink_metadata(&cur) else { return cur };
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return cur;
+        };
         if !meta.file_type().is_symlink() {
             return cur;
         }
-        let Ok(target) = fs::read_link(&cur) else { return cur };
+        let Ok(target) = fs::read_link(&cur) else {
+            return cur;
+        };
         let next = if target.is_absolute() {
             root.join(target.strip_prefix("/").unwrap_or(&target))
         } else {
@@ -2016,8 +2049,7 @@ pub fn resolve_dir_in_root(root: &Path, path: &Path) -> PathBuf {
 /// - a symlink in `src` landing on a real directory in `dst` (e.g. `bin -> usr/bin` after some
 ///   package created `bin/`) moves the directory's content into the target, then becomes the link
 pub fn link_tree(src: &Path, dst: &Path, root: &Path) -> Result<(), String> {
-    let entries =
-        fs::read_dir(src).map_err(|e| format!("read_dir {}: {}", src.display(), e))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("read_dir {}: {}", src.display(), e))?;
     for entry_res in entries {
         let entry = entry_res.map_err(|e| format!("dir entry error: {}", e))?;
         let fname = entry.file_name();
@@ -2096,7 +2128,9 @@ pub fn link_tree(src: &Path, dst: &Path, root: &Path) -> Result<(), String> {
 
 /// Moves (renames) every entry of `from` into `to`, merging directories.
 fn move_tree_into(from: &Path, to: &Path) -> Result<(), String> {
-    let Ok(rd) = fs::read_dir(from) else { return Ok(()) };
+    let Ok(rd) = fs::read_dir(from) else {
+        return Ok(());
+    };
     for e in rd.flatten() {
         let s = e.path();
         let d = to.join(e.file_name());
@@ -2197,14 +2231,15 @@ fn has_symlink_ancestor(root: &Path, rel: &Path) -> bool {
     false
 }
 
-fn tree_contains_inode(
-    dir: &Path,
-    inodes: &std::collections::BTreeSet<(u64, u64)>,
-) -> bool {
+fn tree_contains_inode(dir: &Path, inodes: &std::collections::BTreeSet<(u64, u64)>) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let Ok(rd) = fs::read_dir(dir) else { return false };
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
     for entry in rd.flatten() {
-        let Ok(meta) = entry.path().symlink_metadata() else { continue };
+        let Ok(meta) = entry.path().symlink_metadata() else {
+            continue;
+        };
         if meta.is_dir() {
             if tree_contains_inode(&entry.path(), inodes) {
                 return true;
@@ -2251,7 +2286,9 @@ fn extract_control_tar(tar_bytes: &[u8], meta_dir: &Path) -> Result<(), String> 
             continue;
         }
         let Ok(path) = entry.path() else { continue };
-        let Some(fname) = path.file_name().map(|f| f.to_os_string()) else { continue };
+        let Some(fname) = path.file_name().map(|f| f.to_os_string()) else {
+            continue;
+        };
         let mut bytes = Vec::new();
         entry
             .read_to_end(&mut bytes)
@@ -2358,13 +2395,17 @@ mod tests {
             h3.set_entry_type(EntryType::Symlink);
             h3.set_size(0);
             h3.set_mode(0o777);
-            builder.append_link(&mut h3, "evil", "../../../etc").unwrap();
+            builder
+                .append_link(&mut h3, "evil", "../../../etc")
+                .unwrap();
 
             let mut h4 = tar::Header::new_gnu();
             h4.set_entry_type(EntryType::Regular);
             h4.set_size(3);
             h4.set_mode(0o644);
-            builder.append_data(&mut h4, "evil/pwn", &b"bad"[..]).unwrap();
+            builder
+                .append_data(&mut h4, "evil/pwn", &b"bad"[..])
+                .unwrap();
 
             builder.finish().unwrap();
         }
@@ -2390,7 +2431,9 @@ mod tests {
         let store = Store::open(base.join("store")).unwrap();
 
         // Larger than the pipe depth * chunk so the decoder thread must block on backpressure.
-        let payload: Vec<u8> = (0..3_000_000usize).map(|i| (i.wrapping_mul(7) % 251) as u8).collect();
+        let payload: Vec<u8> = (0..3_000_000usize)
+            .map(|i| (i.wrapping_mul(7) % 251) as u8)
+            .collect();
         let mut tar_bytes = Vec::new();
         {
             let mut b = tar::Builder::new(&mut tar_bytes);
@@ -2398,7 +2441,8 @@ mod tests {
             hdr.set_size(payload.len() as u64);
             hdr.set_mode(0o644);
             hdr.set_cksum();
-            b.append_data(&mut hdr, "usr/share/big.bin", payload.as_slice()).unwrap();
+            b.append_data(&mut hdr, "usr/share/big.bin", payload.as_slice())
+                .unwrap();
             b.finish().unwrap();
         }
         // Extra trailing zero blocks after the end-of-archive marker must not fail extraction.
@@ -2437,7 +2481,9 @@ mod tests {
         let base = std::env::temp_dir().join(format!("graft-stream-obj-{}", next_tmp_tag()));
         let _ = fs::remove_dir_all(&base);
         let store = Store::open(base.clone()).unwrap();
-        let data: Vec<u8> = (0..180_000usize).map(|i| (i.wrapping_mul(17) & 0xff) as u8).collect();
+        let data: Vec<u8> = (0..180_000usize)
+            .map(|i| (i.wrapping_mul(17) & 0xff) as u8)
+            .collect();
         let p_stream = store
             .store_object_from_reader(&mut Cursor::new(&data), 0o755)
             .unwrap();
@@ -2498,10 +2544,22 @@ mod tests {
 
         ensure_fhs_compat_symlinks(&base);
 
-        assert_eq!(fs::read_link(base.join("usr/bin/cc")).unwrap(), Path::new("gcc"));
-        assert_eq!(fs::read_link(base.join("usr/bin/awk")).unwrap(), Path::new("mawk"));
-        assert_eq!(fs::read_link(base.join("usr/bin/vim")).unwrap(), Path::new("vim.basic"));
-        assert_eq!(fs::read_link(base.join("usr/bin/vi")).unwrap(), Path::new("vim"));
+        assert_eq!(
+            fs::read_link(base.join("usr/bin/cc")).unwrap(),
+            Path::new("gcc")
+        );
+        assert_eq!(
+            fs::read_link(base.join("usr/bin/awk")).unwrap(),
+            Path::new("mawk")
+        );
+        assert_eq!(
+            fs::read_link(base.join("usr/bin/vim")).unwrap(),
+            Path::new("vim.basic")
+        );
+        assert_eq!(
+            fs::read_link(base.join("usr/bin/vi")).unwrap(),
+            Path::new("vim")
+        );
 
         let bundle = fs::read_to_string(base.join("etc/ssl/certs/ca-certificates.crt")).unwrap();
         assert!(bundle.contains("AAA") && bundle.contains("BBB"));

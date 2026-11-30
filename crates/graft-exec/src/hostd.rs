@@ -92,7 +92,8 @@ extern "C" {
     fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     fn close(fd: c_int) -> c_int;
     fn isatty(fd: c_int) -> c_int;
-    fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
+    fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char)
+        -> c_int;
     fn chdir(path: *const c_char) -> c_int;
     fn getpid() -> c_int;
     fn getsid(pid: c_int) -> c_int;
@@ -431,8 +432,7 @@ pub fn run_host_daemon(socket_override: Option<&Path>) -> Result<(), String> {
             None => default_socket_path()?,
         };
         if let Some(parent) = sock_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
         }
         if sock_path.exists() {
             // Another instance (e.g. the systemd socket while XDG autostart also fires) already
@@ -492,8 +492,8 @@ fn handle_client(mut stream: UnixStream) -> Result<(), String> {
     // Everything the child needs is prepared before fork(): this daemon is multi-threaded, so
     // the child may only make async-signal-safe calls (no allocation, no env lock).
     let to_c = |v: &str| CString::new(v).map_err(|_| format!("NUL byte in {:?}", v));
-    let program = resolve_program(&argv[0], final_env.get("PATH").map(String::as_str))
-        .ok_or_else(|| {
+    let program =
+        resolve_program(&argv[0], final_env.get("PATH").map(String::as_str)).ok_or_else(|| {
             close_fds(&fds);
             format!("command not found on host: {}", argv[0])
         })?;
@@ -508,7 +508,9 @@ fn handle_client(mut stream: UnixStream) -> Result<(), String> {
     let mut c_env_ptrs: Vec<*const c_char> = c_env.iter().map(|s| s.as_ptr()).collect();
     c_env_ptrs.push(std::ptr::null());
     let c_cwd = to_c(cwd)?;
-    let c_home = final_env.get("HOME").and_then(|h| CString::new(h.as_str()).ok());
+    let c_home = final_env
+        .get("HOME")
+        .and_then(|h| CString::new(h.as_str()).ok());
 
     let pid = unsafe { fork() };
     if pid < 0 {
@@ -536,7 +538,11 @@ fn handle_client(mut stream: UnixStream) -> Result<(), String> {
                     let _ = chdir(h.as_ptr());
                 }
             }
-            execve(c_program.as_ptr(), c_argv_ptrs.as_ptr(), c_env_ptrs.as_ptr());
+            execve(
+                c_program.as_ptr(),
+                c_argv_ptrs.as_ptr(),
+                c_env_ptrs.as_ptr(),
+            );
             _exit(127);
         }
     }
@@ -600,7 +606,8 @@ fn resolve_program(cmd: &str, path: Option<&str>) -> Option<String> {
     path.split(':').filter(|d| !d.is_empty()).find_map(|d| {
         let cand = Path::new(d).join(cmd);
         let meta = fs::metadata(&cand).ok()?;
-        (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then(|| cand.display().to_string())
+        (meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .then(|| cand.display().to_string())
     })
 }
 
@@ -647,21 +654,32 @@ mod tests {
             ("LIBGL_DRIVERS_PATH".into(), "/usr/lib/dri".into()),
         ]);
 
-        let merged = build_host_shell_env(&host_env, &client_env, Some(&root.display().to_string()));
-        assert_eq!(merged.get("TERM").map(String::as_str), Some("xterm-ghostty"));
-        assert_eq!(merged.get("COLORTERM").map(String::as_str), Some("truecolor"));
+        let merged =
+            build_host_shell_env(&host_env, &client_env, Some(&root.display().to_string()));
+        assert_eq!(
+            merged.get("TERM").map(String::as_str),
+            Some("xterm-ghostty")
+        );
+        assert_eq!(
+            merged.get("COLORTERM").map(String::as_str),
+            Some("truecolor")
+        );
         assert_eq!(
             merged.get("GHOSTTY_RESOURCES_DIR").map(String::as_str),
             Some(format!("{}/usr/share/ghostty", root.display()).as_str())
         );
+        assert!(merged
+            .get("TERMINFO_DIRS")
+            .unwrap()
+            .starts_with(&format!("{}/usr/share/terminfo:", root.display())));
         assert!(
-            merged
-                .get("TERMINFO_DIRS")
-                .unwrap()
-                .starts_with(&format!("{}/usr/share/terminfo:", root.display()))
+            !merged.contains_key("GTK_PATH"),
+            "sandbox GUI env must never leak to host"
         );
-        assert!(!merged.contains_key("GTK_PATH"), "sandbox GUI env must never leak to host");
-        assert!(!merged.contains_key("LIBGL_DRIVERS_PATH"), "sandbox GL env must never leak to host");
+        assert!(
+            !merged.contains_key("LIBGL_DRIVERS_PATH"),
+            "sandbox GL env must never leak to host"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

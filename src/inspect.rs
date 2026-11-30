@@ -165,7 +165,10 @@ pub fn run_info(installable: &str, refresh: bool, json: bool) -> Result<(), Stri
         println!("Architecture : {}", meta.arch);
         println!("Download     : {:.2} KB", meta.size as f64 / 1024.0);
         if meta.installed_size > 0 {
-            println!("Installed    : {:.2} KB", meta.installed_size as f64 / 1024.0);
+            println!(
+                "Installed    : {:.2} KB",
+                meta.installed_size as f64 / 1024.0
+            );
         }
         if !meta.description.is_empty() {
             println!("Description  : {}", meta.description);
@@ -309,11 +312,9 @@ pub fn run_doctor(json: bool) -> Result<(), String> {
     );
     println!(
         "  Debian keyring     : {}",
-        keyring
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| {
-                "not found (set GRAFT_DEBIAN_KEYRING to enable OpenPGP verify)".into()
-            })
+        keyring.map(|p| p.display().to_string()).unwrap_or_else(|| {
+            "not found (set GRAFT_DEBIAN_KEYRING to enable OpenPGP verify)".into()
+        })
     );
     println!(
         "  Offline mode       : {}",
@@ -423,16 +424,16 @@ pub fn run_init(force: bool) -> Result<(), String> {
     }
     let (kind, content) = generate_init_template(&cwd);
     fs::write(&out, content).map_err(|e| format!("write {}: {}", out.display(), e))?;
-    println!("Created {} ({} Debian Trixie template).", out.display(), kind);
+    println!(
+        "Created {} ({} Debian Trixie template).",
+        out.display(),
+        kind
+    );
     println!("  Next: graft check && graft develop");
     Ok(())
 }
 
-pub fn collect_build_toolchains(
-    b: &BuildSpec,
-    key: &str,
-    out: &mut Vec<(String, EnvSpec)>,
-) {
+pub fn collect_build_toolchains(b: &BuildSpec, key: &str, out: &mut Vec<(String, EnvSpec)>) {
     if let Some(ref tc) = b.toolchain {
         out.push((key.to_string(), tc.clone()));
     }
@@ -489,8 +490,7 @@ pub fn collect_installable_envs(
                         envs.push(("primary".into(), e));
                     }
                     for (i, t) in sh.tools.into_iter().enumerate() {
-                        let k =
-                            format!("tool-{}-{}", i, t.primary_pkg.as_deref().unwrap_or("app"));
+                        let k = format!("tool-{}-{}", i, t.primary_pkg.as_deref().unwrap_or("app"));
                         envs.push((k, t.env));
                     }
                 }
@@ -746,13 +746,16 @@ pub struct AuditArgs {
 }
 
 pub fn run_audit(args: &AuditArgs) -> Result<std::process::ExitCode, String> {
-    let min = audit::parse_threshold("--min-severity", &args.min_severity)?.unwrap_or(Severity::Unknown);
+    let min =
+        audit::parse_threshold("--min-severity", &args.min_severity)?.unwrap_or(Severity::Unknown);
     let fail_on = audit::parse_threshold("--fail-on", &args.fail_on)?;
     let store = Store::open(Store::default_root())?;
 
     let lock_path = args.lock.clone().or_else(|| match &args.installable {
         Some(i) if i.ends_with(".lock") => Some(PathBuf::from(i)),
-        None if args.target.is_none() && Path::new("graft.lock").is_file() => Some(PathBuf::from("graft.lock")),
+        None if args.target.is_none() && Path::new("graft.lock").is_file() => {
+            Some(PathBuf::from("graft.lock"))
+        }
         _ => None,
     });
     let pkgs: Vec<AuditPackage> = if let Some(lock) = &lock_path {
@@ -779,7 +782,10 @@ pub fn run_audit(args: &AuditArgs) -> Result<std::process::ExitCode, String> {
             }
             let key = env.domain.index_key();
             if !index_cache.contains_key(&key) {
-                index_cache.insert(key.clone(), registry::load_registry_index(&env.domain, &store.root, args.refresh)?);
+                index_cache.insert(
+                    key.clone(),
+                    registry::load_registry_index(&env.domain, &store.root, args.refresh)?,
+                );
             }
             let reqs: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
             let resolved = solver::resolve(&index_cache[&key], &reqs)?;

@@ -296,13 +296,18 @@ impl RegistryIndex {
     }
 
     pub fn get_latest(&self, name: &str) -> Option<&PackageMeta> {
-        self.packages
-            .get(name)
-            .and_then(|v| v.iter().max_by(|a, b| version::compare(&a.version, &b.version)))
+        self.packages.get(name).and_then(|v| {
+            v.iter()
+                .max_by(|a, b| version::compare(&a.version, &b.version))
+        })
     }
 
     /// Returns the highest version of `name` that satisfies `constraint`.
-    pub fn get_matching(&self, name: &str, constraint: &version::Constraint) -> Option<&PackageMeta> {
+    pub fn get_matching(
+        &self,
+        name: &str,
+        constraint: &version::Constraint,
+    ) -> Option<&PackageMeta> {
         self.packages.get(name).and_then(|v| {
             v.iter()
                 .filter(|m| constraint.matches(&m.version))

@@ -440,8 +440,9 @@ fn solve_backtrack(
                 }
             }
         }
-        return Err(first_err
-            .unwrap_or_else(|| diagnose_failure(index, &requirer, &alts, &state.selected)));
+        return Err(
+            first_err.unwrap_or_else(|| diagnose_failure(index, &requirer, &alts, &state.selected))
+        );
     }
     Ok(())
 }
@@ -574,8 +575,14 @@ fn gather_candidates(
         if let Some(providers) = index.provides_map.get(&alt.name) {
             let mut ordered: Vec<&String> = providers.iter().collect();
             ordered.sort_by(|a, b| {
-                let pa = index.get_latest(a).map(|m| m.provider_priority).unwrap_or(0);
-                let pb = index.get_latest(b).map(|m| m.provider_priority).unwrap_or(0);
+                let pa = index
+                    .get_latest(a)
+                    .map(|m| m.provider_priority)
+                    .unwrap_or(0);
+                let pb = index
+                    .get_latest(b)
+                    .map(|m| m.provider_priority)
+                    .unwrap_or(0);
                 pb.cmp(&pa)
                     .then_with(|| a.len().cmp(&b.len()))
                     .then_with(|| a.cmp(b))
@@ -594,9 +601,7 @@ fn gather_candidates(
                             .unwrap_or(true)
                     })
                     .collect();
-                matching.sort_by(|a, b| {
-                    crate::registry::version::compare(&b.version, &a.version)
-                });
+                matching.sort_by(|a, b| crate::registry::version::compare(&b.version, &a.version));
                 for meta in matching {
                     if check_conflicts(selected, meta).is_some() {
                         continue;
@@ -678,8 +683,10 @@ fn diagnose_failure(
     for alt in alts {
         for name in [alt.name.clone(), alt.name.replace('_', "-")] {
             if let Some(versions) = index.packages.get(&name) {
-                let matching: Vec<&PackageMeta> =
-                    versions.iter().filter(|m| alt.matches(&m.version)).collect();
+                let matching: Vec<&PackageMeta> = versions
+                    .iter()
+                    .filter(|m| alt.matches(&m.version))
+                    .collect();
                 if matching.is_empty() {
                     let have: Vec<&str> = versions.iter().map(|m| m.version.as_str()).collect();
                     return format!(
@@ -900,7 +907,8 @@ mod tests {
     #[test]
     fn detects_gui_toolkits_and_parses_host_graphics_domain() {
         assert!(detect_gui_or_gpu_packages(["glibc", "ripgrep", "neovim", "curl"]).is_empty());
-        let found = detect_gui_or_gpu_packages(["glibc", "gtk4", "qt6-base", "libwayland-client", "jq"]);
+        let found =
+            detect_gui_or_gpu_packages(["glibc", "gtk4", "qt6-base", "libwayland-client", "jq"]);
         assert_eq!(found, vec!["gtk4", "libwayland-client", "qt6-base"]);
 
         assert_eq!(
@@ -919,8 +927,14 @@ mod tests {
             parse_host_graphics_domain("ID=nixos\nVERSION_ID=\"25.05\"\n", "x86_64").as_deref(),
             Some("nixos:25.05:x86_64")
         );
-        assert!(!domain_matches_host_graphics("arch:latest:x86_64", Some("nixos:25.05:x86_64")));
-        assert!(domain_matches_host_graphics("debian:trixie:x86_64", Some("debian:trixie:x86_64")));
+        assert!(!domain_matches_host_graphics(
+            "arch:latest:x86_64",
+            Some("nixos:25.05:x86_64")
+        ));
+        assert!(domain_matches_host_graphics(
+            "debian:trixie:x86_64",
+            Some("debian:trixie:x86_64")
+        ));
     }
 
     #[test]

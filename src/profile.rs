@@ -163,7 +163,12 @@ impl ProfileManager {
         if let Ok(entries) = fs::read_dir(src_bin_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if !p.is_file() && !p.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                if !p.is_file()
+                    && !p
+                        .symlink_metadata()
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+                {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().to_string();
@@ -172,8 +177,9 @@ impl ProfileManager {
                     let _ = fs::remove_file(&dst);
                 }
                 let abs_src = fs::canonicalize(&p).unwrap_or(p);
-                symlink(&abs_src, &dst)
-                    .map_err(|e| format!("symlink {} -> {}: {}", dst.display(), abs_src.display(), e))?;
+                symlink(&abs_src, &dst).map_err(|e| {
+                    format!("symlink {} -> {}: {}", dst.display(), abs_src.display(), e)
+                })?;
                 installed_bins.push(name);
             }
         }
@@ -220,7 +226,10 @@ impl ProfileManager {
         let _lock = StoreLock::acquire(self.root.join(".profile.lock"))?;
         let mut manifest = self.load_current_manifest();
         let Some(removed) = manifest.installed.remove(pkg_name) else {
-            return Err(format!("package '{}' is not installed in active profile", pkg_name));
+            return Err(format!(
+                "package '{}' is not installed in active profile",
+                pkg_name
+            ));
         };
         let removed_bins: BTreeSet<String> = removed.bins.iter().cloned().collect();
         let next_gen = self.next_gen_id();
@@ -362,7 +371,10 @@ impl ProfileManager {
     pub fn render_diff(&self, from: u64, to: u64) -> Result<String, String> {
         let a = self.load_manifest(from)?;
         let b = self.load_manifest(to)?;
-        let mut out = format!("Profile Generation Diff: #{} -> #{}\n", a.generation, b.generation);
+        let mut out = format!(
+            "Profile Generation Diff: #{} -> #{}\n",
+            a.generation, b.generation
+        );
         let mut changed = false;
 
         for (name, eb) in &b.installed {
@@ -402,7 +414,12 @@ impl ProfileManager {
         let cur = self.current_generation().unwrap_or(0);
         let chosen = match target {
             Some(id) => {
-                if !self.root.join(id.to_string()).join("manifest.json").exists() {
+                if !self
+                    .root
+                    .join(id.to_string())
+                    .join("manifest.json")
+                    .exists()
+                {
                     return Err(format!("profile generation #{} does not exist", id));
                 }
                 id
@@ -428,12 +445,8 @@ impl ProfileManager {
         };
         let gens = self.list_generations();
         let cur = self.current_generation();
-        let mut keep_ids: BTreeSet<u64> = gens
-            .iter()
-            .rev()
-            .take(keep)
-            .map(|m| m.generation)
-            .collect();
+        let mut keep_ids: BTreeSet<u64> =
+            gens.iter().rev().take(keep).map(|m| m.generation).collect();
         if let Some(c) = cur {
             keep_ids.insert(c);
         }
@@ -442,8 +455,9 @@ impl ProfileManager {
             if !keep_ids.contains(&m.generation) {
                 if !dry_run {
                     let dir = self.root.join(m.generation.to_string());
-                    fs::remove_dir_all(&dir)
-                        .map_err(|e| format!("remove profile generation #{}: {}", m.generation, e))?;
+                    fs::remove_dir_all(&dir).map_err(|e| {
+                        format!("remove profile generation #{}: {}", m.generation, e)
+                    })?;
                 }
                 pruned.push(m.generation);
             }
@@ -520,10 +534,18 @@ mod tests {
         pm.collect_live_roots(&mut live_pkgs, &mut live_envs, &mut live_builds);
         assert!(live_envs.contains("dep_tc_env_456"));
 
-        let rep = store.gc(&live_pkgs, &live_envs, &live_builds, false).unwrap();
+        let rep = store
+            .gc(&live_pkgs, &live_envs, &live_builds, false)
+            .unwrap();
         assert_eq!(rep.removed_builds, 1);
-        assert!(store.root.join("builds/livebuild123/out/bin/mytool").exists());
-        assert!(store.root.join("builds/depbuild456/out/bin/codegen").exists());
+        assert!(store
+            .root
+            .join("builds/livebuild123/out/bin/mytool")
+            .exists());
+        assert!(store
+            .root
+            .join("builds/depbuild456/out/bin/codegen")
+            .exists());
         assert!(!store.root.join("builds/stalebuild999").exists());
 
         // Remove package atomically and verify diff + rollback restores it

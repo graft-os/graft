@@ -31,9 +31,34 @@ const FRAGMENT_PREFIX: &str = "#nix:";
 
 /// Output suffixes recognised in store path names.
 const KNOWN_OUTPUTS: &[&str] = &[
-    "bin", "out", "dev", "man", "doc", "info", "lib", "debug", "static", "devdoc", "dist", "data",
-    "modules", "lib32", "examples", "tools", "python", "py", "terminfo", "sandbox", "fixup",
-    "devman", "getent", "shared", "bootstrap", "nc", "udev", "test",
+    "bin",
+    "out",
+    "dev",
+    "man",
+    "doc",
+    "info",
+    "lib",
+    "debug",
+    "static",
+    "devdoc",
+    "dist",
+    "data",
+    "modules",
+    "lib32",
+    "examples",
+    "tools",
+    "python",
+    "py",
+    "terminfo",
+    "sandbox",
+    "fixup",
+    "devman",
+    "getent",
+    "shared",
+    "bootstrap",
+    "nc",
+    "udev",
+    "test",
 ];
 
 pub fn binary_cache_url() -> String {
@@ -46,7 +71,8 @@ pub fn binary_cache_url() -> String {
 
 /// Trusted binary cache keys: `GRAFT_NIX_PUBLIC_KEYS` (space separated `name:base64`) or cache.nixos.org's.
 fn trusted_keys() -> Vec<(String, [u8; 32])> {
-    let raw = std::env::var("GRAFT_NIX_PUBLIC_KEYS").unwrap_or_else(|_| DEFAULT_PUBLIC_KEY.to_string());
+    let raw =
+        std::env::var("GRAFT_NIX_PUBLIC_KEYS").unwrap_or_else(|_| DEFAULT_PUBLIC_KEY.to_string());
     raw.split_whitespace()
         .filter_map(|k| {
             let (name, b64) = k.split_once(':')?;
@@ -124,7 +150,10 @@ pub fn nix_system(arch: &str) -> Result<&'static str, String> {
     match arch {
         "x86_64" => Ok("x86_64-linux"),
         "aarch64" => Ok("aarch64-linux"),
-        other => Err(format!("registry.nix has no binary cache for arch '{}' (x86_64, aarch64)", other)),
+        other => Err(format!(
+            "registry.nix has no binary cache for arch '{}' (x86_64, aarch64)",
+            other
+        )),
     }
 }
 
@@ -178,11 +207,17 @@ fn src_url_location(release: &str) -> Result<(String, bool, &'static str), Strin
 /// The Nix "index" is lazy: a channel has ~150k attributes, so instead of downloading the
 /// whole universe, `resolve` asks the channel's Hydra evaluation for exactly the requested
 /// attributes. Loading only pins the evaluation (`hydra_eval`).
-pub fn load_nix_index(domain: &AbiDomain, cache_dir: &Path, refresh: bool) -> Result<RegistryIndex, String> {
+pub fn load_nix_index(
+    domain: &AbiDomain,
+    cache_dir: &Path,
+    refresh: bool,
+) -> Result<RegistryIndex, String> {
     nix_system(&domain.arch)?;
     let (url, immutable, _) = src_url_location(&domain.release)?;
     let tag = domain.release.replace(['/', '@', ':'], "_");
-    let cache = cache_dir.join("indices").join(format!("nix-{}-src-url", tag));
+    let cache = cache_dir
+        .join("indices")
+        .join(format!("nix-{}-src-url", tag));
     let eval = if cache_is_fresh(&cache, immutable, refresh) {
         fs::read_to_string(&cache).map_err(|e| format!("read {}: {}", cache.display(), e))?
     } else {
@@ -191,7 +226,11 @@ pub fn load_nix_index(domain: &AbiDomain, cache_dir: &Path, refresh: bool) -> Re
         } else {
             eprintln!("  [fetch] {}", url);
             let release_dir = redirect_target(&url)?;
-            eprintln!("  [nix] {} -> {}", domain.release, release_dir.rsplit('/').next().unwrap_or(""));
+            eprintln!(
+                "  [nix] {} -> {}",
+                domain.release,
+                release_dir.rsplit('/').next().unwrap_or("")
+            );
             format!("{}/src-url", release_dir.trim_end_matches('/'))
         };
         let bytes = http_get_bytes(&src_url)?;
@@ -201,7 +240,10 @@ pub fn load_nix_index(domain: &AbiDomain, cache_dir: &Path, refresh: bool) -> Re
     };
     let eval = eval.trim();
     if !(eval.starts_with("https://") && eval.contains("/eval/")) {
-        return Err(format!("{} does not name a Hydra evaluation (got '{}')", url, eval));
+        return Err(format!(
+            "{} does not name a Hydra evaluation (got '{}')",
+            url, eval
+        ));
     }
     let mut index = RegistryIndex::new(domain.clone());
     index.cache_dir = Some(cache_dir.to_path_buf());
@@ -213,7 +255,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
     }
-    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), &sha256_hex(bytes)[..8]));
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        &sha256_hex(bytes)[..8]
+    ));
     fs::write(&tmp, bytes).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -272,8 +318,18 @@ pub fn parse_narinfo(text: &str) -> Result<NarInfo, String> {
 impl NarInfo {
     /// The message binary caches sign: `1;<path>;<narHash>;<narSize>;<refs as full paths>`.
     pub fn fingerprint(&self) -> String {
-        let refs: Vec<String> = self.references.iter().map(|r| format!("/nix/store/{}", r)).collect();
-        format!("1;{};{};{};{}", self.store_path, self.nar_hash, self.nar_size, refs.join(","))
+        let refs: Vec<String> = self
+            .references
+            .iter()
+            .map(|r| format!("/nix/store/{}", r))
+            .collect();
+        format!(
+            "1;{};{};{};{}",
+            self.store_path,
+            self.nar_hash,
+            self.nar_size,
+            refs.join(",")
+        )
     }
 
     pub fn verify(&self, keys: &[(String, [u8; 32])]) -> Result<(), String> {
@@ -295,7 +351,10 @@ impl NarInfo {
             let Ok(vk) = VerifyingKey::from_bytes(key) else {
                 continue;
             };
-            if vk.verify(fp.as_bytes(), &Signature::from_bytes(&sig_arr)).is_ok() {
+            if vk
+                .verify(fp.as_bytes(), &Signature::from_bytes(&sig_arr))
+                .is_ok()
+            {
                 return Ok(());
             }
         }
@@ -312,9 +371,17 @@ impl NarInfo {
 }
 
 /// Fetches (or loads the cached, previously verified) narinfo for a store path basename.
-fn fetch_narinfo(base: &str, cache_dir: &Path, keys: &[(String, [u8; 32])]) -> Result<NarInfo, String> {
-    let (hash, _) = split_store_basename(base).ok_or_else(|| format!("invalid store path '{}'", base))?;
-    let cache_file = cache_dir.join("indices").join("nix-narinfo").join(format!("{}.narinfo", hash));
+fn fetch_narinfo(
+    base: &str,
+    cache_dir: &Path,
+    keys: &[(String, [u8; 32])],
+) -> Result<NarInfo, String> {
+    let (hash, _) =
+        split_store_basename(base).ok_or_else(|| format!("invalid store path '{}'", base))?;
+    let cache_file = cache_dir
+        .join("indices")
+        .join("nix-narinfo")
+        .join(format!("{}.narinfo", hash));
     if let Ok(text) = fs::read_to_string(&cache_file) {
         if let Ok(ni) = parse_narinfo(&text) {
             if ni.basename() == base && ni.verify(keys).is_ok() {
@@ -325,7 +392,11 @@ fn fetch_narinfo(base: &str, cache_dir: &Path, keys: &[(String, [u8; 32])]) -> R
     let url = format!("{}/{}.narinfo", binary_cache_url(), hash);
     let bytes = http_get_bytes(&url).map_err(|e| {
         if e.starts_with("HTTP 404") {
-            format!("/nix/store/{} is not in the binary cache {} (not built by Hydra?)", base, binary_cache_url())
+            format!(
+                "/nix/store/{} is not in the binary cache {} (not built by Hydra?)",
+                base,
+                binary_cache_url()
+            )
         } else {
             e
         }
@@ -333,7 +404,10 @@ fn fetch_narinfo(base: &str, cache_dir: &Path, keys: &[(String, [u8; 32])]) -> R
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let ni = parse_narinfo(&text)?;
     if ni.basename() != base {
-        return Err(format!("narinfo {} describes {}, expected /nix/store/{}", url, ni.store_path, base));
+        return Err(format!(
+            "narinfo {} describes {}, expected /nix/store/{}",
+            url, ni.store_path, base
+        ));
     }
     ni.verify(keys)?;
     write_atomic(&cache_file, text.as_bytes())?;
@@ -386,8 +460,8 @@ fn hydra_lookup(
             e
         }
     })?;
-    let v: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("invalid Hydra JSON from {}: {}", url, e))?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid Hydra JSON from {}: {}", url, e))?;
     if v.get("buildoutputs").is_none() {
         return Err(format!("Hydra returned no build outputs for {}", url));
     }
@@ -404,7 +478,10 @@ fn hydra_lookup(
 /// Returns the `Location` a channel URL redirects to (its current release directory).
 fn redirect_target(url: &str) -> Result<String, String> {
     if crate::registry::is_offline() {
-        return Err(format!("offline mode (GRAFT_OFFLINE=1): refused network fetch for {}", url));
+        return Err(format!(
+            "offline mode (GRAFT_OFFLINE=1): refused network fetch for {}",
+            url
+        ));
     }
     let agent = crate::registry::http_agent_no_redirect();
     let resp = match agent.head(url).call() {
@@ -424,7 +501,10 @@ fn redirect_target(url: &str) -> Result<String, String> {
 
 fn http_get_json(url: &str) -> Result<Vec<u8>, String> {
     if crate::registry::is_offline() {
-        return Err(format!("offline mode (GRAFT_OFFLINE=1): refused network fetch for {}", url));
+        return Err(format!(
+            "offline mode (GRAFT_OFFLINE=1): refused network fetch for {}",
+            url
+        ));
     }
     let agent = crate::registry::http_agent();
     let mut last = String::new();
@@ -448,7 +528,11 @@ fn http_get_json(url: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Resolves one requested package to (graph name, store path basename).
-fn pick_root(index: &RegistryIndex, req: &str, cache_dir: &Path) -> Result<(String, String), String> {
+fn pick_root(
+    index: &RegistryIndex,
+    req: &str,
+    cache_dir: &Path,
+) -> Result<(String, String), String> {
     let (attr, output, c) = parse_request(req);
     // Escape hatch: a literal store path (`nix."0vvp...-jq-1.8.2-bin"`).
     if let Some((_, name)) = split_store_basename(attr.trim_start_matches("/nix/store/")) {
@@ -462,7 +546,10 @@ fn pick_root(index: &RegistryIndex, req: &str, cache_dir: &Path) -> Result<(Stri
     let (_, _, job_prefix) = src_url_location(&index.domain.release)?;
     let system = nix_system(&index.domain.arch)?;
     let build = hydra_lookup(eval, job_prefix, &attr, system, cache_dir)?;
-    let outputs = build["buildoutputs"].as_object().cloned().unwrap_or_default();
+    let outputs = build["buildoutputs"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let chosen = match &output {
         Some(o) => o.clone(),
         None if outputs.contains_key("bin") => "bin".to_string(),
@@ -522,7 +609,10 @@ pub fn resolve(index: &RegistryIndex, requested: &[String]) -> Result<ResolvedGr
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err("nix lookup worker panicked".into())))
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("nix lookup worker panicked".into()))
+            })
             .collect()
     });
     for r in picked {
@@ -553,7 +643,10 @@ pub fn resolve(index: &RegistryIndex, requested: &[String]) -> Result<ResolvedGr
                 })
                 .collect::<Vec<_>>()
                 .into_iter()
-                .flat_map(|h| h.join().unwrap_or_else(|_| vec![Err("narinfo worker panicked".into())]))
+                .flat_map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| vec![Err("narinfo worker panicked".into())])
+                })
                 .collect()
         });
         let mut next = BTreeSet::new();
@@ -571,7 +664,10 @@ pub fn resolve(index: &RegistryIndex, requested: &[String]) -> Result<ResolvedGr
             taken.insert(name.clone());
             names.insert(b.clone(), name);
         }
-        frontier = next.into_iter().filter(|b| !infos.contains_key(b)).collect();
+        frontier = next
+            .into_iter()
+            .filter(|b| !infos.contains_key(b))
+            .collect();
     }
 
     let cache = binary_cache_url();
@@ -591,7 +687,10 @@ pub fn resolve(index: &RegistryIndex, requested: &[String]) -> Result<ResolvedGr
                 size: ni.file_size,
                 installed_size: ni.nar_size,
                 upstream_checksum: nix_hash_to_hex(&ni.file_hash).unwrap_or_default(),
-                download_url: format!("{}/{}{}{}:{}", cache, ni.url, FRAGMENT_PREFIX, base, nar_hex),
+                download_url: format!(
+                    "{}/{}{}{}:{}",
+                    cache, ni.url, FRAGMENT_PREFIX, base, nar_hex
+                ),
                 depends: ni
                     .references
                     .iter()
@@ -619,7 +718,11 @@ fn dep_name(base: &str, taken: &BTreeSet<String>) -> String {
         return base.to_string();
     };
     let (pname, _, output) = parse_path_name(name);
-    let short = if output == "out" { pname.clone() } else { format!("{}-{}", pname, output) };
+    let short = if output == "out" {
+        pname.clone()
+    } else {
+        format!("{}-{}", pname, output)
+    };
     if !taken.contains(&short) {
         return short;
     }
@@ -645,7 +748,8 @@ pub fn is_nar_url(url: &str) -> bool {
 /// Decompresses a downloaded NAR, verifies its signed `NarHash`, and converts it into a tar
 /// stream laid out as `nix/store/<basename>/...` plus `usr/bin/<x> -> /nix/store/<basename>/bin/<x>`.
 pub fn nar_download_to_tar(url: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let (base, nar_hex) = parse_nar_url(url).ok_or_else(|| format!("malformed nix NAR url '{}'", url))?;
+    let (base, nar_hex) =
+        parse_nar_url(url).ok_or_else(|| format!("malformed nix NAR url '{}'", url))?;
     let path_part = url.split('#').next().unwrap_or(url);
     let nar = if path_part.ends_with(".zst") {
         let mut out = Vec::new();
@@ -656,16 +760,23 @@ pub fn nar_download_to_tar(url: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
         out
     } else if path_part.ends_with(".xz") {
         let mut out = Vec::new();
-        lzma_rs::xz_decompress(&mut Cursor::new(bytes), &mut out).map_err(|e| format!("xz decode error: {}", e))?;
+        lzma_rs::xz_decompress(&mut Cursor::new(bytes), &mut out)
+            .map_err(|e| format!("xz decode error: {}", e))?;
         out
     } else if path_part.ends_with(".nar") {
         bytes.to_vec()
     } else {
-        return Err(format!("unsupported NAR compression for '{}' (zstd, xz or none)", path_part));
+        return Err(format!(
+            "unsupported NAR compression for '{}' (zstd, xz or none)",
+            path_part
+        ));
     };
     let got = sha256_hex(&nar);
     if !nar_hex.is_empty() && got != nar_hex {
-        return Err(format!("NarHash mismatch for /nix/store/{}: signed {}, got {}", base, nar_hex, got));
+        return Err(format!(
+            "NarHash mismatch for /nix/store/{}: signed {}, got {}",
+            base, nar_hex, got
+        ));
     }
     nar_to_tar(&nar, base)
 }
@@ -729,7 +840,10 @@ impl<'a> NarReader<'a> {
                 }
                 let contents = self.bytes()?.to_vec();
                 self.expect(")")?;
-                NarNode::File { executable, contents }
+                NarNode::File {
+                    executable,
+                    contents,
+                }
             }
             "symlink" => {
                 self.expect("target")?;
@@ -746,7 +860,12 @@ impl<'a> NarReader<'a> {
                             self.expect("(")?;
                             self.expect("name")?;
                             let name = self.str()?.to_string();
-                            if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+                            if name.is_empty()
+                                || name == "."
+                                || name == ".."
+                                || name.contains('/')
+                                || name.contains('\0')
+                            {
                                 return Err(format!("unsafe NAR entry name '{}'", name));
                             }
                             self.expect("node")?;
@@ -790,7 +909,9 @@ pub fn nar_to_tar(nar: &[u8], base: &str) -> Result<Vec<u8>, String> {
             }
         }
     }
-    builder.into_inner().map_err(|e| format!("tar finish: {}", e))
+    builder
+        .into_inner()
+        .map_err(|e| format!("tar finish: {}", e))
 }
 
 fn header(kind: tar::EntryType, mode: u32, size: u64) -> tar::Header {
@@ -806,19 +927,29 @@ fn header(kind: tar::EntryType, mode: u32, size: u64) -> tar::Header {
 
 fn append_dir(b: &mut tar::Builder<Vec<u8>>, p: &Path) -> Result<(), String> {
     let mut h = header(tar::EntryType::Directory, 0o555, 0);
-    b.append_data(&mut h, p, std::io::empty()).map_err(|e| format!("tar dir {}: {}", p.display(), e))
+    b.append_data(&mut h, p, std::io::empty())
+        .map_err(|e| format!("tar dir {}: {}", p.display(), e))
 }
 
 fn append_symlink(b: &mut tar::Builder<Vec<u8>>, p: &Path, target: &str) -> Result<(), String> {
     let mut h = header(tar::EntryType::Symlink, 0o777, 0);
-    b.append_link(&mut h, p, target).map_err(|e| format!("tar symlink {}: {}", p.display(), e))
+    b.append_link(&mut h, p, target)
+        .map_err(|e| format!("tar symlink {}: {}", p.display(), e))
 }
 
 fn append_node(b: &mut tar::Builder<Vec<u8>>, p: &Path, node: &NarNode) -> Result<(), String> {
     match node {
-        NarNode::File { executable, contents } => {
-            let mut h = header(tar::EntryType::Regular, if *executable { 0o555 } else { 0o444 }, contents.len() as u64);
-            b.append_data(&mut h, p, contents.as_slice()).map_err(|e| format!("tar file {}: {}", p.display(), e))
+        NarNode::File {
+            executable,
+            contents,
+        } => {
+            let mut h = header(
+                tar::EntryType::Regular,
+                if *executable { 0o555 } else { 0o444 },
+                contents.len() as u64,
+            );
+            b.append_data(&mut h, p, contents.as_slice())
+                .map_err(|e| format!("tar file {}: {}", p.display(), e))
         }
         NarNode::Symlink(t) => append_symlink(b, p, t),
         NarNode::Dir(entries) => {
@@ -838,12 +969,16 @@ mod tests {
     #[test]
     fn base32_and_hash_conversion() {
         // `nix hash convert --to base16 sha256:1wbmkzlwibciq5nmnnsyyn9z20k60rwcf2nmn6q6xad0fysr8jqb`
-        let hex = nix_hash_to_hex("sha256:1wbmkzlwibciq5nmnnsyyn9z20k60rwcf2nmn6q6xad0fysr8jqb").unwrap();
+        let hex =
+            nix_hash_to_hex("sha256:1wbmkzlwibciq5nmnnsyyn9z20k60rwcf2nmn6q6xad0fysr8jqb").unwrap();
         assert_eq!(hex.len(), 64);
         assert_eq!(nix_hash_to_hex(&format!("sha256:{}", hex)).unwrap(), hex);
         // Round trip through an encoder.
         let raw = hex::decode(&hex).unwrap();
-        assert_eq!(nix_base32_encode(&raw), "1wbmkzlwibciq5nmnnsyyn9z20k60rwcf2nmn6q6xad0fysr8jqb");
+        assert_eq!(
+            nix_base32_encode(&raw),
+            "1wbmkzlwibciq5nmnnsyyn9z20k60rwcf2nmn6q6xad0fysr8jqb"
+        );
         assert!(nix_base32_decode("e!!").is_none());
     }
 
@@ -854,7 +989,12 @@ mod tests {
             let b = n * 5;
             let i = b / 8;
             let j = b % 8;
-            let c = (bytes[i] as u16 >> j) | if i + 1 < bytes.len() { (bytes[i + 1] as u16) << (8 - j) } else { 0 };
+            let c = (bytes[i] as u16 >> j)
+                | if i + 1 < bytes.len() {
+                    (bytes[i + 1] as u16) << (8 - j)
+                } else {
+                    0
+                };
             s.push(NIX_BASE32[(c & 0x1f) as usize] as char);
         }
         s
@@ -862,9 +1002,18 @@ mod tests {
 
     #[test]
     fn store_path_names_parse_like_nix() {
-        assert_eq!(parse_path_name("jq-1.8.2-bin"), ("jq".into(), "1.8.2".into(), "bin".into()));
-        assert_eq!(parse_path_name("jq-1.8.2"), ("jq".into(), "1.8.2".into(), "out".into()));
-        assert_eq!(parse_path_name("glibc-2.44-57"), ("glibc".into(), "2.44-57".into(), "out".into()));
+        assert_eq!(
+            parse_path_name("jq-1.8.2-bin"),
+            ("jq".into(), "1.8.2".into(), "bin".into())
+        );
+        assert_eq!(
+            parse_path_name("jq-1.8.2"),
+            ("jq".into(), "1.8.2".into(), "out".into())
+        );
+        assert_eq!(
+            parse_path_name("glibc-2.44-57"),
+            ("glibc".into(), "2.44-57".into(), "out".into())
+        );
         assert_eq!(
             parse_path_name("oniguruma-6.9.10-lib"),
             ("oniguruma".into(), "6.9.10".into(), "lib".into())
@@ -875,7 +1024,11 @@ mod tests {
         );
         assert_eq!(
             parse_path_name("tree-sitter-zig-1.1.2-unstable-2025-09-10"),
-            ("tree-sitter-zig".into(), "1.1.2-unstable-2025-09-10".into(), "out".into())
+            (
+                "tree-sitter-zig".into(),
+                "1.1.2-unstable-2025-09-10".into(),
+                "out".into()
+            )
         );
         assert_eq!(parse_drv_name("hello"), ("hello", ""));
         assert!(split_store_basename("0vvpq4547vfdln9nqsxvk8fmhvjl72np-jq-1.8.2-bin").is_some());
@@ -899,13 +1052,16 @@ Sig: cache.nixos.org-1:ixVHiX6p79Oa7Hb9JRCKhXUj3VKHXSNzo8Oj7GvHrpF81ZxEFl6IfttSy
         let keys = trusted_keys();
         let ni = parse_narinfo(JQ_BIN).unwrap();
         assert_eq!(ni.references.len(), 4);
-        ni.verify(&keys).expect("real cache.nixos.org signature must verify");
+        ni.verify(&keys)
+            .expect("real cache.nixos.org signature must verify");
 
         let mut forged = ni.clone();
         forged.nar_hash = "sha256:0000000000000000000000000000000000000000000000000000".into();
         assert!(forged.verify(&keys).is_err());
         let mut extra_ref = ni.clone();
-        extra_ref.references.push("00000000000000000000000000000000-evil".into());
+        extra_ref
+            .references
+            .push("00000000000000000000000000000000-evil".into());
         assert!(extra_ref.verify(&keys).is_err());
     }
 
@@ -920,11 +1076,53 @@ Sig: cache.nixos.org-1:ixVHiX6p79Oa7Hb9JRCKhXUj3VKHXSNzo8Oj7GvHrpF81ZxEFl6IfttSy
     #[test]
     fn nar_converts_to_store_tree_with_bin_links() {
         let mut nar = Vec::new();
-        for t in [&b"nix-archive-1"[..], b"(", b"type", b"directory", b"entry", b"(", b"name", b"bin", b"node", b"(", b"type", b"directory", b"entry", b"(", b"name", b"hello", b"node", b"(", b"type", b"regular", b"executable", b"", b"contents"] {
+        for t in [
+            &b"nix-archive-1"[..],
+            b"(",
+            b"type",
+            b"directory",
+            b"entry",
+            b"(",
+            b"name",
+            b"bin",
+            b"node",
+            b"(",
+            b"type",
+            b"directory",
+            b"entry",
+            b"(",
+            b"name",
+            b"hello",
+            b"node",
+            b"(",
+            b"type",
+            b"regular",
+            b"executable",
+            b"",
+            b"contents",
+        ] {
             nar_str(&mut nar, t);
         }
         nar_str(&mut nar, b"#!/bin/sh\necho hi\n");
-        for t in [&b")"[..], b")", b")", b")", b"entry", b"(", b"name", b"lib", b"node", b"(", b"type", b"symlink", b"target", b"/nix/store/x", b")", b")", b")"] {
+        for t in [
+            &b")"[..],
+            b")",
+            b")",
+            b")",
+            b"entry",
+            b"(",
+            b"name",
+            b"lib",
+            b"node",
+            b"(",
+            b"type",
+            b"symlink",
+            b"target",
+            b"/nix/store/x",
+            b")",
+            b")",
+            b")",
+        ] {
             nar_str(&mut nar, t);
         }
         let base = "0vvpq4547vfdln9nqsxvk8fmhvjl72np-hello-1.0";
@@ -934,17 +1132,36 @@ Sig: cache.nixos.org-1:ixVHiX6p79Oa7Hb9JRCKhXUj3VKHXSNzo8Oj7GvHrpF81ZxEFl6IfttSy
         for e in ar.entries().unwrap() {
             let e = e.unwrap();
             let p = e.path().unwrap().to_string_lossy().to_string();
-            let link = e.link_name().unwrap().map(|l| l.to_string_lossy().to_string());
+            let link = e
+                .link_name()
+                .unwrap()
+                .map(|l| l.to_string_lossy().to_string());
             seen.insert(p, (e.header().mode().unwrap(), link));
         }
         let exe = format!("nix/store/{}/bin/hello", base);
         assert_eq!(seen[&exe].0, 0o555);
-        assert_eq!(seen["usr/bin/hello"].1.as_deref(), Some(format!("/nix/store/{}/bin/hello", base).as_str()));
-        assert_eq!(seen[&format!("nix/store/{}/lib", base)].1.as_deref(), Some("/nix/store/x"));
+        assert_eq!(
+            seen["usr/bin/hello"].1.as_deref(),
+            Some(format!("/nix/store/{}/bin/hello", base).as_str())
+        );
+        assert_eq!(
+            seen[&format!("nix/store/{}/lib", base)].1.as_deref(),
+            Some("/nix/store/x")
+        );
 
         // Unsafe names are refused.
         let mut evil = Vec::new();
-        for t in [&b"nix-archive-1"[..], b"(", b"type", b"directory", b"entry", b"(", b"name", b"..", b"node"] {
+        for t in [
+            &b"nix-archive-1"[..],
+            b"(",
+            b"type",
+            b"directory",
+            b"entry",
+            b"(",
+            b"name",
+            b"..",
+            b"node",
+        ] {
             nar_str(&mut evil, t);
         }
         assert!(nar_to_tar(&evil, base).is_err());
@@ -953,11 +1170,15 @@ Sig: cache.nixos.org-1:ixVHiX6p79Oa7Hb9JRCKhXUj3VKHXSNzo8Oj7GvHrpF81ZxEFl6IfttSy
     #[test]
     fn nar_urls_and_pins() {
         let u = "https://cache.nixos.org/nar/abc.nar.zst#nix:0vvpq4547vfdln9nqsxvk8fmhvjl72np-jq-1.8.2-bin:deadbeef";
-        assert_eq!(parse_nar_url(u), Some(("0vvpq4547vfdln9nqsxvk8fmhvjl72np-jq-1.8.2-bin", "deadbeef")));
+        assert_eq!(
+            parse_nar_url(u),
+            Some(("0vvpq4547vfdln9nqsxvk8fmhvjl72np-jq-1.8.2-bin", "deadbeef"))
+        );
         assert!(is_nar_url(u));
         let (u, imm, prefix) = src_url_location("nixos-unstable").unwrap();
         assert!(u.ends_with("/nixos-unstable") && !imm && prefix == "nixpkgs.");
-        let (pinned, immutable, _) = src_url_location("nixos-25.05@nixos-25.05.813814.ac62194c3917").unwrap();
+        let (pinned, immutable, _) =
+            src_url_location("nixos-25.05@nixos-25.05.813814.ac62194c3917").unwrap();
         assert!(immutable);
         assert_eq!(
             pinned,
@@ -968,11 +1189,23 @@ Sig: cache.nixos.org-1:ixVHiX6p79Oa7Hb9JRCKhXUj3VKHXSNzo8Oj7GvHrpF81ZxEFl6IfttSy
         let (a, o, _) = parse_request("jq^man");
         assert_eq!((a.as_str(), o.as_deref()), ("jq", Some("man")));
         let (a, o, c) = parse_request("python3Packages.requests>=2");
-        assert_eq!((a.as_str(), o, c.op.is_some()), ("python3Packages.requests", None, true));
+        assert_eq!(
+            (a.as_str(), o, c.op.is_some()),
+            ("python3Packages.requests", None, true)
+        );
         let mut taken = BTreeSet::new();
         taken.insert("glibc".to_string());
         taken.insert("glibc-out".to_string());
-        assert_eq!(dep_name("754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57", &taken), "glibc-754mnxii");
-        assert_eq!(dep_name("mn2bahnyi5xrjsf1a0m8c2dijzzv2wml-oniguruma-6.9.10-lib", &taken), "oniguruma-lib");
+        assert_eq!(
+            dep_name("754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57", &taken),
+            "glibc-754mnxii"
+        );
+        assert_eq!(
+            dep_name(
+                "mn2bahnyi5xrjsf1a0m8c2dijzzv2wml-oniguruma-6.9.10-lib",
+                &taken
+            ),
+            "oniguruma-lib"
+        );
     }
 }

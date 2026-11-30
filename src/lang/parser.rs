@@ -124,8 +124,10 @@ impl Parser {
                 format!("expected {}, found {}", label, tok.kind),
                 tok.span,
             );
-            if matches!(expected, TokenKind::RBracket | TokenKind::RBrace | TokenKind::RParen)
-                && self.at_line_start()
+            if matches!(
+                expected,
+                TokenKind::RBracket | TokenKind::RBrace | TokenKind::RParen
+            ) && self.at_line_start()
                 && tok.kind != TokenKind::Eof
             {
                 d = d.with_help("is a ',' missing at the end of the previous line?");
@@ -847,7 +849,9 @@ impl Parser {
                 // e.g. `shell { env = ... }`, `compose [ alpine.jq ]`,
                 // `compose alpine.{ busybox, jq }`, `isolate arch.neovim`
                 TokenKind::LBrace
-                    if self.allow_brace_call && is_callable_head(&expr) && !self.at_line_start() =>
+                    if self.allow_brace_call
+                        && is_callable_head(&expr)
+                        && !self.at_line_start() =>
                 {
                     let arg = self.parse_record()?;
                     let span = expr.span.merge(arg.span);
@@ -1096,16 +1100,30 @@ mod tests {
     fn juxtaposition_does_not_cross_line_breaks() {
         // Same line: `isolate alpine.jq` is a call.
         let p = Parser::parse_source("let a = [isolate alpine.jq, f x]").unwrap();
-        let Item::Let { value, .. } = &p.items[0] else { panic!() };
-        let ExprKind::List(items) = &value.kind else { panic!() };
-        assert!(items.iter().all(|i| matches!(i.kind, ExprKind::Call { .. })));
+        let Item::Let { value, .. } = &p.items[0] else {
+            panic!()
+        };
+        let ExprKind::List(items) = &value.kind else {
+            panic!()
+        };
+        assert!(items
+            .iter()
+            .all(|i| matches!(i.kind, ExprKind::Call { .. })));
 
         // Missing comma between lines: an error with a hint instead of `alpine.jq(isolate ...)`.
-        let err = Parser::parse_source("let a = [\n  isolate alpine.jq\n  isolate alpine.curl\n]").unwrap_err();
+        let err = Parser::parse_source("let a = [\n  isolate alpine.jq\n  isolate alpine.curl\n]")
+            .unwrap_err();
         assert_eq!(err.message, "expected ']', found identifier 'isolate'");
-        assert_eq!(err.help.as_deref(), Some("is a ',' missing at the end of the previous line?"));
+        assert_eq!(
+            err.help.as_deref(),
+            Some("is a ',' missing at the end of the previous line?")
+        );
         let err = Parser::parse_source("let r = {\n  a = f\n  b = 2\n}").unwrap_err();
-        assert!(err.message.contains("found identifier 'b'"), "{}", err.message);
+        assert!(
+            err.message.contains("found identifier 'b'"),
+            "{}",
+            err.message
+        );
         assert!(err.help.is_some());
 
         // A bare expression on the next line is a new item, not an argument.
@@ -1119,11 +1137,17 @@ mod tests {
     fn recovers_to_report_every_syntax_error() {
         let src = "let a = [\n  1\n  2\n]\nlet ok = 3\nlet r = {\n  x = 1\n  y = 2\n}\nlet b = (1 +\nlet c = 4\n";
         let errs = Parser::parse_source_all(src).unwrap_err();
-        let lines: Vec<usize> = errs.iter().map(|d| src[..d.span.start].matches('\n').count() + 1).collect();
+        let lines: Vec<usize> = errs
+            .iter()
+            .map(|d| src[..d.span.start].matches('\n').count() + 1)
+            .collect();
         assert_eq!(lines, vec![3, 8, 11], "{:?}", errs);
         assert_eq!(errs[2].message, "expected an expression, found 'let'");
         // The first error is still what parse_source reports.
-        assert_eq!(Parser::parse_source(src).unwrap_err().message, errs[0].message);
+        assert_eq!(
+            Parser::parse_source(src).unwrap_err().message,
+            errs[0].message
+        );
         assert!(Parser::parse_source_all("let a = 1\nlet b = a").is_ok());
     }
 }

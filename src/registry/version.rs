@@ -128,7 +128,11 @@ impl Constraint {
         // of that version (`1.2-3`), as pacman does.
         let ord = if !req.contains('-') && matches!(op.as_str(), "=" | "==") {
             let (e, u, _) = split_version(candidate);
-            let cand_no_rev = if e > 0 { format!("{}:{}", e, u) } else { u.to_string() };
+            let cand_no_rev = if e > 0 {
+                format!("{}:{}", e, u)
+            } else {
+                u.to_string()
+            };
             compare(&cand_no_rev, req)
         } else {
             compare(candidate, req)

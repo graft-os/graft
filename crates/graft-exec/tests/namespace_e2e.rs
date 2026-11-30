@@ -28,7 +28,8 @@ fn sandbox_runs_with_home_cwd_and_runtime_dir_missing_from_rootfs() {
     }
 
     let exe = env!("CARGO_BIN_EXE_graft-exec");
-    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("ns-e2e-{}", std::process::id()));
+    let base =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("ns-e2e-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     let rootfs = base.join("rootfs");
     fs::create_dir_all(rootfs.join("usr/bin")).unwrap();
@@ -68,15 +69,31 @@ fn sandbox_runs_with_home_cwd_and_runtime_dir_missing_from_rootfs() {
         .expect("run graft-exec --spec");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "stdout: {}\nstderr: {}", stdout, stderr);
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        stdout,
+        stderr
+    );
     assert!(stdout.contains("MARKER=from-rootfs\n"), "{}", stdout);
-    assert!(stdout.contains(&format!("PWD={}\n", proj.display())), "{}", stdout);
+    assert!(
+        stdout.contains(&format!("PWD={}\n", proj.display())),
+        "{}",
+        stdout
+    );
     assert!(stdout.contains("HOME_OK\n"), "{}", stdout);
     assert!(stdout.contains("RT_OK\n"), "{}", stdout);
     assert!(stdout.contains("WRITE_OK\n"), "{}", stdout);
-    assert!(Path::new(&proj.join("written")).is_file(), "home bind must be writable");
+    assert!(
+        Path::new(&proj.join("written")).is_file(),
+        "home bind must be writable"
+    );
     if !Path::new("/proc/driver/nvidia/version").exists() {
-        assert!(stdout.contains("LD=none\n"), "no env may be injected: {}", stdout);
+        assert!(
+            stdout.contains("LD=none\n"),
+            "no env may be injected: {}",
+            stdout
+        );
     }
     // Rootfs stays untouched: no mount points were created in it.
     assert!(!rootfs.join("home").exists() && !rootfs.join("run").exists());

@@ -42,7 +42,10 @@ pub fn format_source(src: &str) -> Result<String, Diagnostic> {
             candidate
         } else {
             if std::env::var_os("GRAFT_FMT_DEBUG").is_some() {
-                eprintln!("[fmt] item at byte {} kept verbatim (no round-trip):\n{}", start, candidate);
+                eprintln!(
+                    "[fmt] item at byte {} kept verbatim (no round-trip):\n{}",
+                    start, candidate
+                );
             }
             original.to_string()
         });
@@ -95,12 +98,18 @@ pub fn format_source(src: &str) -> Result<String, Diagnostic> {
     let reparsed = Parser::parse_source(&out).map_err(|d| {
         Diagnostic::new(
             DiagnosticKind::ParseError,
-            format!("internal formatter error (output does not parse): {}", d.message),
+            format!(
+                "internal formatter error (output does not parse): {}",
+                d.message
+            ),
             Span::new(0, 0),
         )
     })?;
     let comment_texts = |text: &str, spans: &[Span]| -> Vec<String> {
-        spans.iter().map(|c| text[c.start..c.end].trim_end().to_string()).collect()
+        spans
+            .iter()
+            .map(|c| text[c.start..c.end].trim_end().to_string())
+            .collect()
     };
     let out_layout = Parser::parse_layout(&out).ok();
     let comments_kept = out_layout
@@ -125,7 +134,12 @@ fn import_alignment(
     comments: &[Span],
 ) -> Vec<(usize, usize)> {
     let mut out = vec![(0usize, 0usize); items.len()];
-    let is_import = |i: usize| matches!(items[i], Item::ImportRegistry { .. } | Item::ImportFile { .. });
+    let is_import = |i: usize| {
+        matches!(
+            items[i],
+            Item::ImportRegistry { .. } | Item::ImportFile { .. }
+        )
+    };
     let mut i = 0;
     while i < items.len() {
         if !is_import(i) {
@@ -135,7 +149,9 @@ fn import_alignment(
         let mut j = i + 1;
         while j < items.len() && is_import(j) {
             let gap = &src[extents[j - 1].1..extents[j].0];
-            let commented = comments.iter().any(|c| c.start >= extents[j - 1].1 && c.end <= extents[j].0);
+            let commented = comments
+                .iter()
+                .any(|c| c.start >= extents[j - 1].1 && c.end <= extents[j].0);
             if gap.matches('\n').count() != 1 || commented {
                 break;
             }
@@ -149,7 +165,9 @@ fn import_alignment(
             for k in i..j {
                 let text = &src[extents[k].0..extents[k].1];
                 match &items[k] {
-                    Item::ImportRegistry { alias, provider, .. } => {
+                    Item::ImportRegistry {
+                        alias, provider, ..
+                    } => {
                         alias_w = alias_w.max(alias.len());
                         prov_w = prov_w.max(provider.len() + 9);
                         let reg = format!("registry.{}", provider);
@@ -205,7 +223,9 @@ fn align_top_level_lets(
         let mut j = i + 1;
         while j < items.len() && name_of(j).is_some() {
             let gap = &src[extents[j - 1].1..extents[j].0];
-            let commented = comments.iter().any(|c| c.start >= extents[j - 1].1 && c.end <= extents[j].0);
+            let commented = comments
+                .iter()
+                .any(|c| c.start >= extents[j - 1].1 && c.end <= extents[j].0);
             if gap.matches('\n').count() != 1 || commented {
                 break;
             }
@@ -221,7 +241,10 @@ fn align_top_level_lets(
                     .unwrap_or(false)
             });
             if padded {
-                let w = (i..j).map(|k| name_of(k).unwrap_or_default().len()).max().unwrap_or(0);
+                let w = (i..j)
+                    .map(|k| name_of(k).unwrap_or_default().len())
+                    .max()
+                    .unwrap_or(0);
                 for (k, text) in texts.iter_mut().enumerate().take(j).skip(i) {
                     let name = name_of_item(&items[k]);
                     let from = format!("let {} = ", name);
@@ -368,7 +391,10 @@ const PREC_POSTFIX: u8 = 10;
 
 fn prec(e: &Expr) -> u8 {
     match &e.kind {
-        ExprKind::Lambda { .. } | ExprKind::Let { .. } | ExprKind::If { .. } | ExprKind::Match { .. } => 0,
+        ExprKind::Lambda { .. }
+        | ExprKind::Let { .. }
+        | ExprKind::If { .. }
+        | ExprKind::Match { .. } => 0,
         ExprKind::Binary { op, .. } => binop(*op).1,
         ExprKind::Unary { .. } => PREC_UNARY,
         ExprKind::Int(n) if *n < 0 => PREC_UNARY,
@@ -411,7 +437,9 @@ impl<'a> Formatter<'a> {
                 };
                 format!("import {} from {}", pad(alias, alias_w), target)
             }
-            Item::Let { name: n, ty, value, .. } => {
+            Item::Let {
+                name: n, ty, value, ..
+            } => {
                 let mut head = format!("let {}", n);
                 if let Some(t) = ty {
                     head.push_str(": ");
@@ -430,7 +458,9 @@ impl<'a> Formatter<'a> {
         match &e.kind {
             ExprKind::Int(n) => n.to_string(),
             ExprKind::Bool(b) => b.to_string(),
-            ExprKind::Str(_) | ExprKind::Cmd(_) | ExprKind::Path(_) => self.slice(e.span).to_string(),
+            ExprKind::Str(_) | ExprKind::Cmd(_) | ExprKind::Path(_) => {
+                self.slice(e.span).to_string()
+            }
             ExprKind::Var(v) => v.clone(),
             ExprKind::SelfRef => "self".into(),
             ExprKind::SuperRef => "super".into(),
@@ -443,7 +473,11 @@ impl<'a> Formatter<'a> {
                         .get(e.span.start + 1..e.span.start + 2)
                         .map(|c| c.chars().all(char::is_whitespace))
                         .unwrap_or(true);
-                    let body = items.iter().map(|i| self.flat(i)).collect::<Vec<_>>().join(", ");
+                    let body = items
+                        .iter()
+                        .map(|i| self.flat(i))
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     if padded {
                         format!("[ {} ]", body)
                     } else {
@@ -471,7 +505,11 @@ impl<'a> Formatter<'a> {
             ExprKind::ProjectList { target, fields } => format!(
                 "{}.{{ {} }}",
                 self.operand(target, PREC_POSTFIX),
-                fields.iter().map(|f| name(f)).collect::<Vec<_>>().join(", ")
+                fields
+                    .iter()
+                    .map(|f| name(f))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             ExprKind::Lambda { params, body } => {
                 format!("{}{}", self.lambda_head(e, params), self.flat(body))
@@ -484,16 +522,30 @@ impl<'a> Formatter<'a> {
                     format!(
                         "{}({})",
                         head,
-                        args.iter().map(|a| self.flat(a)).collect::<Vec<_>>().join(", ")
+                        args.iter()
+                            .map(|a| self.flat(a))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     )
                 }
             }
-            ExprKind::Let { name: n, ty, value, body } => {
+            ExprKind::Let {
+                name: n,
+                ty,
+                value,
+                body,
+            } => {
                 let t = ty
                     .as_ref()
                     .map(|t| format!(": {}", self.slice(t.span).trim()))
                     .unwrap_or_default();
-                format!("let {}{} = {} in {}", n, t, self.flat(value), self.flat(body))
+                format!(
+                    "let {}{} = {} in {}",
+                    n,
+                    t,
+                    self.flat(value),
+                    self.flat(body)
+                )
             }
             ExprKind::If {
                 cond,
@@ -575,7 +627,9 @@ impl<'a> Formatter<'a> {
     }
 
     fn has_comment_in(&self, span: Span) -> bool {
-        self.comments.iter().any(|c| c.start >= span.start && c.end <= span.end)
+        self.comments
+            .iter()
+            .any(|c| c.start >= span.start && c.end <= span.end)
     }
 
     fn comments_between(&self, from: usize, to: usize) -> Vec<Span> {
@@ -705,7 +759,10 @@ impl<'a> Formatter<'a> {
             let alignable = matches!(&parts[i], Some((_, v)) if !v.contains('\n'));
             let breaks = i == 0
                 || !alignable
-                || parts[i - 1].as_ref().map(|(_, v)| v.contains('\n')).unwrap_or(true)
+                || parts[i - 1]
+                    .as_ref()
+                    .map(|(_, v)| v.contains('\n'))
+                    .unwrap_or(true)
                 || self.blank_gap(fields[i - 1].span.end, f.span.start)
                 || self
                     .comments_between(fields[i - 1].span.end, f.span.start)
@@ -726,7 +783,12 @@ impl<'a> Formatter<'a> {
             if g.iter().any(|&i| self.key_is_padded(&fields[i])) {
                 let w = g
                     .iter()
-                    .map(|&i| parts[i].as_ref().map(|(k, _)| k.chars().count()).unwrap_or(0))
+                    .map(|&i| {
+                        parts[i]
+                            .as_ref()
+                            .map(|(k, _)| k.chars().count())
+                            .unwrap_or(0)
+                    })
                     .max()
                     .unwrap_or(0);
                 for &i in g {
@@ -749,13 +811,28 @@ impl<'a> Formatter<'a> {
 
     /// Byte spans of the field tokens of a projection `target.{ a, "b", c }` (the AST keeps
     /// only the names), plus the offset just after `{`.
-    fn projection_field_spans(&self, from: usize, end: usize, n: usize) -> Option<(Vec<Span>, usize)> {
+    fn projection_field_spans(
+        &self,
+        from: usize,
+        end: usize,
+        n: usize,
+    ) -> Option<(Vec<Span>, usize)> {
         use crate::lang::lexer::{Lexer, TokenKind};
-        let tokens = Lexer::with_offset(&self.src[from..end], from).tokenize().ok()?;
+        let tokens = Lexer::with_offset(&self.src[from..end], from)
+            .tokenize()
+            .ok()?;
         let open = tokens.iter().position(|t| t.kind == TokenKind::LBrace)?;
         let spans: Vec<Span> = tokens[open + 1..]
             .iter()
-            .filter(|t| matches!(t.kind, TokenKind::Ident(_) | TokenKind::StringParts(_) | TokenKind::CmdKw | TokenKind::From))
+            .filter(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Ident(_)
+                        | TokenKind::StringParts(_)
+                        | TokenKind::CmdKw
+                        | TokenKind::From
+                )
+            })
             .map(|t| t.span)
             .collect();
         (spans.len() == n).then(|| (spans, tokens[open].span.end))
@@ -797,7 +874,9 @@ impl<'a> Formatter<'a> {
                 self.forced_break(left) || self.forced_break(right)
             }
             ExprKind::Lambda { body, .. } => self.forced_break(body),
-            ExprKind::Let { value, body, .. } => self.forced_break(value) || self.forced_break(body),
+            ExprKind::Let { value, body, .. } => {
+                self.forced_break(value) || self.forced_break(body)
+            }
             ExprKind::If {
                 cond,
                 then_branch,
@@ -835,7 +914,14 @@ impl<'a> Formatter<'a> {
                 let rendered = self.aligned_fields(fields, indent, &inner);
                 let spans: Vec<Span> = fields.iter().map(|f| f.span).collect();
                 let mut s = String::from("{\n");
-                self.block_elements(&mut s, &spans, &rendered, e.span.start + 1, e.span.end - 1, &inner);
+                self.block_elements(
+                    &mut s,
+                    &spans,
+                    &rendered,
+                    e.span.start + 1,
+                    e.span.end - 1,
+                    &inner,
+                );
                 s.push_str(&pad);
                 s.push('}');
                 s
@@ -847,7 +933,14 @@ impl<'a> Formatter<'a> {
                     .collect();
                 let spans: Vec<Span> = items.iter().map(|i| i.span).collect();
                 let mut s = String::from("[\n");
-                self.block_elements(&mut s, &spans, &rendered, e.span.start + 1, e.span.end - 1, &inner);
+                self.block_elements(
+                    &mut s,
+                    &spans,
+                    &rendered,
+                    e.span.start + 1,
+                    e.span.end - 1,
+                    &inner,
+                );
                 s.push_str(&pad);
                 s.push(']');
                 s
@@ -892,11 +985,18 @@ impl<'a> Formatter<'a> {
                 s.push(')');
                 s
             }
-            ExprKind::Binary { op: BinaryOp::Pipe, .. } => {
+            ExprKind::Binary {
+                op: BinaryOp::Pipe, ..
+            } => {
                 // One `|> stage` per line, indented under the pipeline's source.
                 let mut stages = Vec::new();
                 let mut source = e;
-                while let ExprKind::Binary { op: BinaryOp::Pipe, left, right } = &source.kind {
+                while let ExprKind::Binary {
+                    op: BinaryOp::Pipe,
+                    left,
+                    right,
+                } = &source.kind
+                {
                     stages.push(&**right);
                     source = left;
                 }
@@ -925,7 +1025,12 @@ impl<'a> Formatter<'a> {
                     self.expr(left, indent, col)
                 };
                 let last_line = l.rsplit('\n').next().unwrap_or(&l).len();
-                let rcol = if l.contains('\n') { last_line } else { col + l.len() } + sym.len() + 2;
+                let rcol = if l.contains('\n') {
+                    last_line
+                } else {
+                    col + l.len()
+                } + sym.len()
+                    + 2;
                 let r = if prec(right) < p + 1 {
                     format!("({})", self.flat(right))
                 } else {
@@ -955,16 +1060,25 @@ impl<'a> Formatter<'a> {
                 // Keep `->` aligned if the author aligned it (`"debug"   -> ...`).
                 let aligned = arms.iter().any(|a| {
                     let head = &self.src[a.span.start..a.body.span.start.max(a.span.start)];
-                    head.find("->").map(|i| head[..i].ends_with("  ")).unwrap_or(false)
+                    head.find("->")
+                        .map(|i| head[..i].ends_with("  "))
+                        .unwrap_or(false)
                 });
                 let w = if aligned {
-                    arms.iter().map(|a| pattern(&a.pat).chars().count()).max().unwrap_or(0)
+                    arms.iter()
+                        .map(|a| pattern(&a.pat).chars().count())
+                        .max()
+                        .unwrap_or(0)
                 } else {
                     0
                 };
                 for a in arms {
                     let p = pattern(&a.pat);
-                    let head = format!("{}{} -> ", p, " ".repeat(w.saturating_sub(p.chars().count())));
+                    let head = format!(
+                        "{}{} -> ",
+                        p,
+                        " ".repeat(w.saturating_sub(p.chars().count()))
+                    );
                     s.push_str(&inner);
                     s.push_str(&head);
                     s.push_str(&self.expr(&a.body, indent + 1, inner.len() + head.len()));
@@ -974,14 +1088,25 @@ impl<'a> Formatter<'a> {
                 s.push('}');
                 s
             }
-            ExprKind::Let { name: n, ty, value, body } => {
+            ExprKind::Let {
+                name: n,
+                ty,
+                value,
+                body,
+            } => {
                 let t = ty
                     .as_ref()
                     .map(|t| format!(": {}", self.slice(t.span).trim()))
                     .unwrap_or_default();
                 let head = format!("let {}{} = ", n, t);
                 let v = self.expr(value, indent, col + head.len());
-                format!("{}{} in\n{}{}", head, v, pad, self.expr(body, indent, pad.len()))
+                format!(
+                    "{}{} in\n{}{}",
+                    head,
+                    v,
+                    pad,
+                    self.expr(body, indent, pad.len())
+                )
             }
             _ => flat,
         }
@@ -1060,7 +1185,12 @@ pub fn unified_diff(old: &str, new: &str, path: &str) -> String {
         }
     }
     for k in 0..suf {
-        ops.push((' ', a.len() - suf + k, b.len() - suf + k, a[a.len() - suf + k]));
+        ops.push((
+            ' ',
+            a.len() - suf + k,
+            b.len() - suf + k,
+            a[a.len() - suf + k],
+        ));
     }
 
     const CTX: usize = 3;
@@ -1087,8 +1217,16 @@ pub fn unified_diff(old: &str, new: &str, path: &str) -> String {
         let hunk = &ops[start..stop];
         let old_len = hunk.iter().filter(|o| o.0 != '+').count();
         let new_len = hunk.iter().filter(|o| o.0 != '-').count();
-        let old_start = if old_len == 0 { hunk[0].1 } else { hunk[0].1 + 1 };
-        let new_start = if new_len == 0 { hunk[0].2 } else { hunk[0].2 + 1 };
+        let old_start = if old_len == 0 {
+            hunk[0].1
+        } else {
+            hunk[0].1 + 1
+        };
+        let new_start = if new_len == 0 {
+            hunk[0].2
+        } else {
+            hunk[0].2 + 1
+        };
         out.push_str(&format!(
             "@@ -{},{} +{},{} @@\n",
             old_start, old_len, new_start, new_len
@@ -1156,15 +1294,23 @@ mod tests {
             out
         );
         assert!(out.contains("let q = 1 |> f |> g\n"), "{}", out);
-        assert!(out.contains("let r = [1] |> (if true then f else g)\n"), "{}", out);
+        assert!(
+            out.contains("let r = [1] |> (if true then f else g)\n"),
+            "{}",
+            out
+        );
         assert_eq!(format_source(&out).unwrap(), out, "idempotent");
     }
 
     #[test]
     fn author_layout_is_respected() {
-        let src = "let s = system {\n  a = 1,\n\n  b = [\n    1,\n  ],\n  f = fn(x: Int) -> x,\n}\n";
+        let src =
+            "let s = system {\n  a = 1,\n\n  b = [\n    1,\n  ],\n  f = fn(x: Int) -> x,\n}\n";
         let out = format_source(src).unwrap();
-        assert_eq!(out, "let s = system {\n  a = 1,\n\n  b = [\n    1,\n  ],\n  f = fn(x: Int) -> x,\n}\n");
+        assert_eq!(
+            out,
+            "let s = system {\n  a = 1,\n\n  b = [\n    1,\n  ],\n  f = fn(x: Int) -> x,\n}\n"
+        );
     }
 
     #[test]

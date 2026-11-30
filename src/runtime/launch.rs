@@ -165,7 +165,10 @@ pub fn collect_loader_env_defaults(rootfs: &Path, bin_name: &str) -> Vec<(String
         ));
     }
     if bin_name.starts_with("git") && rootfs.join("usr/lib/git-core").is_dir() {
-        env.push(("GIT_EXEC_PATH".to_string(), "$R/usr/lib/git-core".to_string()));
+        env.push((
+            "GIT_EXEC_PATH".to_string(),
+            "$R/usr/lib/git-core".to_string(),
+        ));
         if rootfs.join("usr/share/git-core/templates").is_dir() {
             env.push((
                 "GIT_TEMPLATE_DIR".to_string(),
@@ -209,8 +212,18 @@ fn push_env_defaults(out: &mut String, env_defaults: &[(String, String)]) {
 /// Top-level rootfs entries never mirrored into a Nix fallback sandbox: kernel/runtime mounts
 /// provided separately, and graft's own build-sandbox mount points.
 const NIX_MIRROR_SKIP: &[&str] = &[
-    "dev", "proc", "sys", "tmp", "run", "home", "work", "out", "inputs", "graft-shims",
-    "graft-envs", "graft-out",
+    "dev",
+    "proc",
+    "sys",
+    "tmp",
+    "run",
+    "home",
+    "work",
+    "out",
+    "inputs",
+    "graft-shims",
+    "graft-envs",
+    "graft-out",
 ];
 
 /// Renders `bwrap` words that mirror `rootfs` (as `$R`) onto bwrap's tmpfs root. Directories on
@@ -218,7 +231,10 @@ const NIX_MIRROR_SKIP: &[&str] = &[
 /// the host file can always be mounted even when the env lacks it (a `--ro-bind <rootfs> /`
 /// root is read-only and bwrap cannot create missing mount points in it).
 pub fn nix_mirror_tokens(rootfs: &Path) -> Vec<String> {
-    let injected: Vec<String> = ETC_WHITELIST.iter().map(|r| format!("/etc/{}", r)).collect();
+    let injected: Vec<String> = ETC_WHITELIST
+        .iter()
+        .map(|r| format!("/etc/{}", r))
+        .collect();
     let mut out = Vec::new();
     mirror_rel(rootfs, "", &injected, &mut out);
     out
@@ -251,11 +267,7 @@ fn mirror_rel(rootfs: &Path, rel: &str, injected: &[String], out: &mut Vec<Strin
             out.push(format!("--dir {}", sh_quote(&p)));
             mirror_rel(rootfs, &p, injected, out);
         } else {
-            out.push(format!(
-                "--ro-bind \"$R\"{} {}",
-                sh_quote(&p),
-                sh_quote(&p)
-            ));
+            out.push(format!("--ro-bind \"$R\"{} {}", sh_quote(&p), sh_quote(&p)));
         }
     }
     if rel.is_empty() && !rootfs.join("etc").is_dir() {
@@ -374,10 +386,7 @@ pub fn render_sh_shim(spec: &LaunchSpec) -> String {
                 out.push_str("E=graft-exec\n");
             }
             let sp = spec_path.as_deref().unwrap_or("");
-            out.push_str(&format!(
-                "exec \"$E\" --spec {} -- \"$@\"\n",
-                sh_quote(sp),
-            ));
+            out.push_str(&format!("exec \"$E\" --spec {} -- \"$@\"\n", sh_quote(sp),));
         }
     }
     out
@@ -537,8 +546,9 @@ fn build_script_launch_spec(
         .unwrap_or("sh")
         .to_string();
     let interp_bytes = fs::read(&interp_path).ok()?;
-    let interp_is_dyn =
-        interp_bytes.len() >= 4 && &interp_bytes[..4] == b"\x7fELF" && elf_has_interp(&interp_bytes);
+    let interp_is_dyn = interp_bytes.len() >= 4
+        && &interp_bytes[..4] == b"\x7fELF"
+        && elf_has_interp(&interp_bytes);
 
     let mut env_defaults = collect_loader_env_defaults(rootfs, bin_name);
     for pair in collect_loader_env_defaults(rootfs, &interp_name) {
@@ -582,8 +592,7 @@ pub fn write_app_shims(
     allow_bins: Option<&[String]>,
     skip_shell_utils_when_unfiltered: bool,
 ) -> Result<Vec<String>, String> {
-    fs::create_dir_all(shim_dir)
-        .map_err(|e| format!("mkdir {}: {}", shim_dir.display(), e))?;
+    fs::create_dir_all(shim_dir).map_err(|e| format!("mkdir {}: {}", shim_dir.display(), e))?;
     let specs = build_app_launch_specs(
         rootfs,
         root_candidates,
@@ -652,7 +661,10 @@ mod tests {
              [ -n \"${SSL_CERT_FILE:-}\" ] || [ ! -f \"$R/etc/ssl/certs/ca-certificates.crt\" ] || export SSL_CERT_FILE=\"$R/etc/ssl/certs/ca-certificates.crt\"\n\
              exec \"$R/lib/ld-musl-x86_64.so.1\" --argv0 'curl' --library-path \"$R/usr/lib64:$R/lib\" \"$R/usr/bin/curl\" \"$@\"\n"
         );
-        assert!(!os_sh.contains("XDG_DATA_DIRS"), "Loader shim must not leak XDG_DATA_DIRS");
+        assert!(
+            !os_sh.contains("XDG_DATA_DIRS"),
+            "Loader shim must not leak XDG_DATA_DIRS"
+        );
 
         // 2. Graft dual-candidate prefix (sandbox `/graft-envs/...` + host fallback)
         let host_specs = build_app_launch_specs(
@@ -697,8 +709,16 @@ mod tests {
         );
         assert_eq!(specs.len(), 1);
         let sh = render_sh_shim(&specs[0].1);
-        assert!(sh.contains("--ro-bind-try /etc/resolv.conf /etc/resolv.conf"), "{}", sh);
-        assert!(sh.contains("--ro-bind-try /etc/passwd /etc/passwd"), "{}", sh);
+        assert!(
+            sh.contains("--ro-bind-try /etc/resolv.conf /etc/resolv.conf"),
+            "{}",
+            sh
+        );
+        assert!(
+            sh.contains("--ro-bind-try /etc/passwd /etc/passwd"),
+            "{}",
+            sh
+        );
         assert!(
             !sh.contains("--ro-bind-try /etc /etc"),
             "must never wholesale bind /etc (breaks NixOS symlinks): {}",

@@ -30,7 +30,10 @@ impl IsolationBackend {
 
 /// Probe which zero-patch FHS isolation backend is available on this host kernel.
 pub fn detect_backend() -> IsolationBackend {
-    if command_succeeds("bwrap", &["--ro-bind", "/", "/", "--", "/bin/sh", "-c", "true"]) {
+    if command_succeeds(
+        "bwrap",
+        &["--ro-bind", "/", "/", "--", "/bin/sh", "-c", "true"],
+    ) {
         return IsolationBackend::Bubblewrap;
     }
     let unshare = find_host_binary("unshare");
@@ -158,7 +161,8 @@ pub fn materialize_shims_filtered(
 
     let mut exposed = Vec::new();
     let mut seen_names = std::collections::BTreeSet::new();
-    let mut nix_paths: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
+    let mut nix_paths: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
 
     for (env_hash, rootfs, allow_bins) in isolated_apps {
         if let Ok(rd) = fs::read_dir(rootfs.join("nix/store")) {
@@ -177,19 +181,15 @@ pub fn materialize_shims_filtered(
             rootfs.display().to_string(),
         ];
 
-        for (name, spec) in launch::build_app_launch_specs(
-            rootfs,
-            &candidates,
-            allow_bins.as_deref(),
-            false,
-        ) {
+        for (name, spec) in
+            launch::build_app_launch_specs(rootfs, &candidates, allow_bins.as_deref(), false)
+        {
             if seen_names.contains(&name) {
                 continue;
             }
             let script = launch::render_sh_shim(&spec);
             let shim_path = tmp_dir.join(&name);
-            fs::write(&shim_path, script)
-                .map_err(|e| format!("write shim {}: {}", name, e))?;
+            fs::write(&shim_path, script).map_err(|e| format!("write shim {}: {}", name, e))?;
             let _ = fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755));
             seen_names.insert(name.clone());
             exposed.push(format!(
@@ -223,7 +223,8 @@ pub fn materialize_shims_filtered(
 /// bwrap arguments exposing the Nix store paths a shim directory needs at `/nix/store`
 /// (a tmpfs holding the primary rootfs' own store paths plus every isolated Nix closure).
 pub fn nix_store_bwrap_args(rootfs: &Path, shim_dir: Option<&Path>) -> Vec<std::ffi::OsString> {
-    let Some(manifest) = shim_dir.and_then(|d| fs::read_to_string(d.join(NIX_STORE_MANIFEST)).ok()) else {
+    let Some(manifest) = shim_dir.and_then(|d| fs::read_to_string(d.join(NIX_STORE_MANIFEST)).ok())
+    else {
         return Vec::new();
     };
     if !rootfs.join("nix/store").is_dir() {
@@ -314,8 +315,7 @@ pub fn materialize_build_shims(
                     sh_quote(&lib_path),
                     sh_quote(&abs.display().to_string()),
                 );
-                fs::write(&dst, script)
-                    .map_err(|e| format!("write build shim {}: {}", name, e))?;
+                fs::write(&dst, script).map_err(|e| format!("write build shim {}: {}", name, e))?;
                 let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
             } else {
                 std::os::unix::fs::symlink(&abs, &dst)
@@ -400,8 +400,9 @@ fn build_host_script_wrapper(
     }
     let interp_path = resolve_bin_in_rootfs(tc_rootfs, &interp_raw)?;
     let interp_bytes = fs::read(&interp_path).ok()?;
-    let interp_is_dyn =
-        interp_bytes.len() >= 4 && &interp_bytes[..4] == b"\x7fELF" && elf_has_interp(&interp_bytes);
+    let interp_is_dyn = interp_bytes.len() >= 4
+        && &interp_bytes[..4] == b"\x7fELF"
+        && elf_has_interp(&interp_bytes);
     let extra_arg = interp_arg
         .map(|a| format!(" {}", sh_quote(&a)))
         .unwrap_or_default();
@@ -435,7 +436,10 @@ fn build_host_script_wrapper(
 
 fn parse_shebang(bytes: &[u8]) -> Option<(String, Option<String>)> {
     let first_line = bytes.split(|&b| b == b'\n').next()?;
-    let line = std::str::from_utf8(first_line).ok()?.strip_prefix("#!")?.trim();
+    let line = std::str::from_utf8(first_line)
+        .ok()?
+        .strip_prefix("#!")?
+        .trim();
     let mut parts = line.split_whitespace();
     let interp = parts.next()?.to_string();
     let mut arg = parts.next().map(str::to_string);
@@ -616,7 +620,9 @@ pub fn exec_build_output(
                 cmd.arg("--setenv").arg("LANG").arg("C.UTF-8");
             }
             if !extra_vars.contains_key("SSL_CERT_FILE")
-                && tc_rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file()
+                && tc_rootfs
+                    .join("etc/ssl/certs/ca-certificates.crt")
+                    .is_file()
             {
                 cmd.arg("--setenv")
                     .arg("SSL_CERT_FILE")
@@ -625,7 +631,9 @@ pub fn exec_build_output(
             // Shared libraries the build installed next to its binaries (`$OUT/lib`, e.g. the
             // `libjq.so` of a `pkgbuild` jq) are not on the toolchain's default search path.
             if !extra_vars.contains_key("LD_LIBRARY_PATH") && output_dir.join("lib").is_dir() {
-                cmd.arg("--setenv").arg("LD_LIBRARY_PATH").arg("/graft-out/lib");
+                cmd.arg("--setenv")
+                    .arg("LD_LIBRARY_PATH")
+                    .arg("/graft-out/lib");
             }
             for (k, v) in extra_vars {
                 cmd.arg("--setenv").arg(k).arg(v);
@@ -694,7 +702,14 @@ pub fn exec_build_output(
                     c
                 }
             } else if !is_elf && bytes.starts_with(b"#!") {
-                spawn_script_via_direct_loader(tc_rootfs, &host_bin, &bytes, loader.as_deref(), &lib_path, args)
+                spawn_script_via_direct_loader(
+                    tc_rootfs,
+                    &host_bin,
+                    &bytes,
+                    loader.as_deref(),
+                    &lib_path,
+                    args,
+                )
             } else {
                 let mut c = Command::new(&host_bin);
                 c.args(args);
@@ -888,8 +903,13 @@ fn exec_in_rootfs_internal(
 }
 
 fn resolve_chroot_program(rootfs: &Path, program: &str) -> Result<String, String> {
-    let bin_in_rootfs = resolve_bin_in_rootfs(rootfs, program)
-        .ok_or_else(|| format!("binary '{}' not found inside rootfs {}", program, rootfs.display()))?;
+    let bin_in_rootfs = resolve_bin_in_rootfs(rootfs, program).ok_or_else(|| {
+        format!(
+            "binary '{}' not found inside rootfs {}",
+            program,
+            rootfs.display()
+        )
+    })?;
     Ok(format!(
         "/{}",
         bin_in_rootfs
@@ -1013,7 +1033,10 @@ fn exec_via_unshare(
         .args(args);
 
     cmd.env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()))
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+        )
         .env("HOME", "/tmp")
         .env("GRAFT_ENV", "1");
     if let Ok(term) = std::env::var("TERM") {
@@ -1177,7 +1200,14 @@ fn exec_via_direct_loader(
         c.args(args);
         c
     } else {
-        spawn_script_via_direct_loader(rootfs, &bin_path, &bytes, loader.as_deref(), &lib_path, args)
+        spawn_script_via_direct_loader(
+            rootfs,
+            &bin_path,
+            &bytes,
+            loader.as_deref(),
+            &lib_path,
+            args,
+        )
     };
 
     cmd.env("PATH", path_env).env("GRAFT_ENV", "1");
@@ -1385,7 +1415,10 @@ mod tests {
                 .unwrap();
 
         assert_eq!(exposed.len(), 4);
-        assert!(!shim_dir.join("ldd").exists(), "dependency binary ldd must not leak");
+        assert!(
+            !shim_dir.join("ldd").exists(),
+            "dependency binary ldd must not leak"
+        );
 
         let dyn_s = fs::read_to_string(shim_dir.join("dyn-tool")).unwrap();
         assert!(dyn_s.contains("ld-linux-x86-64.so.2") && dyn_s.contains("--library-path"));
