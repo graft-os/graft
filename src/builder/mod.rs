@@ -6,7 +6,6 @@ use crate::store::{Store, StoreLock};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -180,6 +179,16 @@ fn hash_build_spec_sig(h: &mut Sha256, spec: &BuildSpec, base_dir: &Path) {
     h.update(b"\0");
     if spec.network {
         h.update(b"NET1");
+    }
+    // Nested inputs resolve their own toolchain from `toolchain`, so two otherwise identical
+    // parents whose inputs use different toolchains must not be merged.
+    if let Some(ref tc) = spec.toolchain {
+        h.update(b"\0TC:");
+        h.update(tc.domain.to_string().as_bytes());
+        for p in &tc.packages {
+            h.update(b"\0TP:");
+            h.update(format!("{:?}", p).as_bytes());
+        }
     }
     let effective_base = spec.source_dir.as_deref().unwrap_or(base_dir);
     if let Some(ref rel) = spec.src {
@@ -828,24 +837,6 @@ impl HashEntry {
     }
 }
 
-/// Computes the SHA-256 hex digest of a file using fixed-size streaming reads (64 KiB buffer)
-/// so large build inputs/outputs never need to be loaded completely into memory.
-fn hash_file_streaming(path: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(path).map_err(|e| format!("read {}: {}", path.display(), e))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("read {}: {}", path.display(), e))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
 /// Deterministic content hash of a file or directory tree.
 /// Never follows symlinks (hashes symlink targets directly) and includes executable permission bits.
 pub fn hash_path_tree(path: &Path) -> Result<String, String> {
@@ -860,7 +851,7 @@ pub fn hash_path_tree(path: &Path) -> Result<String, String> {
                 hasher.update(b"F:");
                 hasher.update(rel.as_bytes());
                 hasher.update(if is_exec { b"\0x\0" } else { b"\0-\0" });
-                hasher.update(hash_file_streaming(&full)?.as_bytes());
+                hasher.update(crate::store::sha256_file(&full)?.as_bytes());
                 hasher.update(b"\n");
             }
             HashEntry::Symlink(rel, target) => {
@@ -1178,7 +1169,7 @@ mod tests {
         let data: Vec<u8> = (0..200_000usize).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
         fs::write(&file, &data).unwrap();
 
-        let streamed = hash_file_streaming(&file).unwrap();
+        let streamed = crate::store::sha256_file(&file).unwrap();
         let expected = crate::store::sha256_hex(&data);
         assert_eq!(streamed, expected);
         let _ = fs::remove_dir_all(&dir);

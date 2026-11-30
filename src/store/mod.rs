@@ -25,6 +25,53 @@ fn next_tmp_tag() -> String {
     )
 }
 
+const XZ_PIPE_CHUNK: usize = 256 * 1024;
+const XZ_PIPE_DEPTH: usize = 8;
+
+/// Write half of the bounded decompression pipe used by [`Store::extract_xz_tar_reader`].
+struct ChannelWriter(std::sync::mpsc::SyncSender<Vec<u8>>);
+
+impl Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.0
+            .send(buf.to_vec())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Read half of the bounded decompression pipe; EOF once the writer is dropped.
+struct ChannelReader {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    cur: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.cur.len() {
+            match self.rx.recv() {
+                Ok(chunk) => {
+                    self.cur = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.cur.len() - self.pos);
+        buf[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
 struct TempFileGuard(PathBuf);
 
 impl Drop for TempFileGuard {
@@ -834,31 +881,45 @@ impl Store {
         }
     }
 
-    /// Streams an XZ-compressed tar reader through a temporary file on disk so large `.tar.xz`
-    /// archives (e.g. compilers/LLVM) never exhaust RAM.
-    fn extract_xz_tar_reader<R: BufRead>(
+    /// Streams an XZ-compressed tar reader straight into the CAS tar extractor: a scoped thread
+    /// decompresses into a bounded in-memory pipe, so large `.tar.xz` archives (compilers/LLVM)
+    /// are never fully buffered in RAM nor spilled to a temporary tar on disk.
+    fn extract_xz_tar_reader<R: BufRead + Send>(
         &self,
         mut reader: R,
         dest_dir: &Path,
     ) -> Result<(), String> {
-        let tmp_tar_path = self
-            .root
-            .join("packages")
-            .join(format!(".tmp-xztar-{}", next_tmp_tag()));
-        let _guard = TempFileGuard(tmp_tar_path.clone());
-        {
-            let mut out = std::io::BufWriter::new(
-                fs::File::create(&tmp_tar_path)
-                    .map_err(|e| format!("create temp xz tar: {}", e))?,
-            );
-            lzma_rs::xz_decompress(&mut reader, &mut out)
-                .map_err(|e| format!("xz decode error: {}", e))?;
-            out.flush()
-                .map_err(|e| format!("flush temp xz tar: {}", e))?;
-        }
-        let tar_file = fs::File::open(&tmp_tar_path)
-            .map_err(|e| format!("open temp xz tar: {}", e))?;
-        self.extract_tar_reader(BufReader::new(tar_file), dest_dir)
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(XZ_PIPE_DEPTH);
+        std::thread::scope(|s| {
+            let decoder = s.spawn(move || {
+                let mut out = std::io::BufWriter::with_capacity(XZ_PIPE_CHUNK, ChannelWriter(tx));
+                lzma_rs::xz_decompress(&mut reader, &mut out)
+                    .map_err(|e| match e {
+                        lzma_rs::error::Error::IoError(io) => io,
+                        other => std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string()),
+                    })
+                    .and_then(|()| out.flush())
+            });
+            let mut pipe = ChannelReader { rx, cur: Vec::new(), pos: 0 };
+            let extracted = self.extract_tar_reader(&mut pipe, dest_dir);
+            if extracted.is_ok() {
+                // Consume trailing padding so the decoder reaches the end of the xz stream and
+                // verifies its block checksums (as a full in-memory decode would have).
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+            // On a tar error, hang up so the decoder stops early with BrokenPipe.
+            drop(pipe);
+            let decoded = decoder
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("xz decoder thread panicked")));
+            match decoded {
+                // BrokenPipe only means we hung up after a tar error, which stands on its own.
+                Ok(()) => extracted,
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => extracted,
+                // A decode failure truncates the pipe; report the root cause, not the tar symptom.
+                Err(e) => Err(format!("xz decode error: {}", e)),
+            }
+        })
     }
 
     /// Streaming `.deb` (`ar`) extractor that reads `ar` member headers from disk and streams
@@ -962,8 +1023,8 @@ impl Store {
             self.extract_tar_reader(&mut decoder, dest_dir)?;
             // Drain any trailing zero padding blocks in this gzip member so the cursor advances
             // to the next concatenated gzip stream header.
-            let mut sink = [0u8; 4096];
-            while decoder.read(&mut sink).unwrap_or(0) > 0 {}
+            std::io::copy(&mut decoder, &mut std::io::sink())
+                .map_err(|e| format!("gzip decode error in {}: {}", apk_path.display(), e))?;
         }
         Ok(())
     }
@@ -2319,6 +2380,49 @@ mod tests {
             .extract_package_file("https://example.invalid/foo.rpm", &bad_archive, &dest)
             .is_err());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn streamed_xz_tar_extracts_and_reports_truncation() {
+        let base = std::env::temp_dir().join(format!("graft-xz-stream-{}", next_tmp_tag()));
+        let _ = fs::remove_dir_all(&base);
+        let store = Store::open(base.join("store")).unwrap();
+
+        // Larger than the pipe depth * chunk so the decoder thread must block on backpressure.
+        let payload: Vec<u8> = (0..3_000_000usize).map(|i| (i.wrapping_mul(7) % 251) as u8).collect();
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, "usr/share/big.bin", payload.as_slice()).unwrap();
+            b.finish().unwrap();
+        }
+        // Extra trailing zero blocks after the end-of-archive marker must not fail extraction.
+        tar_bytes.extend(std::iter::repeat_n(0u8, 64 * 1024));
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut Cursor::new(&tar_bytes), &mut xz).unwrap();
+
+        let archive = base.join("pkg.pkg.tar.xz");
+        fs::write(&archive, &xz).unwrap();
+        let dest = base.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        store
+            .extract_package_file("https://example.invalid/pkg.pkg.tar.xz", &archive, &dest)
+            .unwrap();
+        assert_eq!(fs::read(dest.join("usr/share/big.bin")).unwrap(), payload);
+
+        // A truncated download must surface the decoder's root cause, not hang or succeed.
+        fs::write(&archive, &xz[..xz.len() / 2]).unwrap();
+        let dest2 = base.join("out2");
+        fs::create_dir_all(&dest2).unwrap();
+        let err = store
+            .extract_package_file("https://example.invalid/pkg.pkg.tar.xz", &archive, &dest2)
+            .unwrap_err();
+        assert!(err.contains("xz decode error"), "unexpected error: {}", err);
         let _ = fs::remove_dir_all(&base);
     }
 
