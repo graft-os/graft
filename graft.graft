@@ -15,7 +15,9 @@ let default = build {
     cargo,
     gcc,
     libc6-dev,
+    ca-certificates,
   },
   src = ./.,
+  network = true,
   run = cmd "mkdir -p \"$OUT/bin\" && cargo build --release --manifest-path \"$SRC/Cargo.toml\" && cp \"$SRC/target/release/graft\" \"$OUT/bin/graft\"",
 }

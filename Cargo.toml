@@ -1,11 +1,12 @@
 [workspace]
 members = [".", "crates/graft-exec"]
-resolver = "2"
+resolver = "3"
 
 [package]
 name = "graft"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.85"
 license = "Apache-2.0"
 description = "A next-gen functional package manager that grafts existing distro registries onto a typed functional core with CAS and zero-patch FHS isolation"
 
