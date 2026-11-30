@@ -406,11 +406,7 @@ fn redirect_target(url: &str) -> Result<String, String> {
     if crate::registry::is_offline() {
         return Err(format!("offline mode (GRAFT_OFFLINE=1): refused network fetch for {}", url));
     }
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(std::time::Duration::from_secs(15))
-        .timeout_read(std::time::Duration::from_secs(30))
-        .build();
+    let agent = crate::registry::http_agent_no_redirect();
     let resp = match agent.head(url).call() {
         Ok(r) => r,
         Err(ureq::Error::Status(code, _)) => return Err(format!("HTTP {} fetching {}", code, url)),
@@ -430,10 +426,7 @@ fn http_get_json(url: &str) -> Result<Vec<u8>, String> {
     if crate::registry::is_offline() {
         return Err(format!("offline mode (GRAFT_OFFLINE=1): refused network fetch for {}", url));
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(15))
-        .timeout_read(std::time::Duration::from_secs(60))
-        .build();
+    let agent = crate::registry::http_agent();
     let mut last = String::new();
     for attempt in 0..3u64 {
         match agent.get(url).set("Accept", "application/json").call() {

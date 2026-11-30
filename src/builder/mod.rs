@@ -2,12 +2,187 @@ use crate::lang::eval::BuildSpec;
 use crate::registry::{self, solver};
 use crate::runtime::{self, IsolationBackend};
 use crate::store::lockfile::{LockedEnv, Lockfile};
-use crate::store::{sha256_hex, Store};
+use crate::store::{Store, StoreLock};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+static BUILD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_build_tmp_tag() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        BUILD_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn max_build_jobs() -> usize {
+    if let Ok(raw) = std::env::var("GRAFT_BUILD_JOBS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            return n.clamp(1, 32);
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 4)
+}
+
+/// Bounded concurrency semaphore held ONLY while executing a sandboxed build step (never while
+/// waiting on upstream DAG children), so arbitrary DAG depths can never deadlock.
+struct JobSemaphore {
+    state: Mutex<usize>,
+    cvar: Condvar,
+}
+
+impl JobSemaphore {
+    fn new(limit: usize) -> Self {
+        Self {
+            state: Mutex::new(limit.max(1)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> JobPermit<'_> {
+        let mut avail = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        while *avail == 0 {
+            avail = self.cvar.wait(avail).unwrap_or_else(|p| p.into_inner());
+        }
+        *avail -= 1;
+        JobPermit { sem: self }
+    }
+}
+
+struct JobPermit<'a> {
+    sem: &'a JobSemaphore,
+}
+
+impl Drop for JobPermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.sem.state.lock().unwrap_or_else(|p| p.into_inner());
+        *avail += 1;
+        self.sem.cvar.notify_one();
+    }
+}
+
+enum SlotState {
+    InProgress,
+    Ready(Result<BuildResult, String>),
+}
+
+struct BuildSlot {
+    state: Mutex<SlotState>,
+    cvar: Condvar,
+}
+
+/// Shared per-run DAG memoization table + bounded execution semaphore.
+/// Deduplicates diamond dependencies so a shared upstream build executes only once while
+/// independent branches run concurrently.
+struct DagContext {
+    slots: Mutex<BTreeMap<String, Arc<BuildSlot>>>,
+    jobs: JobSemaphore,
+}
+
+impl DagContext {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(BTreeMap::new()),
+            jobs: JobSemaphore::new(max_build_jobs()),
+        }
+    }
+
+    fn get_or_run<F>(&self, key: String, build_fn: F) -> Result<BuildResult, String>
+    where
+        F: FnOnce() -> Result<BuildResult, String>,
+    {
+        let (slot, is_owner) = {
+            let mut map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = map.get(&key) {
+                (Arc::clone(existing), false)
+            } else {
+                let s = Arc::new(BuildSlot {
+                    state: Mutex::new(SlotState::InProgress),
+                    cvar: Condvar::new(),
+                });
+                map.insert(key, Arc::clone(&s));
+                (s, true)
+            }
+        };
+
+        if is_owner {
+            let res = build_fn();
+            let mut st = slot.state.lock().unwrap_or_else(|p| p.into_inner());
+            *st = SlotState::Ready(res.clone());
+            slot.cvar.notify_all();
+            res
+        } else {
+            let mut st = slot.state.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                match &*st {
+                    SlotState::Ready(res) => return res.clone(),
+                    SlotState::InProgress => {
+                        st = slot.cvar.wait(st).unwrap_or_else(|p| p.into_inner());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic structural key for deduplicating identical upstream `BuildSpec` nodes inside a
+/// single DAG execution.
+fn dag_node_key(spec: &BuildSpec, tc: &LockedEnv, base_dir: &Path) -> String {
+    let mut h = Sha256::new();
+    hash_build_spec_sig(&mut h, spec, base_dir);
+    h.update(b"\nTC:");
+    h.update(tc.domain.as_bytes());
+    let mut pkg_shas: Vec<(&str, &str)> = tc
+        .packages
+        .iter()
+        .map(|p| (p.name.as_str(), p.sha256.as_str()))
+        .collect();
+    pkg_shas.sort();
+    for (n, sha) in pkg_shas {
+        h.update(b"\nP:");
+        h.update(n.as_bytes());
+        h.update(b"=");
+        h.update(sha.as_bytes());
+    }
+    hex::encode(h.finalize())
+}
+
+fn hash_build_spec_sig(h: &mut Sha256, spec: &BuildSpec, base_dir: &Path) {
+    h.update(b"NODE:");
+    h.update(spec.name.as_bytes());
+    h.update(b"\0");
+    h.update(spec.run.rendered.as_bytes());
+    h.update(b"\0");
+    if spec.network {
+        h.update(b"NET1");
+    }
+    let effective_base = spec.source_dir.as_deref().unwrap_or(base_dir);
+    if let Some(ref rel) = spec.src {
+        h.update(b"\0SRC:");
+        h.update(effective_base.join(rel).to_string_lossy().as_bytes());
+    }
+    for (k, v) in &spec.vars {
+        h.update(b"\0V:");
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.as_bytes());
+    }
+    for inp in &spec.inputs {
+        h.update(b"\0IN(");
+        hash_build_spec_sig(h, inp, effective_base);
+        h.update(b")");
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct BuildResult {
@@ -24,8 +199,9 @@ pub struct BuildResult {
     pub dep_pkg_shas: Vec<String>,
 }
 
-/// Builds all upstream `spec.inputs` recursively, replaying locked toolchains from `lock`
-/// when provided. Reused by both `run_build_with_lock` and `graft develop` for Build DAGs.
+/// Builds all upstream `spec.inputs` recursively in parallel with diamond-DAG deduplication,
+/// replaying locked toolchains from `lock` when provided. Reused by both `run_build_with_lock`
+/// and `graft develop` for Build DAGs.
 pub fn build_dep_inputs(
     spec: &BuildSpec,
     toolchain_locked: &LockedEnv,
@@ -34,56 +210,163 @@ pub fn build_dep_inputs(
     store: &Store,
     force_backend: Option<IsolationBackend>,
 ) -> Result<Vec<BuildResult>, String> {
-    let mut dep_results = Vec::with_capacity(spec.inputs.len());
-    for (idx, dep) in spec.inputs.iter().enumerate() {
-        let dep_key = format!("input-{}-{}", idx, dep.name);
-        let dep_tc_locked = if let Some(locked_env) = lock.and_then(|lf| lf.environments.get(&dep_key))
-        {
-            locked_env.clone()
-        } else if let Some(ref tc) = dep.toolchain {
-            if lock.is_some() && tc.domain.to_string() == toolchain_locked.domain {
-                // Shared toolchain with parent build under --locked
-                let mut tc_names: Vec<&str> = tc.packages.iter().map(|p| p.name.as_str()).collect();
-                let mut parent_roots: Vec<&str> =
-                    toolchain_locked.roots.iter().map(String::as_str).collect();
-                tc_names.sort();
-                parent_roots.sort();
-                if tc_names == parent_roots {
-                    toolchain_locked.clone()
-                } else {
-                    return Err(format!(
-                        "missing locked toolchain '{}' for build input '{}' in graft.lock (re-run `graft lock`)",
-                        dep_key, dep.name
-                    ));
-                }
-            } else if lock.is_some() {
-                return Err(format!(
+    let dag = DagContext::new();
+    build_dep_inputs_in_dag(
+        spec,
+        toolchain_locked,
+        lock,
+        base_dir,
+        store,
+        force_backend,
+        &dag,
+    )
+}
+
+fn resolve_dep_toolchain(
+    idx: usize,
+    dep: &BuildSpec,
+    toolchain_locked: &LockedEnv,
+    lock: Option<&Lockfile>,
+    store: &Store,
+) -> Result<LockedEnv, String> {
+    let dep_key = format!("input-{}-{}", idx, dep.name);
+    if let Some(locked_env) = lock.and_then(|lf| lf.environments.get(&dep_key)) {
+        Ok(locked_env.clone())
+    } else if let Some(ref tc) = dep.toolchain {
+        if lock.is_some() && tc.domain.to_string() == toolchain_locked.domain {
+            // Shared toolchain with parent build under --locked
+            let mut tc_names: Vec<&str> = tc.packages.iter().map(|p| p.name.as_str()).collect();
+            let mut parent_roots: Vec<&str> =
+                toolchain_locked.roots.iter().map(String::as_str).collect();
+            tc_names.sort();
+            parent_roots.sort();
+            if tc_names == parent_roots {
+                Ok(toolchain_locked.clone())
+            } else {
+                Err(format!(
                     "missing locked toolchain '{}' for build input '{}' in graft.lock (re-run `graft lock`)",
                     dep_key, dep.name
-                ));
-            } else {
-                let idx_reg = registry::load_registry_index(&tc.domain, &store.root, false)?;
-                let reqs: Vec<String> = tc.packages.iter().map(|p| p.name.clone()).collect();
-                let resolved = solver::resolve(&idx_reg, &reqs)?;
-                let pkgs = store.fetch_and_store_packages(&resolved.packages, 6)?;
-                LockedEnv {
-                    domain: tc.domain.to_string(),
-                    provider: tc.domain.provider.clone(),
-                    release: tc.domain.release.clone(),
-                    arch: tc.domain.arch.clone(),
-                    roots: resolved.roots,
-                    packages: pkgs,
-                    variant: None,
-                }
+                ))
             }
+        } else if lock.is_some() {
+            Err(format!(
+                "missing locked toolchain '{}' for build input '{}' in graft.lock (re-run `graft lock`)",
+                dep_key, dep.name
+            ))
         } else {
-            toolchain_locked.clone()
-        };
-        let dep_base = dep.source_dir.as_deref().unwrap_or(base_dir);
-        let res = run_build_with_lock(dep, &dep_tc_locked, lock, dep_base, store, force_backend)?;
-        dep_results.push(res);
+            let idx_reg = registry::load_registry_index(&tc.domain, &store.root, false)?;
+            let reqs: Vec<String> = tc.packages.iter().map(|p| p.name.clone()).collect();
+            let resolved = solver::resolve(&idx_reg, &reqs)?;
+            let pkgs = store.fetch_and_store_packages(&resolved.packages, 6)?;
+            Ok(LockedEnv {
+                domain: tc.domain.to_string(),
+                provider: tc.domain.provider.clone(),
+                release: tc.domain.release.clone(),
+                arch: tc.domain.arch.clone(),
+                roots: resolved.roots,
+                packages: pkgs,
+                variant: None,
+            })
+        }
+    } else {
+        Ok(toolchain_locked.clone())
     }
-    Ok(dep_results)
+}
+
+fn build_dep_inputs_in_dag(
+    spec: &BuildSpec,
+    toolchain_locked: &LockedEnv,
+    lock: Option<&Lockfile>,
+    base_dir: &Path,
+    store: &Store,
+    force_backend: Option<IsolationBackend>,
+    dag: &DagContext,
+) -> Result<Vec<BuildResult>, String> {
+    if spec.inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if spec.inputs.len() == 1 {
+        let dep = &spec.inputs[0];
+        let dep_tc_locked = resolve_dep_toolchain(0, dep, toolchain_locked, lock, store)?;
+        let dep_base = dep.source_dir.as_deref().unwrap_or(base_dir);
+        let key = dag_node_key(dep, &dep_tc_locked, dep_base);
+        let res = dag.get_or_run(key, || {
+            run_build_in_dag(
+                dep,
+                &dep_tc_locked,
+                lock,
+                dep_base,
+                store,
+                force_backend,
+                false,
+                Some(dag),
+            )
+        })?;
+        return Ok(vec![res]);
+    }
+
+    // Multiple sibling inputs: execute concurrently while preserving input order and
+    // deduplicating any shared diamond subgraphs via `dag`.
+    let count = spec.inputs.len();
+    let workers = max_build_jobs().min(count);
+    let next_idx = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<BuildResult>>> = Mutex::new(vec![None; count]);
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                if first_err.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                    break;
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= count {
+                    break;
+                }
+                let dep = &spec.inputs[idx];
+                let res = resolve_dep_toolchain(idx, dep, toolchain_locked, lock, store).and_then(
+                    |dep_tc_locked| {
+                        let dep_base = dep.source_dir.as_deref().unwrap_or(base_dir);
+                        let key = dag_node_key(dep, &dep_tc_locked, dep_base);
+                        dag.get_or_run(key, || {
+                            run_build_in_dag(
+                                dep,
+                                &dep_tc_locked,
+                                lock,
+                                dep_base,
+                                store,
+                                force_backend,
+                                false,
+                                Some(dag),
+                            )
+                        })
+                    },
+                );
+                match res {
+                    Ok(br) => {
+                        results.lock().unwrap_or_else(|p| p.into_inner())[idx] = Some(br);
+                    }
+                    Err(e) => {
+                        let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(e);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(err);
+    }
+    Ok(results
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner())
+        .into_iter()
+        .map(|o| o.expect("all build input slots filled"))
+        .collect())
 }
 
 /// Executes a declarative `build { ... }` recipe (recursively building any `build.inputs` DAG
@@ -130,7 +413,42 @@ pub fn run_build_with_options(
     force_backend: Option<IsolationBackend>,
     force_rebuild: bool,
 ) -> Result<BuildResult, String> {
-    let dep_results = build_dep_inputs(spec, toolchain_locked, lock, base_dir, store, force_backend)?;
+    let dag = DagContext::new();
+    run_build_in_dag(
+        spec,
+        toolchain_locked,
+        lock,
+        base_dir,
+        store,
+        force_backend,
+        force_rebuild,
+        Some(&dag),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_build_in_dag(
+    spec: &BuildSpec,
+    toolchain_locked: &LockedEnv,
+    lock: Option<&Lockfile>,
+    base_dir: &Path,
+    store: &Store,
+    force_backend: Option<IsolationBackend>,
+    force_rebuild: bool,
+    dag: Option<&DagContext>,
+) -> Result<BuildResult, String> {
+    let dep_results = match dag {
+        Some(ctx) => build_dep_inputs_in_dag(
+            spec,
+            toolchain_locked,
+            lock,
+            base_dir,
+            store,
+            force_backend,
+            ctx,
+        )?,
+        None => build_dep_inputs(spec, toolchain_locked, lock, base_dir, store, force_backend)?,
+    };
 
     run_build_with_inputs_opts(
         spec,
@@ -140,6 +458,7 @@ pub fn run_build_with_options(
         store,
         force_backend,
         force_rebuild,
+        dag,
     )
 }
 
@@ -163,9 +482,11 @@ pub fn run_build_with_inputs(
         store,
         force_backend,
         false,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_build_with_inputs_opts(
     spec: &BuildSpec,
     toolchain_locked: &LockedEnv,
@@ -174,6 +495,7 @@ fn run_build_with_inputs_opts(
     store: &Store,
     force_backend: Option<IsolationBackend>,
     force_rebuild: bool,
+    dag: Option<&DagContext>,
 ) -> Result<BuildResult, String> {
     let (tc_hash, tc_rootfs) =
         store.materialize_fhs_env(&toolchain_locked.domain, &toolchain_locked.packages)?;
@@ -262,10 +584,35 @@ fn run_build_with_inputs_opts(
         });
     }
 
+    // Acquire a per-input-hash store lock + bounded DAG job permit before executing the sandbox.
+    let _build_lock = StoreLock::acquire(
+        store
+            .root
+            .join("builds")
+            .join(format!(".{}.lock", input_hash)),
+    )?;
+    if !force_rebuild && ca_marker.exists() && out_dir.exists() {
+        let ca_hash = fs::read_to_string(&ca_marker)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        return Ok(BuildResult {
+            name: spec.name.clone(),
+            input_hash,
+            output_ca_hash: ca_hash,
+            output_dir: out_dir,
+            cached: true,
+            dep_build_hashes,
+            dep_env_hashes,
+            dep_pkg_shas,
+        });
+    }
+    let _job_permit = dag.map(|ctx| ctx.jobs.acquire());
+
     let tmp_root = store
         .root
         .join("builds")
-        .join(format!(".tmp-{}-{}", input_hash, std::process::id()));
+        .join(format!(".tmp-{}-{}", input_hash, next_build_tmp_tag()));
     let tmp_out = tmp_root.join("out");
     let tmp_work = tmp_root.join("work");
     fs::create_dir_all(&tmp_out).map_err(|e| format!("mkdir build out: {}", e))?;
@@ -463,6 +810,24 @@ impl HashEntry {
     }
 }
 
+/// Computes the SHA-256 hex digest of a file using fixed-size streaming reads (64 KiB buffer)
+/// so large build inputs/outputs never need to be loaded completely into memory.
+fn hash_file_streaming(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("read {}: {}", path.display(), e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("read {}: {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Deterministic content hash of a file or directory tree.
 /// Never follows symlinks (hashes symlink targets directly) and includes executable permission bits.
 pub fn hash_path_tree(path: &Path) -> Result<String, String> {
@@ -477,9 +842,7 @@ pub fn hash_path_tree(path: &Path) -> Result<String, String> {
                 hasher.update(b"F:");
                 hasher.update(rel.as_bytes());
                 hasher.update(if is_exec { b"\0x\0" } else { b"\0-\0" });
-                let bytes =
-                    fs::read(&full).map_err(|e| format!("read {}: {}", full.display(), e))?;
-                hasher.update(sha256_hex(&bytes).as_bytes());
+                hasher.update(hash_file_streaming(&full)?.as_bytes());
                 hasher.update(b"\n");
             }
             HashEntry::Symlink(rel, target) => {
@@ -782,5 +1145,89 @@ mod tests {
         assert_eq!(sanitize_input_dir("my-codegen"), "my-codegen");
         assert_eq!(sanitize_input_dir("../evil/name"), "evil_name");
         assert_eq!(sanitize_env_ident("my-codegen"), "MY_CODEGEN");
+    }
+
+    #[test]
+    fn streaming_hash_matches_in_memory_hash_for_large_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "graft-stream-hash-{}",
+            next_build_tmp_tag()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.bin");
+        // > 3 chunks (200 KiB)
+        let data: Vec<u8> = (0..200_000usize).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        fs::write(&file, &data).unwrap();
+
+        let streamed = hash_file_streaming(&file).unwrap();
+        let expected = crate::store::sha256_hex(&data);
+        assert_eq!(streamed, expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dag_context_deduplicates_diamond_and_bounds_parallelism() {
+        let ctx = DagContext {
+            slots: Mutex::new(BTreeMap::new()),
+            jobs: JobSemaphore::new(2),
+        };
+        let runs = AtomicUsize::new(0);
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+
+        let ctx = &ctx;
+        let runs = &runs;
+        let active = &active;
+        let peak = &peak;
+        std::thread::scope(|s| {
+            // 4 concurrent callers requesting the same diamond node -> must execute once.
+            for _ in 0..4 {
+                s.spawn(move || {
+                    let res = ctx
+                        .get_or_run("shared-node".to_string(), || {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                            Ok(BuildResult {
+                                name: "shared".into(),
+                                input_hash: "abc".into(),
+                                output_ca_hash: "def".into(),
+                                output_dir: PathBuf::from("/tmp/out"),
+                                cached: false,
+                                dep_build_hashes: vec![],
+                                dep_env_hashes: vec![],
+                                dep_pkg_shas: vec![],
+                            })
+                        })
+                        .unwrap();
+                    assert_eq!(res.output_ca_hash, "def");
+                });
+            }
+            // 4 distinct jobs guarded by JobSemaphore(2) -> peak concurrency <= 2.
+            for i in 0..4 {
+                s.spawn(move || {
+                    let _ = ctx.get_or_run(format!("leaf-{}", i), || {
+                        let _permit = ctx.jobs.acquire();
+                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(cur, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok(BuildResult {
+                            name: format!("leaf-{}", i),
+                            input_hash: format!("h{}", i),
+                            output_ca_hash: format!("c{}", i),
+                            output_dir: PathBuf::from("/tmp/out"),
+                            cached: false,
+                            dep_build_hashes: vec![],
+                            dep_env_hashes: vec![],
+                            dep_pkg_shas: vec![],
+                        })
+                    });
+                });
+            }
+        });
+
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "diamond node must execute exactly once");
+        assert!(peak.load(Ordering::SeqCst) <= 2, "semaphore must cap concurrent jobs to 2");
     }
 }

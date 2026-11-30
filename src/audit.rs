@@ -161,20 +161,14 @@ pub fn osv_ecosystem(provider: &str, release: &str) -> Result<String, String> {
     }
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(60))
-        .build()
-}
-
 fn post_json(url: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
     if is_offline() {
         return Err(format!("offline mode (GRAFT_OFFLINE=1): refused network request to {}", url));
     }
+    let agent = crate::registry::http_agent();
     let mut last = String::new();
     for attempt in 0..3u64 {
-        match agent().post(url).set("Content-Type", "application/json").send_string(&body.to_string()) {
+        match agent.post(url).set("Content-Type", "application/json").send_string(&body.to_string()) {
             Ok(resp) => {
                 let mut buf = Vec::new();
                 resp.into_reader()

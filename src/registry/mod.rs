@@ -8,13 +8,39 @@ pub mod version;
 
 use crate::lang::types::AbiDomain;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const DEFAULT_INDEX_TTL_SECS: u64 = 6 * 3600;
+
+/// Shared pooled HTTP client (`Keep-Alive` + TLS session reuse across concurrent fetches).
+pub fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(60))
+            .timeout_write(Duration::from_secs(15))
+            .build()
+    })
+}
+
+/// Shared pooled HTTP client with redirects disabled (for probing channel `Location` headers).
+pub fn http_agent_no_redirect() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(30))
+            .build()
+    })
+}
 
 /// Returns true when global offline mode is enabled via `GRAFT_OFFLINE=1` (or `true`/`yes`).
 pub fn is_offline() -> bool {
@@ -50,7 +76,14 @@ pub fn cache_is_fresh(path: &Path, immutable: bool, force_refresh: bool) -> bool
         .unwrap_or(false)
 }
 
-/// HTTP GET with timeouts and bounded retries for transient network / 5xx mirror errors.
+/// Result of streaming an HTTP GET directly to disk while computing its SHA256.
+#[derive(Debug, Clone)]
+pub struct DownloadedFile {
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// HTTP GET with timeouts, pooled connections, and bounded retries for transient network / 5xx errors.
 /// Refuses all network requests immediately when `GRAFT_OFFLINE=1`.
 pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
     if is_offline() {
@@ -59,11 +92,7 @@ pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
             url
         ));
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(60))
-        .timeout_write(Duration::from_secs(15))
-        .build();
+    let agent = http_agent();
 
     // Fragments are client-side only (graft uses them to annotate Nix NAR URLs in lockfiles).
     let url = url.split('#').next().unwrap_or(url);
@@ -84,6 +113,94 @@ pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
                 return Err(format!("HTTP {} fetching {}", code, url));
             }
             Err(e) => {
+                last_err = format!("HTTP error fetching {}: {}", url, e);
+            }
+        }
+        if attempt < 2 {
+            let delay_ms = 250u64 << attempt;
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+    }
+    Err(last_err)
+}
+
+/// Streams an HTTP GET response directly into `dest` while computing its SHA256 digest, avoiding
+/// buffering large package archives completely in memory.
+///
+/// `on_progress(bytes_so_far, total_expected)` is invoked as chunks arrive (resetting from `0` if
+/// a transient failure triggers a retry).
+pub fn http_get_to_file_with_progress<F>(
+    url: &str,
+    dest: &Path,
+    mut on_progress: F,
+) -> Result<DownloadedFile, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    if is_offline() {
+        return Err(format!(
+            "offline mode (GRAFT_OFFLINE=1): refused network fetch for {}",
+            url
+        ));
+    }
+    let agent = http_agent();
+    let url = url.split('#').next().unwrap_or(url);
+    let mut last_err = String::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+
+    for attempt in 0..3u32 {
+        match agent.get(url).call() {
+            Ok(resp) => {
+                let total_expected = resp
+                    .header("content-length")
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                on_progress(0, total_expected);
+
+                let mut file = fs::File::create(dest)
+                    .map_err(|e| format!("failed creating {}: {}", dest.display(), e))?;
+                let mut reader = resp.into_reader();
+                let mut hasher = Sha256::new();
+                let mut written = 0u64;
+                let mut io_err = None;
+
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let slice = &chunk[..n];
+                            hasher.update(slice);
+                            if let Err(e) = file.write_all(slice) {
+                                io_err = Some(format!("error writing {}: {}", dest.display(), e));
+                                break;
+                            }
+                            written += n as u64;
+                            on_progress(written, total_expected);
+                        }
+                        Err(e) => {
+                            io_err = Some(format!("error reading {}: {}", url, e));
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(err) = io_err {
+                    let _ = fs::remove_file(dest);
+                    last_err = err;
+                } else {
+                    file.flush()
+                        .map_err(|e| format!("error flushing {}: {}", dest.display(), e))?;
+                    return Ok(DownloadedFile {
+                        bytes: written,
+                        sha256: hex::encode(hasher.finalize()),
+                    });
+                }
+            }
+            Err(ureq::Error::Status(code, _)) if (400..500).contains(&code) && code != 429 => {
+                let _ = fs::remove_file(dest);
+                return Err(format!("HTTP {} fetching {}", code, url));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(dest);
                 last_err = format!("HTTP error fetching {}: {}", url, e);
             }
         }

@@ -7,10 +7,12 @@ use ruzstd::StreamingDecoder;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, Cursor, Read};
+use std::io::{BufRead, BufReader, Cursor, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tar::{Archive, EntryType};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -21,6 +23,164 @@ fn next_tmp_tag() -> String {
         std::process::id(),
         TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Formats a byte count into a compact human-readable string (`512 B`, `14.2 KiB`, `18.6 MiB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+/// TTY-aware concurrent fetch progress reporter.
+/// On interactive terminals, renders a throttled single-line status bar with package count,
+/// transferred bytes, and throughput. When stderr is piped/redirected (CI, scripts, tests),
+/// falls back to clean line-by-line `[fetch]` log lines with no ANSI escapes.
+struct FetchProgress {
+    is_tty: bool,
+    total_pkgs: usize,
+    done_pkgs: AtomicUsize,
+    total_bytes: AtomicU64,
+    downloaded_bytes: AtomicU64,
+    started_at: Instant,
+    draw_state: Mutex<(Instant, String)>,
+}
+
+impl FetchProgress {
+    fn new(total_pkgs: usize, total_bytes: u64) -> Self {
+        let now = Instant::now();
+        Self {
+            is_tty: std::io::stderr().is_terminal(),
+            total_pkgs,
+            done_pkgs: AtomicUsize::new(0),
+            total_bytes: AtomicU64::new(total_bytes),
+            downloaded_bytes: AtomicU64::new(0),
+            started_at: now,
+            draw_state: Mutex::new((now - Duration::from_secs(1), String::new())),
+        }
+    }
+
+    fn start_pkg(&self, name: &str, version: &str, url: &str) {
+        if !self.is_tty {
+            eprintln!("  [fetch] {}-{} ({})", name, version, url);
+            return;
+        }
+        let mut st = self.draw_state.lock().unwrap_or_else(|p| p.into_inner());
+        st.1 = name.to_string();
+        self.draw_locked(&mut st, false);
+    }
+
+    fn add_bytes(&self, delta: u64, current_pkg: &str) {
+        if delta == 0 {
+            return;
+        }
+        self.downloaded_bytes.fetch_add(delta, Ordering::Relaxed);
+        if !self.is_tty {
+            return;
+        }
+        let mut st = self.draw_state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.0.elapsed() >= Duration::from_millis(80) {
+            st.1 = current_pkg.to_string();
+            self.draw_locked(&mut st, false);
+        }
+    }
+
+    fn sub_bytes(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let mut cur = self.downloaded_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(delta);
+            match self.downloaded_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn finish_pkg(&self, name: &str) {
+        self.done_pkgs.fetch_add(1, Ordering::Relaxed);
+        if !self.is_tty {
+            return;
+        }
+        let mut st = self.draw_state.lock().unwrap_or_else(|p| p.into_inner());
+        st.1 = name.to_string();
+        self.draw_locked(&mut st, true);
+    }
+
+    fn finish_all(&self) {
+        if !self.is_tty || self.total_pkgs == 0 {
+            return;
+        }
+        let done = self.done_pkgs.load(Ordering::Relaxed);
+        let bytes = self.downloaded_bytes.load(Ordering::Relaxed);
+        let elapsed = self.started_at.elapsed().as_secs_f64().max(0.001);
+        let rate = (bytes as f64 / elapsed) as u64;
+        let _st = self.draw_state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(
+            stderr,
+            "\r\x1b[2K  [fetch] {}/{} pkg(s) ({} in {:.1}s, {}/s)",
+            done,
+            self.total_pkgs,
+            format_bytes(bytes),
+            elapsed,
+            format_bytes(rate)
+        );
+        let _ = stderr.flush();
+    }
+
+    fn draw_locked(&self, st: &mut (Instant, String), force: bool) {
+        if !force && st.0.elapsed() < Duration::from_millis(80) {
+            return;
+        }
+        st.0 = Instant::now();
+        let done = self.done_pkgs.load(Ordering::Relaxed);
+        let bytes = self.downloaded_bytes.load(Ordering::Relaxed);
+        let total_b = self.total_bytes.load(Ordering::Relaxed).max(bytes);
+        let elapsed = self.started_at.elapsed().as_secs_f64().max(0.001);
+        let rate = (bytes as f64 / elapsed) as u64;
+        let bytes_part = if total_b > 0 {
+            format!("{}/{}", format_bytes(bytes), format_bytes(total_b))
+        } else {
+            format_bytes(bytes)
+        };
+        let mut stderr = std::io::stderr().lock();
+        let _ = write!(
+            stderr,
+            "\r\x1b[2K  [fetch] {}/{} pkg(s) ({}, {}/s) — {}",
+            done,
+            self.total_pkgs,
+            bytes_part,
+            format_bytes(rate),
+            st.1
+        );
+        let _ = stderr.flush();
+    }
 }
 
 /// Content-Addressed Store (CAS) layout:
@@ -278,7 +438,8 @@ impl Store {
     }
 
     /// Download any supported distro package archive (`.apk`, `.deb`, `.pkg.tar.zst`, `.pkg.tar.xz`, `.pkg.tar.gz`),
-    /// verify SHA256, and unpack into `<store>/packages/<sha256>/` with file-level CAS deduplication.
+    /// stream to disk while verifying SHA256, and unpack into `<store>/packages/<sha256>/` with
+    /// file-level CAS deduplication.
     pub fn fetch_and_store_package(
         &self,
         meta: &PackageMeta,
@@ -305,13 +466,174 @@ impl Store {
             }
         }
 
-        eprintln!(
-            "  [fetch] {}-{} ({})",
-            meta.name, meta.version, meta.download_url
-        );
-        let pkg_bytes = crate::registry::http_get_bytes(&meta.download_url)?;
+        let progress = FetchProgress::new(1, meta.size);
+        let locked =
+            self.fetch_and_store_package_streamed(meta, expected_sha256, Some(&progress))?;
+        progress.finish_all();
 
-        let sha256 = sha256_hex(&pkg_bytes);
+        if expected_sha256.is_none() {
+            self.record_cached_sha(&meta.download_url, &meta.upstream_checksum, &locked.sha256);
+        }
+
+        Ok(locked)
+    }
+
+    /// Download and unpack a slice of packages into CAS in parallel (bounded concurrency),
+    /// preserving the input order and updating `sha-cache.json` atomically once at the end.
+    pub fn fetch_and_store_packages(
+        &self,
+        metas: &[PackageMeta],
+        max_concurrency: usize,
+    ) -> Result<Vec<LockedPackage>, String> {
+        if metas.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Preload cached SHA map once so worker threads never race on sha-cache.json.
+        let sha_map: BTreeMap<String, String> = fs::read_to_string(self.cache_index_path())
+            .ok()
+            .and_then(|d| serde_json::from_str(&d).ok())
+            .unwrap_or_default();
+
+        // Pre-compute uncached work so the TTY progress bar displays accurate totals.
+        let mut uncached_count = 0usize;
+        let mut uncached_bytes = 0u64;
+        for meta in metas {
+            let key = format!("{}|{}", meta.download_url, meta.upstream_checksum);
+            let ready = sha_map
+                .get(&key)
+                .map(|sha| self.package_ready(sha))
+                .unwrap_or(false);
+            if !ready {
+                uncached_count += 1;
+                uncached_bytes = uncached_bytes.saturating_add(meta.size);
+            }
+        }
+        let progress = FetchProgress::new(uncached_count, uncached_bytes);
+
+        let workers = max_concurrency.clamp(1, 8).min(metas.len());
+        let next_idx = AtomicU64::new(0);
+        let results: Mutex<Vec<Option<LockedPackage>>> = Mutex::new(vec![None; metas.len()]);
+        let new_cache_entries: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
+                    if idx >= metas.len() {
+                        break;
+                    }
+                    let meta = &metas[idx];
+                    let key = format!("{}|{}", meta.download_url, meta.upstream_checksum);
+                    let cached_sha = sha_map.get(&key).cloned();
+                    let res = if let Some(ref sha) = cached_sha {
+                        if self.package_ready(sha) {
+                            Ok((
+                                LockedPackage {
+                                    name: meta.name.clone(),
+                                    version: meta.version.clone(),
+                                    arch: meta.arch.clone(),
+                                    url: meta.download_url.clone(),
+                                    sha256: sha.clone(),
+                                    upstream_checksum: meta.upstream_checksum.clone(),
+                                    size: meta.size,
+                                    depends: meta.depends.clone(),
+                                    source: meta.source.clone(),
+                                    source_version: meta.source_version.clone(),
+                                },
+                                false,
+                            ))
+                        } else {
+                            self.fetch_and_store_package_streamed(meta, None, Some(&progress))
+                                .map(|lp| (lp, true))
+                        }
+                    } else {
+                        self.fetch_and_store_package_streamed(meta, None, Some(&progress))
+                            .map(|lp| (lp, true))
+                    };
+                    match res {
+                        Ok((lp, newly_fetched)) => {
+                            if newly_fetched {
+                                new_cache_entries
+                                    .lock()
+                                    .unwrap()
+                                    .push((key, lp.sha256.clone()));
+                            }
+                            results.lock().unwrap()[idx] = Some(lp);
+                        }
+                        Err(e) => {
+                            let mut err_slot = first_err.lock().unwrap();
+                            if err_slot.is_none() {
+                                *err_slot = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        progress.finish_all();
+
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+
+        let entries = new_cache_entries.into_inner().unwrap();
+        if !entries.is_empty() {
+            self.record_cached_shas_batch(&entries);
+        }
+
+        let locked: Vec<LockedPackage> = results
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|o| o.expect("all package slots filled"))
+            .collect();
+        Ok(locked)
+    }
+
+    fn fetch_and_store_package_streamed(
+        &self,
+        meta: &PackageMeta,
+        expected_sha256: Option<&str>,
+        progress: Option<&FetchProgress>,
+    ) -> Result<LockedPackage, String> {
+        if let Some(p) = progress {
+            p.start_pkg(&meta.name, &meta.version, &meta.download_url);
+        } else {
+            eprintln!(
+                "  [fetch] {}-{} ({})",
+                meta.name, meta.version, meta.download_url
+            );
+        }
+
+        let dl_path = self
+            .root
+            .join("packages")
+            .join(format!(".dl-{}", next_tmp_tag()));
+        let _dl_guard = TempFileGuard(dl_path.clone());
+
+        let mut last_seen = 0u64;
+        let downloaded = crate::registry::http_get_to_file_with_progress(
+            &meta.download_url,
+            &dl_path,
+            |written, _total| {
+                if let Some(p) = progress {
+                    if written < last_seen {
+                        p.sub_bytes(last_seen - written);
+                    } else if written > last_seen {
+                        p.add_bytes(written - last_seen, &meta.name);
+                    }
+                    last_seen = written;
+                }
+            },
+        )?;
+        let sha256 = downloaded.sha256;
+
         if let Some(expected) = expected_sha256 {
             if expected != sha256 {
                 return Err(format!(
@@ -346,7 +668,7 @@ impl Store {
             fs::create_dir_all(&tmp_dir)
                 .map_err(|e| format!("failed creating temp extract dir: {}", e))?;
 
-            self.extract_package_auto(&meta.download_url, &pkg_bytes, &tmp_dir)?;
+            self.extract_package_file(&meta.download_url, &dl_path, &tmp_dir)?;
             fs::write(tmp_dir.join(".graft-format"), PACKAGE_FORMAT.to_string())
                 .map_err(|e| format!("failed writing format marker: {}", e))?;
             fs::write(tmp_dir.join(".graft-complete"), &sha256)
@@ -366,8 +688,8 @@ impl Store {
             }
         }
 
-        if expected_sha256.is_none() {
-            self.record_cached_sha(&meta.download_url, &meta.upstream_checksum, &sha256);
+        if let Some(p) = progress {
+            p.finish_pkg(&meta.name);
         }
 
         Ok(LockedPackage {
@@ -377,181 +699,7 @@ impl Store {
             url: meta.download_url.clone(),
             sha256,
             upstream_checksum: meta.upstream_checksum.clone(),
-            size: pkg_bytes.len() as u64,
-            depends: meta.depends.clone(),
-            source: meta.source.clone(),
-            source_version: meta.source_version.clone(),
-        })
-    }
-
-    /// Download and unpack a slice of packages into CAS in parallel (bounded concurrency),
-    /// preserving the input order and updating `sha-cache.json` atomically once at the end.
-    pub fn fetch_and_store_packages(
-        &self,
-        metas: &[PackageMeta],
-        max_concurrency: usize,
-    ) -> Result<Vec<LockedPackage>, String> {
-        if metas.is_empty() {
-            return Ok(Vec::new());
-        }
-        let workers = max_concurrency.clamp(1, 8).min(metas.len());
-        if workers == 1 {
-            return metas
-                .iter()
-                .map(|m| self.fetch_and_store_package(m, None))
-                .collect();
-        }
-
-        // Preload cached SHA map once so worker threads never race on sha-cache.json.
-        let sha_map: BTreeMap<String, String> = fs::read_to_string(self.cache_index_path())
-            .ok()
-            .and_then(|d| serde_json::from_str(&d).ok())
-            .unwrap_or_default();
-
-        let next_idx = AtomicU64::new(0);
-        let results: std::sync::Mutex<Vec<Option<LockedPackage>>> =
-            std::sync::Mutex::new(vec![None; metas.len()]);
-        let new_cache_entries: std::sync::Mutex<Vec<(String, String)>> =
-            std::sync::Mutex::new(Vec::new());
-        let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| loop {
-                    if first_err.lock().unwrap().is_some() {
-                        break;
-                    }
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
-                    if idx >= metas.len() {
-                        break;
-                    }
-                    let meta = &metas[idx];
-                    let key = format!("{}|{}", meta.download_url, meta.upstream_checksum);
-                    let cached_sha = sha_map.get(&key).cloned();
-                    let res = if let Some(ref sha) = cached_sha {
-                        if self.package_ready(sha) {
-                            Ok((
-                                LockedPackage {
-                                    name: meta.name.clone(),
-                                    version: meta.version.clone(),
-                                    arch: meta.arch.clone(),
-                                    url: meta.download_url.clone(),
-                                    sha256: sha.clone(),
-                                    upstream_checksum: meta.upstream_checksum.clone(),
-                                    size: meta.size,
-                                    depends: meta.depends.clone(),
-                                    source: meta.source.clone(),
-                                    source_version: meta.source_version.clone(),
-                                },
-                                false,
-                            ))
-                        } else {
-                            self.fetch_and_store_package_uncached(meta)
-                                .map(|lp| (lp, true))
-                        }
-                    } else {
-                        self.fetch_and_store_package_uncached(meta)
-                            .map(|lp| (lp, true))
-                    };
-                    match res {
-                        Ok((lp, newly_fetched)) => {
-                            if newly_fetched {
-                                new_cache_entries
-                                    .lock()
-                                    .unwrap()
-                                    .push((key, lp.sha256.clone()));
-                            }
-                            results.lock().unwrap()[idx] = Some(lp);
-                        }
-                        Err(e) => {
-                            let mut err_slot = first_err.lock().unwrap();
-                            if err_slot.is_none() {
-                                *err_slot = Some(e);
-                            }
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-
-        if let Some(err) = first_err.into_inner().unwrap() {
-            return Err(err);
-        }
-
-        let entries = new_cache_entries.into_inner().unwrap();
-        if !entries.is_empty() {
-            self.record_cached_shas_batch(&entries);
-        }
-
-        let locked: Vec<LockedPackage> = results
-            .into_inner()
-            .unwrap()
-            .into_iter()
-            .map(|o| o.expect("all package slots filled"))
-            .collect();
-        Ok(locked)
-    }
-
-    fn fetch_and_store_package_uncached(&self, meta: &PackageMeta) -> Result<LockedPackage, String> {
-        eprintln!(
-            "  [fetch] {}-{} ({})",
-            meta.name, meta.version, meta.download_url
-        );
-        let pkg_bytes = crate::registry::http_get_bytes(&meta.download_url)?;
-        let sha256 = sha256_hex(&pkg_bytes);
-        if meta.upstream_checksum.len() == 64
-            && meta
-                .upstream_checksum
-                .chars()
-                .all(|c| c.is_ascii_hexdigit())
-            && !meta.upstream_checksum.eq_ignore_ascii_case(&sha256)
-        {
-            return Err(format!(
-                "upstream SHA256 mismatch for {}: upstream {}, got {}",
-                meta.name, meta.upstream_checksum, sha256
-            ));
-        }
-
-        let pkg_dir = self.package_dir(&sha256);
-        if !self.package_ready(&sha256) {
-            let tmp_dir = self
-                .root
-                .join("packages")
-                .join(format!(".tmp-{}-{}", sha256, next_tmp_tag()));
-            if tmp_dir.exists() {
-                let _ = fs::remove_dir_all(&tmp_dir);
-            }
-            fs::create_dir_all(&tmp_dir)
-                .map_err(|e| format!("failed creating temp extract dir: {}", e))?;
-
-            self.extract_package_auto(&meta.download_url, &pkg_bytes, &tmp_dir)?;
-            fs::write(tmp_dir.join(".graft-format"), PACKAGE_FORMAT.to_string())
-                .map_err(|e| format!("failed writing format marker: {}", e))?;
-            fs::write(tmp_dir.join(".graft-complete"), &sha256)
-                .map_err(|e| format!("failed writing completion marker: {}", e))?;
-
-            if let Err(e) = fs::rename(&tmp_dir, &pkg_dir) {
-                if self.package_ready(&sha256) {
-                    let _ = fs::remove_dir_all(&tmp_dir);
-                } else {
-                    let _ = fs::remove_dir_all(&pkg_dir);
-                    fs::rename(&tmp_dir, &pkg_dir).map_err(|e2| {
-                        let _ = fs::remove_dir_all(&tmp_dir);
-                        format!("failed committing CAS package dir: {} ({})", e2, e)
-                    })?;
-                }
-            }
-        }
-
-        Ok(LockedPackage {
-            name: meta.name.clone(),
-            version: meta.version.clone(),
-            arch: meta.arch.clone(),
-            url: meta.download_url.clone(),
-            sha256,
-            upstream_checksum: meta.upstream_checksum.clone(),
-            size: pkg_bytes.len() as u64,
+            size: downloaded.bytes,
             depends: meta.depends.clone(),
             source: meta.source.clone(),
             source_version: meta.source_version.clone(),
@@ -631,40 +779,184 @@ impl Store {
         Ok(pkg_dir)
     }
 
-    fn extract_package_auto(
+    /// Streams an archive file on disk directly into `dest_dir` (decompressing and hashing each
+    /// regular file into CAS without buffering the entire archive or tar stream in RAM).
+    fn extract_package_file(
         &self,
         url: &str,
-        bytes: &[u8],
+        archive_path: &Path,
         dest_dir: &Path,
     ) -> Result<(), String> {
         if crate::registry::nix::is_nar_url(url) {
-            let tar_bytes = crate::registry::nix::nar_download_to_tar(url, bytes)?;
-            self.extract_tar_bytes(&tar_bytes, dest_dir)
-        } else if url.ends_with(".deb") || bytes.starts_with(b"!<arch>\n") {
-            self.extract_deb_to_dir(bytes, dest_dir)
-        } else if url.ends_with(".apk") {
-            self.extract_apk_to_dir(bytes, dest_dir)
-        } else if url.ends_with(".zst") || bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-            let mut tar_bytes = Vec::new();
-            let mut dec = StreamingDecoder::new(Cursor::new(bytes))
+            let bytes = fs::read(archive_path)
+                .map_err(|e| format!("read {}: {}", archive_path.display(), e))?;
+            let tar_bytes = crate::registry::nix::nar_download_to_tar(url, &bytes)?;
+            return self.extract_tar_bytes(&tar_bytes, dest_dir);
+        }
+
+        let mut magic = [0u8; 8];
+        let magic_len = {
+            let mut f = fs::File::open(archive_path)
+                .map_err(|e| format!("open {}: {}", archive_path.display(), e))?;
+            f.read(&mut magic)
+                .map_err(|e| format!("read magic {}: {}", archive_path.display(), e))?
+        };
+        let magic = &magic[..magic_len];
+
+        if url.ends_with(".deb") || magic.starts_with(b"!<arch>\n") {
+            self.extract_deb_file(archive_path, dest_dir)
+        } else if url.ends_with(".apk") || url.ends_with(".tar.gz") || url.ends_with(".tgz") {
+            self.extract_apk_file(archive_path, dest_dir)
+        } else if url.ends_with(".zst") || magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+            let file = fs::File::open(archive_path)
+                .map_err(|e| format!("open {}: {}", archive_path.display(), e))?;
+            let dec = StreamingDecoder::new(BufReader::new(file))
                 .map_err(|e| format!("zstd init error: {}", e))?;
-            dec.read_to_end(&mut tar_bytes)
-                .map_err(|e| format!("zstd decode error: {}", e))?;
-            self.extract_tar_bytes(&tar_bytes, dest_dir)
-        } else if url.ends_with(".xz") || bytes.starts_with(b"\xfd7zXZ\x00") {
-            let mut tar_bytes = Vec::new();
-            let mut cur = Cursor::new(bytes);
-            lzma_rs::xz_decompress(&mut cur, &mut tar_bytes)
-                .map_err(|e| format!("xz decode error: {}", e))?;
-            self.extract_tar_bytes(&tar_bytes, dest_dir)
-        } else if url.ends_with(".tar.gz") || url.ends_with(".tgz") {
-            self.extract_apk_to_dir(bytes, dest_dir)
+            self.extract_tar_reader(dec, dest_dir)
+        } else if url.ends_with(".xz") || magic.starts_with(b"\xfd7zXZ\x00") {
+            let file = fs::File::open(archive_path)
+                .map_err(|e| format!("open {}: {}", archive_path.display(), e))?;
+            self.extract_xz_tar_reader(BufReader::new(file), dest_dir)
         } else {
             Err(format!(
                 "unsupported package archive format for '{}' (expected .deb, .pkg.tar.zst/.xz/.gz, or .apk)",
                 url
             ))
         }
+    }
+
+    /// Streams an XZ-compressed tar reader through a temporary file on disk so large `.tar.xz`
+    /// archives (e.g. compilers/LLVM) never exhaust RAM.
+    fn extract_xz_tar_reader<R: BufRead>(
+        &self,
+        mut reader: R,
+        dest_dir: &Path,
+    ) -> Result<(), String> {
+        let tmp_tar_path = self
+            .root
+            .join("packages")
+            .join(format!(".xztar-{}", next_tmp_tag()));
+        let _guard = TempFileGuard(tmp_tar_path.clone());
+        {
+            let mut out = std::io::BufWriter::new(
+                fs::File::create(&tmp_tar_path)
+                    .map_err(|e| format!("create temp xz tar: {}", e))?,
+            );
+            lzma_rs::xz_decompress(&mut reader, &mut out)
+                .map_err(|e| format!("xz decode error: {}", e))?;
+            out.flush()
+                .map_err(|e| format!("flush temp xz tar: {}", e))?;
+        }
+        let tar_file = fs::File::open(&tmp_tar_path)
+            .map_err(|e| format!("open temp xz tar: {}", e))?;
+        self.extract_tar_reader(BufReader::new(tar_file), dest_dir)
+    }
+
+    /// Streaming `.deb` (`ar`) extractor that reads `ar` member headers from disk and streams
+    /// `data.tar.*` directly into the CAS tar extractor.
+    fn extract_deb_file(&self, deb_path: &Path, dest_dir: &Path) -> Result<(), String> {
+        let mut file = fs::File::open(deb_path)
+            .map_err(|e| format!("open {}: {}", deb_path.display(), e))?;
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic)
+            .map_err(|_| "invalid .deb archive: missing ar magic header".to_string())?;
+        if &magic != b"!<arch>\n" {
+            return Err("invalid .deb archive: missing ar magic header".to_string());
+        }
+
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("stat {}: {}", deb_path.display(), e))?
+            .len();
+        let mut pos = 8u64;
+        let mut found_data = false;
+
+        while pos + 60 <= file_len {
+            file.seek(SeekFrom::Start(pos))
+                .map_err(|e| format!("seek .deb: {}", e))?;
+            let mut header = [0u8; 60];
+            file.read_exact(&mut header)
+                .map_err(|e| format!("read .deb ar header: {}", e))?;
+            pos += 60;
+
+            let name_raw = std::str::from_utf8(&header[0..16])
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('/')
+                .to_string();
+            let size_str = std::str::from_utf8(&header[48..58]).unwrap_or("0").trim();
+            let size: u64 = size_str
+                .parse()
+                .map_err(|_| format!("invalid ar member size '{}'", size_str))?;
+
+            if pos + size > file_len {
+                return Err("truncated .deb ar member".to_string());
+            }
+
+            if name_raw.starts_with("control.tar") {
+                let mut data = Vec::with_capacity(size as usize);
+                (&mut file)
+                    .take(size)
+                    .read_to_end(&mut data)
+                    .map_err(|e| format!("read control.tar: {}", e))?;
+                let tar_bytes = decompress_member(&name_raw, &data)?;
+                extract_control_tar(&tar_bytes, &dest_dir.join(".graft-meta"))?;
+            } else if name_raw.starts_with("data.tar") {
+                let mut member = (&mut file).take(size);
+                if name_raw.ends_with(".zst") {
+                    let dec = StreamingDecoder::new(BufReader::new(member))
+                        .map_err(|e| format!("zstd init error in {}: {}", name_raw, e))?;
+                    self.extract_tar_reader(dec, dest_dir)?;
+                } else if name_raw.ends_with(".gz") {
+                    let dec = GzDecoder::new(BufReader::new(member));
+                    self.extract_tar_reader(dec, dest_dir)?;
+                } else if name_raw.ends_with(".xz") {
+                    self.extract_xz_tar_reader(BufReader::new(member), dest_dir)?;
+                } else if name_raw == "data.tar" {
+                    self.extract_tar_reader(BufReader::new(member), dest_dir)?;
+                } else {
+                    let mut data = Vec::with_capacity(size as usize);
+                    member
+                        .read_to_end(&mut data)
+                        .map_err(|e| format!("read {}: {}", name_raw, e))?;
+                    let tar_bytes = decompress_member(&name_raw, &data)?;
+                    self.extract_tar_bytes(&tar_bytes, dest_dir)?;
+                }
+                found_data = true;
+            }
+
+            pos += size;
+            if pos % 2 == 1 && pos < file_len {
+                pos += 1; // ar 2-byte alignment padding
+            }
+        }
+        if found_data {
+            Ok(())
+        } else {
+            Err("data.tar.* not found inside .deb archive".to_string())
+        }
+    }
+
+    /// Streaming `.apk` / `.tar.gz` extractor handling concatenated gzip tar streams directly from disk.
+    fn extract_apk_file(&self, apk_path: &Path, dest_dir: &Path) -> Result<(), String> {
+        let file = fs::File::open(apk_path)
+            .map_err(|e| format!("open {}: {}", apk_path.display(), e))?;
+        let mut reader = BufReader::new(file);
+        loop {
+            let buf = reader
+                .fill_buf()
+                .map_err(|e| format!("read {}: {}", apk_path.display(), e))?;
+            if buf.len() < 2 || buf[0] != 0x1f || buf[1] != 0x8b {
+                break;
+            }
+            let mut decoder = GzDecoder::new(&mut reader);
+            self.extract_tar_reader(&mut decoder, dest_dir)?;
+            // Drain any trailing zero padding blocks in this gzip member so the cursor advances
+            // to the next concatenated gzip stream header.
+            let mut sink = [0u8; 4096];
+            while decoder.read(&mut sink).unwrap_or(0) > 0 {}
+        }
+        Ok(())
     }
 
     /// Unpack a Debian `.deb` (`ar` archive containing `control.tar.*` + `data.tar.*`), pure Rust.
@@ -714,29 +1006,12 @@ impl Store {
         }
     }
 
-    /// Unpack an Alpine `.apk` (multiple concatenated gzip tar streams).
-    fn extract_apk_to_dir(&self, apk_bytes: &[u8], dest_dir: &Path) -> Result<(), String> {
-        let mut cursor = Cursor::new(apk_bytes);
-        while (cursor.position() as usize) < apk_bytes.len() {
-            let buf = cursor
-                .fill_buf()
-                .map_err(|e| format!("cursor error: {}", e))?;
-            if buf.len() < 2 || buf[0] != 0x1f || buf[1] != 0x8b {
-                break;
-            }
-            let mut decoder = GzDecoder::new(&mut cursor);
-            let mut tar_bytes = Vec::new();
-            decoder
-                .read_to_end(&mut tar_bytes)
-                .map_err(|e| format!("gzip decode error in .apk: {}", e))?;
-
-            self.extract_tar_bytes(&tar_bytes, dest_dir)?;
-        }
-        Ok(())
+    fn extract_tar_bytes(&self, tar_bytes: &[u8], dest_dir: &Path) -> Result<(), String> {
+        self.extract_tar_reader(Cursor::new(tar_bytes), dest_dir)
     }
 
-    fn extract_tar_bytes(&self, tar_bytes: &[u8], dest_dir: &Path) -> Result<(), String> {
-        let mut archive = Archive::new(Cursor::new(tar_bytes));
+    fn extract_tar_reader<R: Read>(&self, reader: R, dest_dir: &Path) -> Result<(), String> {
+        let mut archive = Archive::new(reader);
         let entries = archive
             .entries()
             .map_err(|e| format!("tar read error: {}", e))?;
@@ -816,12 +1091,9 @@ impl Store {
                         fs::create_dir_all(parent)
                             .map_err(|e| format!("mkdir parent: {}", e))?;
                     }
-                    let mut file_bytes = Vec::new();
-                    entry
-                        .read_to_end(&mut file_bytes)
-                        .map_err(|e| format!("read entry {}: {}", rel_path.display(), e))?;
-
-                    let obj_path = self.store_object(&file_bytes, mode)?;
+                    let obj_path = self
+                        .store_object_from_reader(&mut entry, mode)
+                        .map_err(|e| format!("store entry {}: {}", rel_path.display(), e))?;
                     if target_path.symlink_metadata().is_ok() {
                         remove_any(&target_path);
                     }
@@ -946,9 +1218,7 @@ impl Store {
                         continue;
                     }
                     report.objects_checked += 1;
-                    let bytes = fs::read(obj.path())
-                        .map_err(|e| format!("read {}: {}", obj.path().display(), e))?;
-                    if sha256_hex(&bytes) != name[..64] {
+                    if sha256_file(&obj.path())? != name[..64] {
                         bad_inodes.insert((meta.dev(), meta.ino()));
                         report.corrupted_objects.push(obj.path());
                     }
@@ -1006,19 +1276,77 @@ impl Store {
         Ok(report)
     }
 
+    fn normalize_ro_mode(mode: u32) -> u32 {
+        // Strip all write bits (e.g. 0755 -> 0555, 0644 -> 0444) so hardlinked CAS blobs
+        // are immutable at the kernel level and can never be corrupted in place.
+        let ro_mode = (mode & 0o777) & !0o222;
+        if (ro_mode & 0o400) == 0 {
+            ro_mode | 0o444
+        } else {
+            ro_mode
+        }
+    }
+
+    fn store_object_from_reader<R: Read>(
+        &self,
+        reader: &mut R,
+        mode: u32,
+    ) -> Result<PathBuf, String> {
+        let objects_root = self.root.join("objects");
+        fs::create_dir_all(&objects_root).map_err(|e| format!("mkdir objects: {}", e))?;
+        let tmp = objects_root.join(format!(".tmp-stream-{}", next_tmp_tag()));
+        let mut hasher = Sha256::new();
+        {
+            let mut file =
+                fs::File::create(&tmp).map_err(|e| format!("create temp CAS object: {}", e))?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(format!("read CAS stream: {}", e));
+                    }
+                };
+                hasher.update(&buf[..n]);
+                if let Err(e) = file.write_all(&buf[..n]) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("write CAS object: {}", e));
+                }
+            }
+            if let Err(e) = file.flush() {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("flush CAS object: {}", e));
+            }
+        }
+        let hash = hex::encode(hasher.finalize());
+        let shard = &hash[..2];
+        let dir = objects_root.join(shard);
+        fs::create_dir_all(&dir).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("mkdir objects shard: {}", e)
+        })?;
+        let ro_mode = Self::normalize_ro_mode(mode);
+        let obj_path = dir.join(format!("{}-{:03o}", hash, ro_mode));
+        if obj_path.exists() {
+            let _ = fs::remove_file(&tmp);
+        } else {
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(ro_mode));
+            if fs::rename(&tmp, &obj_path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+        Ok(obj_path)
+    }
+
+    #[cfg(test)]
     fn store_object(&self, bytes: &[u8], mode: u32) -> Result<PathBuf, String> {
         let hash = sha256_hex(bytes);
         let shard = &hash[..2];
         let dir = self.root.join("objects").join(shard);
         fs::create_dir_all(&dir).map_err(|e| format!("mkdir objects shard: {}", e))?;
-        // Strip all write bits (e.g. 0755 -> 0555, 0644 -> 0444) so hardlinked CAS blobs
-        // are immutable at the kernel level and can never be corrupted in place.
-        let ro_mode = (mode & 0o777) & !0o222;
-        let ro_mode = if (ro_mode & 0o400) == 0 {
-            ro_mode | 0o444
-        } else {
-            ro_mode
-        };
+        let ro_mode = Self::normalize_ro_mode(mode);
         let obj_path = dir.join(format!("{}-{:03o}", hash, ro_mode));
         if !obj_path.exists() {
             let tmp = dir.join(format!(".tmp-{}-{}", hash, next_tmp_tag()));
@@ -1885,6 +2213,23 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Computes the SHA-256 hex digest of a file using fixed-size streaming reads (64 KiB buffer).
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("read {}: {}", path.display(), e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("read {}: {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1958,10 +2303,33 @@ mod tests {
         assert!(!dest.join("evil/pwn").exists());
 
         // Unsupported archive format returns an error instead of falling back to .apk
+        let bad_archive = base.join("foo.rpm");
+        fs::write(&bad_archive, b"not-an-archive").unwrap();
         assert!(store
-            .extract_package_auto("https://example.invalid/foo.rpm", b"not-an-archive", &dest)
+            .extract_package_file("https://example.invalid/foo.rpm", &bad_archive, &dest)
             .is_err());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn format_bytes_and_streaming_cas_object_work() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MiB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GiB");
+
+        let base = std::env::temp_dir().join(format!("graft-stream-obj-{}", next_tmp_tag()));
+        let _ = fs::remove_dir_all(&base);
+        let store = Store::open(base.clone()).unwrap();
+        let data: Vec<u8> = (0..180_000usize).map(|i| (i.wrapping_mul(17) & 0xff) as u8).collect();
+        let p_stream = store
+            .store_object_from_reader(&mut Cursor::new(&data), 0o755)
+            .unwrap();
+        let p_mem = store.store_object(&data, 0o755).unwrap();
+        assert_eq!(p_stream, p_mem);
+        assert_eq!(sha256_file(&p_stream).unwrap(), sha256_hex(&data));
         let _ = fs::remove_dir_all(&base);
     }
 

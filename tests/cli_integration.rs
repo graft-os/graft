@@ -626,3 +626,275 @@ fn language_reference_examples_evaluate() {
     assert!(count >= 5, "expected the reference to contain examples");
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn make_targz(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    {
+        let mut tar = tar::Builder::new(&mut enc);
+        for (path, mode, body) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(body.len() as u64);
+            h.set_mode(*mode);
+            h.set_cksum();
+            tar.append_data(&mut h, path, *body).unwrap();
+        }
+        tar.finish().unwrap();
+    }
+    enc.finish().unwrap()
+}
+
+/// End-to-end lifecycle test against a local loopback mock Alpine HTTP mirror:
+/// `graft lock` (pooled HTTP + streaming download/extraction) -> `graft lock --check` ->
+/// `graft store verify` -> offline `GRAFT_OFFLINE=1` `graft tree --why` ->
+/// offline `graft install --locked` -> `graft profile list --json` -> `graft gc`.
+#[test]
+fn cli_mock_http_e2e_lock_verify_offline_install_and_gc() {
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let base_apk = make_targz(&[
+        ("usr/bin/base-tool", 0o755, b"#!/bin/sh\necho base-ok\n"),
+        ("bin/sh", 0o755, b"\x7fELF-static-sh-stub"),
+        ("lib/ld-musl-x86_64.so.1", 0o755, b"\x7fELF-musl-loader-stub"),
+    ]);
+    let app_apk = make_targz(&[(
+        "usr/bin/app-tool",
+        0o755,
+        b"#!/bin/sh\necho app-ok\n",
+    )]);
+
+    let main_index_text = format!(
+        "C:Q1base==\nP:base-tool\nV:1.0-r0\nA:x86_64\nS:{}\nI:4096\nT:Base helper tool\nL:MIT\n\n\
+         C:Q1app==\nP:app-tool\nV:2.0-r0\nA:x86_64\nS:{}\nI:4096\nT:App depending on base\nL:MIT\nD:base-tool\n\n",
+        base_apk.len(),
+        app_apk.len()
+    );
+    let main_index_gz = make_targz(&[("APKINDEX", 0o644, main_index_text.as_bytes())]);
+    let community_index_gz = make_targz(&[("APKINDEX", 0o644, b"")]);
+
+    let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    routes.insert(
+        "/v3.21/main/x86_64/APKINDEX.tar.gz".to_string(),
+        main_index_gz,
+    );
+    routes.insert(
+        "/v3.21/community/x86_64/APKINDEX.tar.gz".to_string(),
+        community_index_gz,
+    );
+    routes.insert(
+        "/v3.21/main/x86_64/base-tool-1.0-r0.apk".to_string(),
+        base_apk,
+    );
+    routes.insert(
+        "/v3.21/main/x86_64/app-tool-2.0-r0.apk".to_string(),
+        app_apk,
+    );
+
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("skipping mock-http test (cannot bind loopback: {})", e);
+            return;
+        }
+    };
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let routes = Arc::new(routes);
+    let routes_srv = Arc::clone(&routes);
+
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let routes = Arc::clone(&routes_srv);
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let Ok(mut writer) = stream.try_clone() else {
+                            return;
+                        };
+                        let mut reader = BufReader::new(stream);
+                        // Handle multiple keep-alive requests on one connection.
+                        loop {
+                            let mut req_line = String::new();
+                            match reader.read_line(&mut req_line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                            let path = req_line
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or("")
+                                .to_string();
+                            loop {
+                                let mut hdr = String::new();
+                                match reader.read_line(&mut hdr) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                            if let Some(body) = routes.get(&path) {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                    body.len()
+                                );
+                                if writer.write_all(head.as_bytes()).is_err()
+                                    || writer.write_all(body).is_err()
+                                    || writer.flush().is_err()
+                                {
+                                    break;
+                                }
+                            } else {
+                                let head = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                let _ = writer.write_all(head.as_bytes());
+                                let _ = writer.flush();
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let tmp = temp_dir("mock-http-e2e");
+    let store = tmp.join("store");
+    let proj = tmp.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    let graft_file = proj.join("graft.graft");
+    fs::write(
+        &graft_file,
+        "import alpine from registry.alpine { release = \"3.21\", arch = \"x86_64\" }\n\
+         let default = alpine.app-tool\n",
+    )
+    .unwrap();
+    let lock_file = proj.join("graft.lock");
+    let mirror_url = format!("http://{}", addr);
+
+    // 1. `graft lock` fetches indices + streams both .apk packages into CAS
+    let lock_out = Command::new(graft_bin())
+        .args(["lock", "graft.graft", "-o", "graft.lock"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_ALPINE_MIRROR", &mirror_url)
+        .output()
+        .unwrap();
+    assert!(
+        lock_out.status.success(),
+        "graft lock failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&lock_out.stdout),
+        String::from_utf8_lossy(&lock_out.stderr)
+    );
+    assert!(lock_file.is_file());
+
+    // Shut down mock server — everything from here runs 100% offline!
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+
+    // 2. `graft lock --check` succeeds offline
+    let check_out = Command::new(graft_bin())
+        .args(["lock", "graft.graft", "--check", "-o", "graft.lock"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        check_out.status.success(),
+        "graft lock --check failed: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    // 3. `graft store verify` verifies every streamed CAS blob on disk
+    let verify_out = Command::new(graft_bin())
+        .args(["store", "verify"])
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "graft store verify failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+    assert!(
+        verify_stdout.contains("Corrupted objects : 0")
+            && !verify_stdout.contains("Objects checked   : 0"),
+        "{}",
+        verify_stdout
+    );
+
+    // 4. `graft tree --why base-tool` works offline from cached index
+    let tree_out = Command::new(graft_bin())
+        .args(["tree", "graft.graft", "--why", "base-tool"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_ALPINE_MIRROR", &mirror_url)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        tree_out.status.success(),
+        "graft tree --why failed: {}",
+        String::from_utf8_lossy(&tree_out.stderr)
+    );
+    let tree_stdout = String::from_utf8_lossy(&tree_out.stdout);
+    assert!(
+        tree_stdout.contains("app-tool") && tree_stdout.contains("base-tool"),
+        "{}",
+        tree_stdout
+    );
+
+    // 5. `graft install --locked` installs from CAS completely offline
+    let inst_out = Command::new(graft_bin())
+        .args(["install", "graft.graft", "--locked"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        inst_out.status.success(),
+        "graft install --locked failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&inst_out.stdout),
+        String::from_utf8_lossy(&inst_out.stderr)
+    );
+
+    // 6. `graft profile list --json` records the installed package and `graft gc` preserves it
+    let plist = Command::new(graft_bin())
+        .args(["profile", "list", "--json"])
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(plist.status.success());
+    let plist_json: serde_json::Value = serde_json::from_slice(&plist.stdout).unwrap();
+    assert_eq!(plist_json["current_generation"], 1);
+
+    let gc_out = Command::new(graft_bin())
+        .args(["gc"])
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(gc_out.status.success());
+    let gc_stdout = String::from_utf8_lossy(&gc_out.stdout);
+    assert!(gc_stdout.contains("Removed packages : 0"), "{}", gc_stdout);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
