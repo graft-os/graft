@@ -863,7 +863,13 @@ impl Store {
 
         if url.ends_with(".deb") || magic.starts_with(b"!<arch>\n") {
             self.extract_deb_file(archive_path, dest_dir)
-        } else if url.ends_with(".apk") || url.ends_with(".tar.gz") || url.ends_with(".tgz") {
+        } else if url.ends_with(".rpm") || magic.starts_with(&[0xed, 0xab, 0xee, 0xdb]) {
+            self.extract_rpm_file(archive_path, dest_dir)
+        } else if url.ends_with(".apk")
+            || url.ends_with(".tar.gz")
+            || url.ends_with(".tgz")
+            || magic.starts_with(&[0x1f, 0x8b])
+        {
             self.extract_apk_file(archive_path, dest_dir)
         } else if url.ends_with(".zst") || magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
             let file = fs::File::open(archive_path)
@@ -877,7 +883,7 @@ impl Store {
             self.extract_xz_tar_reader(BufReader::new(file), dest_dir)
         } else {
             Err(format!(
-                "unsupported package archive format for '{}' (expected .deb, .pkg.tar.zst/.xz/.gz, or .apk)",
+                "unsupported package archive format for '{}' (expected .deb, .rpm, .xbps, .pkg.tar.zst/.xz/.gz, or .apk)",
                 url
             ))
         }
@@ -1015,6 +1021,352 @@ impl Store {
         }
     }
 
+    /// Streaming `.rpm` extractor (RPM v3/v4 Lead + Signature Header + Main Header + compressed CPIO `newc` payload).
+    fn extract_rpm_file(&self, rpm_path: &Path, dest_dir: &Path) -> Result<(), String> {
+        let file =
+            fs::File::open(rpm_path).map_err(|e| format!("open {}: {}", rpm_path.display(), e))?;
+        self.extract_rpm_reader(BufReader::new(file), dest_dir)
+    }
+
+    /// Unpack an `.rpm` archive from memory into `dest_dir`, pure Rust.
+    pub fn extract_rpm_to_dir(&self, rpm_bytes: &[u8], dest_dir: &Path) -> Result<(), String> {
+        self.extract_rpm_reader(Cursor::new(rpm_bytes), dest_dir)
+    }
+
+    fn extract_rpm_reader<R: BufRead + Send>(
+        &self,
+        mut reader: R,
+        dest_dir: &Path,
+    ) -> Result<(), String> {
+        let mut lead = [0u8; 96];
+        reader
+            .read_exact(&mut lead)
+            .map_err(|e| format!("invalid .rpm archive: truncated lead ({})", e))?;
+        if lead[0..4] != [0xed, 0xab, 0xee, 0xdb] {
+            return Err("invalid .rpm archive: missing RPM magic header".to_string());
+        }
+
+        // 1. Signature header (padded to 8-byte boundary)
+        skip_rpm_header(&mut reader, true)?;
+        // 2. Main header (payload follows immediately with no padding)
+        skip_rpm_header(&mut reader, false)?;
+
+        // 3. Detect payload compression from magic bytes and stream CPIO directly into CAS
+        let magic = reader
+            .fill_buf()
+            .map_err(|e| format!("failed reading .rpm payload magic: {}", e))?
+            .to_vec();
+        if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+            let dec = StreamingDecoder::new(reader)
+                .map_err(|e| format!("rpm zstd payload init error: {}", e))?;
+            self.extract_cpio_reader(dec, dest_dir)
+        } else if magic.starts_with(b"\xfd7zXZ\x00") {
+            self.extract_xz_cpio_reader(reader, dest_dir)
+        } else if magic.starts_with(&[0x1f, 0x8b]) {
+            let dec = GzDecoder::new(reader);
+            self.extract_cpio_reader(dec, dest_dir)
+        } else if magic.starts_with(b"070701") || magic.starts_with(b"070702") {
+            self.extract_cpio_reader(reader, dest_dir)
+        } else {
+            let preview: Vec<String> = magic.iter().take(6).map(|b| format!("{:02x}", b)).collect();
+            Err(format!(
+                "unsupported .rpm payload format (magic: {})",
+                preview.join(" ")
+            ))
+        }
+    }
+
+    /// Streams an XZ-compressed CPIO payload straight into the CAS CPIO extractor via a bounded pipe.
+    fn extract_xz_cpio_reader<R: BufRead + Send>(
+        &self,
+        mut reader: R,
+        dest_dir: &Path,
+    ) -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(XZ_PIPE_DEPTH);
+        std::thread::scope(|s| {
+            let decoder = s.spawn(move || {
+                let mut out = std::io::BufWriter::with_capacity(XZ_PIPE_CHUNK, ChannelWriter(tx));
+                lzma_rs::xz_decompress(&mut reader, &mut out)
+                    .map_err(|e| match e {
+                        lzma_rs::error::Error::IoError(io) => io,
+                        other => {
+                            std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string())
+                        }
+                    })
+                    .and_then(|()| out.flush())
+            });
+            let mut pipe = ChannelReader {
+                rx,
+                cur: Vec::new(),
+                pos: 0,
+            };
+            let extracted = self.extract_cpio_reader(&mut pipe, dest_dir);
+            if extracted.is_ok() {
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+            drop(pipe);
+            let decoded = decoder
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("xz decoder thread panicked")));
+            match decoded {
+                Ok(()) => extracted,
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => extracted,
+                Err(e) => Err(format!("rpm xz payload decode error: {}", e)),
+            }
+        })
+    }
+
+    /// Streaming SVR4 CPIO (`newc` `070701` / `crc` `070702`) extractor into CAS.
+    fn extract_cpio_reader<R: Read>(&self, mut reader: R, dest_dir: &Path) -> Result<(), String> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut special_modes: BTreeMap<String, u32> = BTreeMap::new();
+        let mut owners: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        // In SVR4 newc CPIO, hardlinked regular files share (devmajor, devminor, ino); earlier
+        // entries carry filesize == 0 and the final entry carries the actual content.
+        type InoKey = (u32, u32, u32);
+        struct DeferredLink {
+            target_path: PathBuf,
+            rel_str: String,
+            raw_mode: u32,
+            uid: u64,
+            gid: u64,
+        }
+        let mut pending_hardlinks: BTreeMap<InoKey, Vec<DeferredLink>> = BTreeMap::new();
+
+        let mut header = [0u8; 110];
+        loop {
+            match read_exact_or_eof(&mut reader, &mut header) {
+                Ok(false) => break,
+                Ok(true) => {}
+                Err(e) => return Err(format!("cpio header read error: {}", e)),
+            }
+            let magic = &header[0..6];
+            if magic != b"070701" && magic != b"070702" {
+                return Err(format!(
+                    "invalid cpio magic '{:?}' (expected 070701/070702)",
+                    String::from_utf8_lossy(magic)
+                ));
+            }
+            let ino = parse_cpio_hex(&header[6..14])?;
+            let mode = parse_cpio_hex(&header[14..22])?;
+            let uid = parse_cpio_hex(&header[22..30])? as u64;
+            let gid = parse_cpio_hex(&header[30..38])? as u64;
+            let nlink = parse_cpio_hex(&header[38..46])?;
+            let filesize = parse_cpio_hex(&header[54..62])? as u64;
+            let devmajor = parse_cpio_hex(&header[62..70])?;
+            let devminor = parse_cpio_hex(&header[70..78])?;
+            let namesize = parse_cpio_hex(&header[94..102])? as usize;
+
+            if namesize == 0 || namesize > 64 * 1024 {
+                return Err(format!("invalid cpio namesize {}", namesize));
+            }
+            let mut name_buf = vec![0u8; namesize];
+            reader
+                .read_exact(&mut name_buf)
+                .map_err(|e| format!("cpio name read error: {}", e))?;
+            let name_pad = (4 - ((110 + namesize) % 4)) % 4;
+            skip_exact(&mut reader, name_pad as u64)?;
+
+            while name_buf.last() == Some(&0) {
+                name_buf.pop();
+            }
+            let data_pad = (4 - (filesize % 4)) % 4;
+            if name_buf == b"TRAILER!!!" {
+                break;
+            }
+
+            let raw_path = Path::new(std::ffi::OsStr::from_bytes(&name_buf));
+            let Some(rel_path) = sanitize_rel_path(raw_path) else {
+                skip_exact(&mut reader, filesize + data_pad)?;
+                continue;
+            };
+
+            let target_path = if has_symlink_ancestor(dest_dir, &rel_path) {
+                match resolve_entry_in_root(dest_dir, &rel_path) {
+                    Some(resolved) => resolved,
+                    None => {
+                        eprintln!(
+                            "  [warn] skipping cpio entry '{}' (symlink escapes package root)",
+                            rel_path.display()
+                        );
+                        skip_exact(&mut reader, filesize + data_pad)?;
+                        continue;
+                    }
+                }
+            } else {
+                dest_dir.join(&rel_path)
+            };
+
+            let file_type = mode & 0o170000;
+            let raw_mode = mode & 0o7777;
+            let perm_mode = raw_mode & 0o777;
+            let rel_str = rel_path.to_string_lossy().to_string();
+
+            match file_type {
+                0o040000 => {
+                    // Directory
+                    if uid != 0 || gid != 0 {
+                        owners.insert(rel_str.clone(), (uid, gid));
+                    }
+                    if (raw_mode & 0o7000) != 0 {
+                        special_modes.insert(rel_str, raw_mode);
+                    }
+                    if let Ok(m) = target_path.symlink_metadata() {
+                        if !m.file_type().is_dir() && !m.file_type().is_symlink() {
+                            remove_any(&target_path);
+                        }
+                    }
+                    fs::create_dir_all(&target_path)
+                        .map_err(|e| format!("mkdir {}: {}", target_path.display(), e))?;
+                    skip_exact(&mut reader, filesize + data_pad)?;
+                }
+                0o120000 => {
+                    // Symlink (target is stored as the entry payload)
+                    if uid != 0 || gid != 0 {
+                        owners.insert(rel_str.clone(), (uid, gid));
+                    }
+                    let mut link_buf = vec![0u8; filesize as usize];
+                    reader
+                        .read_exact(&mut link_buf)
+                        .map_err(|e| format!("cpio symlink read error: {}", e))?;
+                    skip_exact(&mut reader, data_pad)?;
+                    let link_target = Path::new(std::ffi::OsStr::from_bytes(&link_buf));
+                    if let Some(parent) = target_path.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("mkdir symlink parent: {}", e))?;
+                    }
+                    if target_path.symlink_metadata().is_ok() {
+                        remove_any(&target_path);
+                    }
+                    symlink(link_target, &target_path).map_err(|e| {
+                        format!(
+                            "symlink {} -> {}: {}",
+                            target_path.display(),
+                            link_target.display(),
+                            e
+                        )
+                    })?;
+                }
+                0o100000 => {
+                    // Regular file (handle CPIO hardlink groups)
+                    let ino_key = (devmajor, devminor, ino);
+                    if nlink > 1 && filesize == 0 {
+                        pending_hardlinks
+                            .entry(ino_key)
+                            .or_default()
+                            .push(DeferredLink {
+                                target_path,
+                                rel_str,
+                                raw_mode,
+                                uid,
+                                gid,
+                            });
+                        skip_exact(&mut reader, data_pad)?;
+                    } else {
+                        if uid != 0 || gid != 0 {
+                            owners.insert(rel_str.clone(), (uid, gid));
+                        }
+                        if (raw_mode & 0o7000) != 0 {
+                            special_modes.insert(rel_str, raw_mode);
+                        }
+                        if let Some(parent) = target_path.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| format!("mkdir parent: {}", e))?;
+                        }
+                        let mut limited = (&mut reader).take(filesize);
+                        let obj_path = self
+                            .store_object_from_reader(&mut limited, perm_mode)
+                            .map_err(|e| {
+                                format!("store cpio entry {}: {}", rel_path.display(), e)
+                            })?;
+                        skip_exact(&mut reader, data_pad)?;
+                        if target_path.symlink_metadata().is_ok() {
+                            remove_any(&target_path);
+                        }
+                        if fs::hard_link(&obj_path, &target_path).is_err() {
+                            fs::copy(&obj_path, &target_path)
+                                .map_err(|e| format!("copy object: {}", e))?;
+                        }
+                        if let Some(deferred) = pending_hardlinks.remove(&ino_key) {
+                            for link in deferred {
+                                if link.uid != 0 || link.gid != 0 {
+                                    owners.insert(link.rel_str.clone(), (link.uid, link.gid));
+                                }
+                                if (link.raw_mode & 0o7000) != 0 {
+                                    special_modes.insert(link.rel_str, link.raw_mode);
+                                }
+                                if let Some(parent) = link.target_path.parent() {
+                                    fs::create_dir_all(parent)
+                                        .map_err(|e| format!("mkdir hardlink parent: {}", e))?;
+                                }
+                                if link.target_path.symlink_metadata().is_ok() {
+                                    remove_any(&link.target_path);
+                                }
+                                if fs::hard_link(&obj_path, &link.target_path).is_err() {
+                                    fs::copy(&obj_path, &link.target_path)
+                                        .map_err(|e| format!("copy hardlink object: {}", e))?;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    skip_exact(&mut reader, filesize + data_pad)?;
+                }
+            }
+        }
+
+        // Flush any hardlink groups whose real content was 0 bytes.
+        for (_ino_key, links) in pending_hardlinks {
+            for link in links {
+                if link.uid != 0 || link.gid != 0 {
+                    owners.insert(link.rel_str.clone(), (link.uid, link.gid));
+                }
+                if (link.raw_mode & 0o7000) != 0 {
+                    special_modes.insert(link.rel_str, link.raw_mode);
+                }
+                if let Some(parent) = link.target_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("mkdir parent: {}", e))?;
+                }
+                let obj_path = self
+                    .store_object_from_reader(&mut Cursor::new(&[][..]), link.raw_mode & 0o777)
+                    .map_err(|e| format!("store empty cpio entry: {}", e))?;
+                if link.target_path.symlink_metadata().is_ok() {
+                    remove_any(&link.target_path);
+                }
+                if fs::hard_link(&obj_path, &link.target_path).is_err() {
+                    fs::copy(&obj_path, &link.target_path)
+                        .map_err(|e| format!("copy object: {}", e))?;
+                }
+            }
+        }
+
+        if !owners.is_empty() {
+            let owners_path = dest_dir.join(".graft-owners.json");
+            let mut merged: BTreeMap<String, (u64, u64)> = fs::read_to_string(&owners_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            merged.extend(owners);
+            if let Ok(json) = serde_json::to_string_pretty(&merged) {
+                let _ = fs::write(&owners_path, json + "\n");
+            }
+        }
+        if !special_modes.is_empty() {
+            let modes_path = dest_dir.join(".graft-modes.json");
+            let mut merged: BTreeMap<String, u32> = fs::read_to_string(&modes_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            merged.extend(special_modes);
+            if let Ok(json) = serde_json::to_string_pretty(&merged) {
+                let _ = fs::write(&modes_path, json + "\n");
+            }
+        }
+        Ok(())
+    }
+
     /// Streaming `.apk` / `.tar.gz` extractor handling concatenated gzip tar streams directly from disk.
     fn extract_apk_file(&self, apk_path: &Path, dest_dir: &Path) -> Result<(), String> {
         let file =
@@ -1108,9 +1460,11 @@ impl Store {
                 continue;
             };
 
-            // Skip package manager metadata files (.SIGN.*, .PKGINFO, .MTREE, .BUILDINFO, .INSTALL, .pre-*, .post-*, .trigger)
+            // Skip package manager metadata files (.SIGN.*, .PKGINFO, .MTREE, .BUILDINFO, .INSTALL,
+            // .pre-*, .post-*, .trigger, and XBPS root props.plist/files.plist/INSTALL/REMOVE*)
             if let Some(first) = rel_path.components().next() {
                 let s = first.as_os_str().to_string_lossy();
+                let is_root_only = rel_path.components().count() == 1;
                 if s.starts_with(".SIGN.")
                     || s == ".PKGINFO"
                     || s == ".MTREE"
@@ -1119,6 +1473,16 @@ impl Store {
                     || s.starts_with(".pre-")
                     || s.starts_with(".post-")
                     || s == ".trigger"
+                    || (is_root_only
+                        && matches!(
+                            s.as_ref(),
+                            "props.plist"
+                                | "files.plist"
+                                | "INSTALL"
+                                | "REMOVE"
+                                | "INSTALL.msg"
+                                | "REMOVE.msg"
+                        ))
                 {
                     continue;
                 }
@@ -2252,6 +2616,69 @@ fn tree_contains_inode(dir: &Path, inodes: &std::collections::BTreeSet<(u64, u64
 }
 
 /// Decompresses an `ar` member (`*.tar.xz`, `*.tar.zst`, `*.tar.gz`, or plain `*.tar`).
+fn skip_rpm_header<R: Read>(reader: &mut R, align_to_8: bool) -> Result<(), String> {
+    let mut intro = [0u8; 16];
+    reader
+        .read_exact(&mut intro)
+        .map_err(|e| format!("invalid .rpm header intro: {}", e))?;
+    if intro[0..4] != [0x8e, 0xad, 0xe8, 0x01] || intro[4..8] != [0, 0, 0, 0] {
+        return Err("invalid .rpm archive: bad header magic".to_string());
+    }
+    let nindex = u32::from_be_bytes([intro[8], intro[9], intro[10], intro[11]]) as u64;
+    let hsize = u32::from_be_bytes([intro[12], intro[13], intro[14], intro[15]]) as u64;
+    let body_len = nindex
+        .checked_mul(16)
+        .and_then(|v| v.checked_add(hsize))
+        .ok_or_else(|| "invalid .rpm header length overflow".to_string())?;
+    let pad = if align_to_8 {
+        (8 - (body_len % 8)) % 8
+    } else {
+        0
+    };
+    skip_exact(reader, body_len + pad)
+}
+
+fn parse_cpio_hex(bytes: &[u8]) -> Result<u32, String> {
+    let s = std::str::from_utf8(bytes).map_err(|_| "non-utf8 cpio header field".to_string())?;
+    u32::from_str_radix(s, 16).map_err(|_| format!("invalid cpio hex field '{}'", s))
+}
+
+fn skip_exact<R: Read>(reader: &mut R, mut n: u64) -> Result<(), String> {
+    let mut buf = [0u8; 8192];
+    while n > 0 {
+        let to_read = (n as usize).min(buf.len());
+        let got = reader
+            .read(&mut buf[..to_read])
+            .map_err(|e| format!("read error while skipping bytes: {}", e))?;
+        if got == 0 {
+            return Err("unexpected EOF while skipping archive bytes".to_string());
+        }
+        n -= got as u64;
+    }
+    Ok(())
+}
+
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<bool> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated cpio header",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
 fn decompress_member(name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     if name.ends_with(".xz") || data.starts_with(b"\xfd7zXZ\x00") {
@@ -2598,6 +3025,183 @@ mod tests {
         let rep_fix = store.verify(true).unwrap();
         assert_eq!(rep_fix.removed_builds, 1);
         assert!(!bdir.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn build_cpio_entry(
+        name: &str,
+        mode: u32,
+        ino: u32,
+        nlink: u32,
+        uid: u32,
+        gid: u32,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let name_bytes = name.as_bytes();
+        let namesize = name_bytes.len() + 1;
+        let hdr = format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            ino,
+            mode,
+            uid,
+            gid,
+            nlink,
+            0u32,
+            data.len() as u32,
+            1u32,
+            1u32,
+            0u32,
+            0u32,
+            namesize as u32,
+            0u32
+        );
+        let mut out = hdr.into_bytes();
+        out.extend_from_slice(name_bytes);
+        out.push(0);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn build_synthetic_rpm(cpio_payload: &[u8], compress_gzip: bool) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let mut rpm = vec![0u8; 96];
+        rpm[0..4].copy_from_slice(&[0xed, 0xab, 0xee, 0xdb]);
+
+        // Signature header: 0 index entries, 3 data bytes -> padded by 5 bytes to 8-byte boundary.
+        rpm.extend_from_slice(&[0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0]);
+        rpm.extend_from_slice(&0u32.to_be_bytes());
+        rpm.extend_from_slice(&3u32.to_be_bytes());
+        rpm.extend_from_slice(&[1, 2, 3]);
+        rpm.extend_from_slice(&[0; 5]); // 8-byte alignment padding
+
+        // Main header: 0 index entries, 5 data bytes (NO padding after main header).
+        rpm.extend_from_slice(&[0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0]);
+        rpm.extend_from_slice(&0u32.to_be_bytes());
+        rpm.extend_from_slice(&5u32.to_be_bytes());
+        rpm.extend_from_slice(b"hello");
+
+        if compress_gzip {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(cpio_payload).unwrap();
+            rpm.extend_from_slice(&enc.finish().unwrap());
+        } else {
+            rpm.extend_from_slice(cpio_payload);
+        }
+        rpm
+    }
+
+    #[test]
+    fn extract_rpm_unpacks_cpio_files_symlinks_hardlinks_and_metadata() {
+        let base = std::env::temp_dir().join(format!("graft-rpm-test-{}", next_tmp_tag()));
+        let store = Store::open(base.join("store")).unwrap();
+        let dest = base.join("unpacked");
+        fs::create_dir_all(&dest).unwrap();
+
+        let mut cpio = Vec::new();
+        cpio.extend(build_cpio_entry("./usr/bin", 0o040755, 1, 2, 0, 0, &[]));
+        // Hardlink group: first entry has filesize == 0, second entry carries the payload.
+        cpio.extend(build_cpio_entry(
+            "./usr/bin/tool-alias",
+            0o100755,
+            42,
+            2,
+            0,
+            0,
+            &[],
+        ));
+        cpio.extend(build_cpio_entry(
+            "./usr/bin/tool",
+            0o104755,
+            42,
+            2,
+            1000,
+            1000,
+            b"#!/bin/sh\necho rpm-ok\n",
+        ));
+        cpio.extend(build_cpio_entry(
+            "./usr/bin/tool-link",
+            0o120777,
+            43,
+            1,
+            0,
+            0,
+            b"tool",
+        ));
+        cpio.extend(build_cpio_entry("TRAILER!!!", 0, 0, 1, 0, 0, &[]));
+
+        let rpm_bytes = build_synthetic_rpm(&cpio, true);
+        store.extract_rpm_to_dir(&rpm_bytes, &dest).unwrap();
+
+        assert_eq!(
+            fs::read(dest.join("usr/bin/tool")).unwrap(),
+            b"#!/bin/sh\necho rpm-ok\n"
+        );
+        assert_eq!(
+            fs::read(dest.join("usr/bin/tool-alias")).unwrap(),
+            b"#!/bin/sh\necho rpm-ok\n"
+        );
+        assert_eq!(
+            fs::read_link(dest.join("usr/bin/tool-link")).unwrap(),
+            Path::new("tool")
+        );
+        let modes: BTreeMap<String, u32> =
+            serde_json::from_str(&fs::read_to_string(dest.join(".graft-modes.json")).unwrap())
+                .unwrap();
+        assert_eq!(modes.get("usr/bin/tool"), Some(&0o4755));
+        let owners: BTreeMap<String, (u64, u64)> =
+            serde_json::from_str(&fs::read_to_string(dest.join(".graft-owners.json")).unwrap())
+                .unwrap();
+        assert_eq!(owners.get("usr/bin/tool"), Some(&(1000, 1000)));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_tar_skips_xbps_root_metadata_only() {
+        let base = std::env::temp_dir().join(format!("graft-xbps-test-{}", next_tmp_tag()));
+        let store = Store::open(base.join("store")).unwrap();
+        let dest = base.join("unpacked");
+        fs::create_dir_all(&dest).unwrap();
+
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            for (path, content) in [
+                ("props.plist", &b"<plist/>"[..]),
+                ("files.plist", &b"<plist/>"[..]),
+                ("INSTALL", &b"#!/bin/sh"[..]),
+                ("REMOVE", &b"#!/bin/sh"[..]),
+                ("usr/bin/hello", &b"void-bin"[..]),
+                ("usr/share/doc/pkg/INSTALL", &b"doc-install"[..]),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(content.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, path, content).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+
+        store.extract_tar_bytes(&tar_buf, &dest).unwrap();
+        assert!(!dest.join("props.plist").exists());
+        assert!(!dest.join("files.plist").exists());
+        assert!(!dest.join("INSTALL").exists());
+        assert!(!dest.join("REMOVE").exists());
+        assert_eq!(fs::read(dest.join("usr/bin/hello")).unwrap(), b"void-bin");
+        assert_eq!(
+            fs::read(dest.join("usr/share/doc/pkg/INSTALL")).unwrap(),
+            b"doc-install"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

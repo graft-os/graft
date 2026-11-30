@@ -111,7 +111,9 @@ impl fmt::Display for AbiDomain {
 }
 
 /// Registry providers graft knows how to load.
-pub const SUPPORTED_PROVIDERS: &[&str] = &["debian", "ubuntu", "arch", "cachyos", "alpine", "nix"];
+pub const SUPPORTED_PROVIDERS: &[&str] = &[
+    "debian", "ubuntu", "arch", "cachyos", "alpine", "fedora", "opensuse", "void", "nix",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
@@ -2455,6 +2457,9 @@ pub fn default_release_for_provider(provider: &str) -> &'static str {
         // CachyOS: the release names the x86-64 microarchitecture level of its optimized repos
         "cachyos" => "v3",
         "alpine" => "3.21",
+        "fedora" => "42",
+        "opensuse" => "tumbleweed",
+        "void" => "glibc",
         "nix" => "nixos-unstable",
         _ => "latest",
     }

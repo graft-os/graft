@@ -32,6 +32,12 @@ where
             name,
             "mesa"
                 | "mesa-libgl"
+                | "mesa-libGL"
+                | "mesa-dri"
+                | "mesa-dri-drivers"
+                | "Mesa-dri"
+                | "Mesa-libGL1"
+                | "Mesa-libEGL1"
                 | "mesa-vulkan-drivers"
                 | "mesa-va-drivers"
                 | "mesa-vdpau-drivers"
@@ -44,11 +50,13 @@ where
                 | "libegl-mesa0"
                 | "libgbm1"
                 | "libvulkan1"
+                | "vulkan-loader"
                 | "vulkan-icd-loader"
                 | "libdrm"
                 | "libdrm2"
                 | "nvidia-utils"
         ) || name.starts_with("mesa-")
+            || name.starts_with("Mesa-")
             || name.starts_with("vulkan-")
             || name.starts_with("libvulkan")
             || name.starts_with("libegl-mesa")
@@ -152,6 +160,17 @@ pub fn parse_host_graphics_domain(os_release: &str, arch: &str) -> Option<String
             Some(format!("{}:{}:{}", id_str, rel, arch))
         }
         "arch" | "cachyos" => Some(format!("{}:latest:{}", id_str, arch)),
+        "fedora" => {
+            let rel = version_id.or(codename).unwrap_or_else(|| "42".into());
+            Some(format!("fedora:{}:{}", rel, arch))
+        }
+        "opensuse-tumbleweed" => Some(format!("opensuse:tumbleweed:{}", arch)),
+        "opensuse-slowroll" => Some(format!("opensuse:slowroll:{}", arch)),
+        "opensuse-leap" => {
+            let rel = version_id.unwrap_or_else(|| "15.6".into());
+            Some(format!("opensuse:{}:{}", rel, arch))
+        }
+        "void" => Some(format!("void:glibc:{}", arch)),
         "alpine" => {
             let rel = version_id
                 .as_deref()
@@ -926,6 +945,23 @@ mod tests {
         assert_eq!(
             parse_host_graphics_domain("ID=nixos\nVERSION_ID=\"25.05\"\n", "x86_64").as_deref(),
             Some("nixos:25.05:x86_64")
+        );
+        assert_eq!(
+            parse_host_graphics_domain("ID=fedora\nVERSION_ID=42\n", "x86_64").as_deref(),
+            Some("fedora:42:x86_64")
+        );
+        assert_eq!(
+            parse_host_graphics_domain("ID=\"opensuse-tumbleweed\"\n", "x86_64").as_deref(),
+            Some("opensuse:tumbleweed:x86_64")
+        );
+        assert_eq!(
+            parse_host_graphics_domain("ID=\"opensuse-leap\"\nVERSION_ID=\"15.6\"\n", "x86_64")
+                .as_deref(),
+            Some("opensuse:15.6:x86_64")
+        );
+        assert_eq!(
+            parse_host_graphics_domain("ID=\"void\"\n", "x86_64").as_deref(),
+            Some("void:glibc:x86_64")
         );
         assert!(!domain_matches_host_graphics(
             "arch:latest:x86_64",

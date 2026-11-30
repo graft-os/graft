@@ -109,6 +109,25 @@ pub fn sandbox_extra_packages(
                     "vulkan-loader",
                 ]);
             }
+            "fedora" => {
+                extra.extend(["mesa-dri-drivers", "mesa-vulkan-drivers", "vulkan-loader"]);
+            }
+            "opensuse" => {
+                extra.extend([
+                    "Mesa-dri",
+                    "libvulkan_radeon",
+                    "libvulkan_intel",
+                    "libvulkan1",
+                ]);
+            }
+            "void" => {
+                extra.extend([
+                    "mesa-dri",
+                    "mesa-vulkan-radeon",
+                    "mesa-vulkan-intel",
+                    "vulkan-loader",
+                ]);
+            }
             _ => {}
         }
     }
@@ -122,12 +141,18 @@ pub fn sandbox_extra_packages(
                     "fcitx5-frontend-gtk4",
                     "fcitx5-frontend-qt5",
                 ]),
+                "fedora" => extra.extend(["fcitx5-gtk", "fcitx5-qt"]),
+                "opensuse" => extra.extend(["fcitx5-gtk3", "fcitx5-gtk4", "fcitx5-qt"]),
+                "void" => extra.extend(["fcitx5-gtk", "fcitx5-gtk+3", "fcitx5-qt"]),
                 _ => {}
             }
         } else if lower.contains("ibus") {
             match provider {
                 "arch" | "cachyos" => extra.push("ibus"),
                 "debian" | "ubuntu" => extra.extend(["ibus-gtk3", "ibus-gtk4"]),
+                "fedora" => extra.extend(["ibus-gtk3", "ibus-gtk4"]),
+                "opensuse" => extra.extend(["ibus-gtk3", "ibus-gtk4"]),
+                "void" => extra.extend(["ibus-gtk3", "ibus-gtk4"]),
                 _ => {}
             }
         }

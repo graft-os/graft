@@ -223,7 +223,7 @@ pub enum Commands {
     Search {
         /// Substring query matched against package names and descriptions
         query: String,
-        /// Registry specifier (`debian`, `debian:sid`, `arch`, `alpine`, or `provider:release:arch`)
+        /// Registry specifier (`debian`, `debian:sid`, `arch`, `alpine`, `fedora`, `opensuse`, `void`, or `provider:release:arch`)
         #[arg(short, long, default_value = "debian")]
         registry: String,
         /// Maximum number of results to display

@@ -167,6 +167,32 @@ pub fn osv_ecosystem(provider: &str, release: &str) -> Result<String, String> {
             }
             Ok(format!("Alpine:v{}", rel.trim_start_matches('v')))
         }
+        "opensuse" => {
+            let lower = rel.to_ascii_lowercase();
+            if lower == "tumbleweed" || lower == "latest" {
+                Ok("openSUSE:Tumbleweed".into())
+            } else if lower == "slowroll" {
+                Ok("openSUSE:Slowroll".into())
+            } else {
+                let ver = lower
+                    .strip_prefix("leap-")
+                    .or_else(|| lower.strip_prefix("leap:"))
+                    .unwrap_or(&lower);
+                if ver
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+                {
+                    Ok(format!("openSUSE:Leap {}", ver))
+                } else {
+                    Err(format!(
+                        "no OSV feed mapping for openSUSE release '{}'",
+                        rel
+                    ))
+                }
+            }
+        }
         other => Err(format!("no OSV ecosystem for provider '{}'", other)),
     }
 }
@@ -602,7 +628,10 @@ pub fn packages_from_lockfile(
     let mut out = Vec::new();
     for (key, env) in &lf.environments {
         let missing_source = env.packages.iter().any(|p| p.source.is_none())
-            && matches!(env.provider.as_str(), "debian" | "ubuntu" | "alpine");
+            && matches!(
+                env.provider.as_str(),
+                "debian" | "ubuntu" | "alpine" | "opensuse"
+            );
         let index = if missing_source {
             let domain = crate::lang::types::AbiDomain::new(&env.provider, &env.release, &env.arch);
             match crate::registry::load_registry_index(&domain, store_root, refresh) {
@@ -811,7 +840,8 @@ pub fn audit(
     for ((provider, release), list) in by_domain {
         let domain = format!("{}:{}", provider, release);
         match provider.as_str() {
-            "debian" | "ubuntu" | "alpine" => match osv_ecosystem(&provider, &release) {
+            "debian" | "ubuntu" | "alpine" | "opensuse" => match osv_ecosystem(&provider, &release)
+            {
                 Ok(eco) => {
                     eprintln!(
                         "==> Auditing {} package(s) of {} against OSV ({})",
@@ -911,6 +941,18 @@ mod tests {
             "Ubuntu:24.04:LTS"
         );
         assert_eq!(osv_ecosystem("alpine", "3.21").unwrap(), "Alpine:v3.21");
+        assert_eq!(
+            osv_ecosystem("opensuse", "tumbleweed").unwrap(),
+            "openSUSE:Tumbleweed"
+        );
+        assert_eq!(
+            osv_ecosystem("opensuse", "15.6").unwrap(),
+            "openSUSE:Leap 15.6"
+        );
+        assert_eq!(
+            osv_ecosystem("opensuse", "leap-16.0").unwrap(),
+            "openSUSE:Leap 16.0"
+        );
         assert_eq!(Severity::parse("unimportant"), Some(Severity::Negligible));
         assert_eq!(Severity::parse("not yet assigned"), Some(Severity::Unknown));
         assert!(Severity::Critical > Severity::High && Severity::Low > Severity::Unknown);

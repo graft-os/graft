@@ -24,7 +24,16 @@ fn split_version(v: &str) -> (u64, &str, &str) {
     };
     match rest.rfind('-') {
         Some(idx) => (epoch, &rest[..idx], &rest[idx + 1..]),
-        None => (epoch, rest, ""),
+        None => {
+            // Void Linux XBPS revision separator (`<version>_<rev>`, e.g. `1.7.1_1`).
+            if let Some(idx) = rest.rfind('_') {
+                let rev = &rest[idx + 1..];
+                if !rev.is_empty() && rev.chars().all(|c| c.is_ascii_digit()) {
+                    return (epoch, &rest[..idx], rev);
+                }
+            }
+            (epoch, rest, "")
+        }
     }
 }
 
@@ -124,9 +133,18 @@ impl Constraint {
         let (Some(op), Some(req)) = (&self.op, &self.version) else {
             return true;
         };
-        // A requirement without a revision (`foo=1.2`, pacman/apk style) matches any revision
-        // of that version (`1.2-3`), as pacman does.
-        let ord = if !req.contains('-') && matches!(op.as_str(), "=" | "==") {
+        // A requirement without a revision (`foo=1.2`, pacman/apk/rpm/xbps style) matches any
+        // revision of that version (`1.2-3` or `1.2_3`), while `foo=1.2-3` / `foo=1.2_3` matches
+        // that exact revision.
+        let req_has_rev = req.contains('-')
+            || req
+                .rfind('_')
+                .map(|i| {
+                    let r = &req[i + 1..];
+                    !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())
+                })
+                .unwrap_or(false);
+        let ord = if !req_has_rev && matches!(op.as_str(), "=" | "==") {
             let (e, u, _) = split_version(candidate);
             let cand_no_rev = if e > 0 {
                 format!("{}:{}", e, u)
@@ -166,6 +184,11 @@ mod tests {
         assert_eq!(compare("1.0a", "1.0"), Ordering::Greater);
         assert_eq!(compare("1.0+b1", "1.0"), Ordering::Greater);
         assert_eq!(compare("9.1.0-r0", "9.1.0-r2"), Ordering::Less);
+        // RPM EVR & Void XBPS `<ver>_<rev>` ordering
+        assert_eq!(compare("1.7.1-2.fc42", "1.7.1-10.fc42"), Ordering::Less);
+        assert_eq!(compare("1.0_1", "1.0.1_1"), Ordering::Less);
+        assert_eq!(compare("1.7.1_2", "1.7.1_10"), Ordering::Less);
+        assert_eq!(compare("0_1", "0"), Ordering::Greater);
     }
 
     #[test]
@@ -180,6 +203,11 @@ mod tests {
         let c = Constraint::parse("systemd-libs=262.2");
         assert!(c.matches("262.2-1"));
         assert!(!c.matches("262.3-1"));
+        let c = Constraint::parse("jq=1.7.1_1");
+        assert!(c.matches("1.7.1_1"));
+        assert!(!c.matches("1.7.1_2"));
+        let c = Constraint::parse("awk>=0");
+        assert!(c.matches("0_1"));
         let c = Constraint::parse("bar");
         assert!(c.op.is_none());
         assert!(c.matches("anything"));

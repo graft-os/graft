@@ -168,9 +168,12 @@ Registries are imported with `import <alias> from registry.<provider> { release,
 | `arch` | `latest` (default), `2025-11-01` (Arch Linux Archive pin) | core/extra/multilib |
 | `cachyos` | `v3` (default), `v4`, `znver4`, `generic` | CachyOS repos layered over Arch's |
 | `alpine` | `3.21` (default), `edge` | |
+| `fedora` | `42` (default), `41`, `43`, `rawhide` | RPM-MD (`Everything` + `updates`) |
+| `opensuse` | `tumbleweed` (default), `slowroll`, `15.6`, `16.0` | RPM-MD (`oss` + Leap updates) |
+| `void` | `glibc` (default), `musl` | XBPS (`current` + optional `nonfree`) |
 | `nix` | `nixos-unstable` (default), `nixos-25.05`, `nixpkgs-unstable`, `<channel>@<release>` | see below |
 
-`repos` adds third-party repositories to an apt or pacman registry. Their packages share the
+`repos` adds third-party repositories to an apt, pacman, RPM (`fedora`/`opensuse`), or XBPS (`void`) registry. Their packages share the
 base registry's ABI domain, so they `compose` with it and resolve dependencies against it:
 
 ```ml

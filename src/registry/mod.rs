@@ -3,8 +3,10 @@ pub mod arch;
 pub mod debian;
 pub mod nix;
 pub mod pkgbuild;
+pub mod rpm;
 pub mod solver;
 pub mod version;
+pub mod void;
 
 use crate::lang::types::AbiDomain;
 use serde::{Deserialize, Serialize};
@@ -377,6 +379,8 @@ pub fn load_registry_index(
         "debian" | "ubuntu" => debian::load_debian_index(domain, cache_dir, refresh),
         "arch" | "cachyos" => arch::load_arch_index(domain, cache_dir, refresh),
         "alpine" => alpine::load_alpine_index(domain, cache_dir, refresh),
+        "fedora" | "opensuse" => rpm::load_rpm_index(domain, cache_dir, refresh),
+        "void" => void::load_void_index(domain, cache_dir, refresh),
         "nix" => nix::load_nix_index(domain, cache_dir, refresh),
         other => Err(format!(
             "unsupported registry provider '{}' (supported: {})",

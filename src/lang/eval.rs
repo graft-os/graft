@@ -965,10 +965,13 @@ impl Evaluator {
             )));
         };
         let apt = matches!(provider, "debian" | "ubuntu");
-        let pacman = matches!(provider, "arch" | "cachyos");
-        if !apt && !pacman {
+        let simple_url = matches!(
+            provider,
+            "arch" | "cachyos" | "fedora" | "opensuse" | "void"
+        );
+        if !apt && !simple_url {
             return Err(err(format!(
-                "registry.{} does not support extra `repos` (supported by debian, ubuntu, arch, cachyos)",
+                "registry.{} does not support extra `repos` (supported by debian, ubuntu, arch, cachyos, fedora, opensuse, void)",
                 provider
             )));
         }
@@ -3800,5 +3803,46 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn fedora_opensuse_and_void_registries_typecheck_and_enforce_abi_domains() {
+        let ok_src = r#"
+            import fedora from registry.fedora {
+                repos = [{ name = "rpmfusion", url = "https://download1.rpmfusion.org/free/fedora/releases/$releasever/Everything/$basearch/os" }],
+            }
+            import suse from registry.opensuse {}
+            import void from registry.void { release = "musl" }
+            let default = shell {
+                env = compose fedora.{ bash, jq },
+                tools = [ isolate suse.ripgrep, isolate void.fd ],
+            }
+        "#;
+        let (types, out) = check_and_eval(ok_src).expect("fedora/opensuse/void should work");
+        assert_eq!(types["default"].to_string(), "Shell");
+        let Value::Registry(f_dom) = &out.bindings["fedora"] else {
+            panic!("expected Registry");
+        };
+        assert_eq!(f_dom.provider, "fedora");
+        assert_eq!(f_dom.release, "42");
+        assert_eq!(f_dom.repos.len(), 1);
+        let Value::Registry(s_dom) = &out.bindings["suse"] else {
+            panic!("expected Registry");
+        };
+        assert_eq!(s_dom.provider, "opensuse");
+        assert_eq!(s_dom.release, "tumbleweed");
+        let Value::Registry(v_dom) = &out.bindings["void"] else {
+            panic!("expected Registry");
+        };
+        assert_eq!(v_dom.provider, "void");
+        assert_eq!(v_dom.release, "musl");
+
+        let bad_mix = r#"
+            import fedora from registry.fedora {}
+            import void from registry.void {}
+            let broken = compose [ fedora.jq, void.jq ]
+        "#;
+        let err = check_and_eval(bad_mix).unwrap_err();
+        assert_eq!(err.kind, DiagnosticKind::TypeError);
     }
 }

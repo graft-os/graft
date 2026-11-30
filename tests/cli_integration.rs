@@ -978,3 +978,385 @@ fn cli_mock_http_e2e_lock_verify_offline_install_and_gc() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_mock_http_e2e_fedora_opensuse_and_void() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let make_cpio_entry = |name: &str, mode: u32, ino: u32, data: &[u8]| -> Vec<u8> {
+        let name_bytes = name.as_bytes();
+        let namesize = name_bytes.len() + 1;
+        let hdr = format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            ino,
+            mode,
+            0u32,
+            0u32,
+            1u32,
+            0u32,
+            data.len() as u32,
+            1u32,
+            1u32,
+            0u32,
+            0u32,
+            namesize as u32,
+            0u32
+        );
+        let mut out = hdr.into_bytes();
+        out.extend_from_slice(name_bytes);
+        out.push(0);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    };
+
+    let make_rpm = |bin_name: &str, content: &[u8]| -> Vec<u8> {
+        let mut cpio = Vec::new();
+        cpio.extend(make_cpio_entry("./usr/bin", 0o040755, 1, &[]));
+        cpio.extend(make_cpio_entry(
+            &format!("./usr/bin/{}", bin_name),
+            0o100755,
+            2,
+            content,
+        ));
+        cpio.extend(make_cpio_entry("TRAILER!!!", 0, 0, &[]));
+
+        let mut rpm = vec![0u8; 96];
+        rpm[0..4].copy_from_slice(&[0xed, 0xab, 0xee, 0xdb]);
+        // Signature header (0 entries, 0 bytes)
+        rpm.extend_from_slice(&[0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0]);
+        rpm.extend_from_slice(&0u32.to_be_bytes());
+        rpm.extend_from_slice(&0u32.to_be_bytes());
+        // Main header (0 entries, 0 bytes)
+        rpm.extend_from_slice(&[0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0]);
+        rpm.extend_from_slice(&0u32.to_be_bytes());
+        rpm.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&cpio).unwrap();
+        rpm.extend_from_slice(&gz.finish().unwrap());
+        rpm
+    };
+
+    let make_targz = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            for (path, data) in entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, path, *data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&tar_buf).unwrap();
+        gz.finish().unwrap()
+    };
+
+    let gzip_bytes = |data: &[u8]| -> Vec<u8> {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(data).unwrap();
+        gz.finish().unwrap()
+    };
+
+    let sha256_hex = |data: &[u8]| -> String { hex::encode(Sha256::digest(data)) };
+
+    // 1. Fedora synthetic repo (releases/42/Everything/x86_64/os)
+    let fed_rpm = make_rpm("fed-hello", b"#!/bin/sh\necho fedora\n");
+    let fed_rpm_sha = sha256_hex(&fed_rpm);
+    let fed_primary_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm">
+  <package type="rpm">
+    <name>fed-hello</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1.0.0" rel="1.fc42"/>
+    <checksum type="sha256" pkgid="YES">{sha}</checksum>
+    <summary>Fedora test tool</summary>
+    <size package="{sz}" installed="{sz}"/>
+    <location href="Packages/f/fed-hello-1.0.0-1.fc42.x86_64.rpm"/>
+    <format>
+      <rpm:license>MIT</rpm:license>
+      <rpm:sourcerpm>fed-hello-1.0.0-1.fc42.src.rpm</rpm:sourcerpm>
+    </format>
+  </package>
+</metadata>"#,
+        sha = fed_rpm_sha,
+        sz = fed_rpm.len()
+    );
+    let fed_primary_gz = gzip_bytes(fed_primary_xml.as_bytes());
+    let fed_primary_sha = sha256_hex(&fed_primary_gz);
+    let fed_repomd = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<repomd xmlns="http://linux.duke.edu/metadata/repo">
+  <data type="primary">
+    <checksum type="sha256">{}</checksum>
+    <location href="repodata/primary.xml.gz"/>
+  </data>
+</repomd>"#,
+        fed_primary_sha
+    );
+
+    // 2. openSUSE synthetic repo (tumbleweed/repo/oss)
+    let suse_rpm = make_rpm("suse-tool", b"#!/bin/sh\necho opensuse\n");
+    let suse_rpm_sha = sha256_hex(&suse_rpm);
+    let suse_primary_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm">
+  <package type="rpm">
+    <name>suse-tool</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="2.3.4" rel="1.1"/>
+    <checksum type="sha256" pkgid="YES">{sha}</checksum>
+    <summary>openSUSE test tool</summary>
+    <size package="{sz}" installed="{sz}"/>
+    <location href="x86_64/suse-tool-2.3.4-1.1.x86_64.rpm"/>
+    <format>
+      <rpm:license>Apache-2.0</rpm:license>
+      <rpm:sourcerpm>suse-tool-2.3.4-1.1.src.rpm</rpm:sourcerpm>
+    </format>
+  </package>
+</metadata>"#,
+        sha = suse_rpm_sha,
+        sz = suse_rpm.len()
+    );
+    let suse_primary_gz = gzip_bytes(suse_primary_xml.as_bytes());
+    let suse_primary_sha = sha256_hex(&suse_primary_gz);
+    let suse_repomd = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<repomd xmlns="http://linux.duke.edu/metadata/repo">
+  <data type="primary">
+    <checksum type="sha256">{}</checksum>
+    <location href="repodata/primary.xml.gz"/>
+  </data>
+</repomd>"#,
+        suse_primary_sha
+    );
+
+    // 3. Void Linux synthetic repo (current/x86_64-repodata + .xbps)
+    let void_xbps = make_targz(&[
+        ("props.plist", b"<plist/>"),
+        ("usr/bin/void-tool", b"#!/bin/sh\necho void\n"),
+    ]);
+    let void_xbps_sha = sha256_hex(&void_xbps);
+    let void_plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>void-tool</key>
+  <dict>
+    <key>architecture</key>
+    <string>x86_64</string>
+    <key>filename-sha256</key>
+    <string>{sha}</string>
+    <key>filename-size</key>
+    <integer>{sz}</integer>
+    <key>installed_size</key>
+    <integer>{sz}</integer>
+    <key>license</key>
+    <string>MIT</string>
+    <key>pkgver</key>
+    <string>void-tool-3.1.0_1</string>
+    <key>short_desc</key>
+    <string>Void test tool</string>
+  </dict>
+</dict>
+</plist>"#,
+        sha = void_xbps_sha,
+        sz = void_xbps.len()
+    );
+    let void_repodata = make_targz(&[("index.plist", void_plist.as_bytes())]);
+
+    let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
+    routes.insert(
+        "/releases/42/Everything/x86_64/os/repodata/repomd.xml".into(),
+        fed_repomd.into_bytes(),
+    );
+    routes.insert(
+        "/releases/42/Everything/x86_64/os/repodata/primary.xml.gz".into(),
+        fed_primary_gz,
+    );
+    routes.insert(
+        "/releases/42/Everything/x86_64/os/Packages/f/fed-hello-1.0.0-1.fc42.x86_64.rpm".into(),
+        fed_rpm,
+    );
+    routes.insert(
+        "/tumbleweed/repo/oss/repodata/repomd.xml".into(),
+        suse_repomd.into_bytes(),
+    );
+    routes.insert(
+        "/tumbleweed/repo/oss/repodata/primary.xml.gz".into(),
+        suse_primary_gz,
+    );
+    routes.insert(
+        "/tumbleweed/repo/oss/x86_64/suse-tool-2.3.4-1.1.x86_64.rpm".into(),
+        suse_rpm,
+    );
+    routes.insert("/current/x86_64-repodata".into(), void_repodata);
+    routes.insert("/current/void-tool-3.1.0_1.x86_64.xbps".into(), void_xbps);
+
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("skipping mock-http test (cannot bind loopback: {})", e);
+            return;
+        }
+    };
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let routes = Arc::new(routes);
+    let routes_srv = Arc::clone(&routes);
+
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let routes = Arc::clone(&routes_srv);
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let Ok(mut writer) = stream.try_clone() else {
+                            return;
+                        };
+                        let mut reader = BufReader::new(stream);
+                        loop {
+                            let mut req_line = String::new();
+                            match reader.read_line(&mut req_line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                            let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                            loop {
+                                let mut hdr = String::new();
+                                match reader.read_line(&mut hdr) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                            if let Some(body) = routes.get(&path) {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                    body.len()
+                                );
+                                if writer.write_all(head.as_bytes()).is_err()
+                                    || writer.write_all(body).is_err()
+                                    || writer.flush().is_err()
+                                {
+                                    break;
+                                }
+                            } else {
+                                let head = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                let _ = writer.write_all(head.as_bytes());
+                                let _ = writer.flush();
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let tmp = temp_dir("mock-fedora-suse-void");
+    let store = tmp.join("store");
+    let proj = tmp.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    fs::write(
+        proj.join("graft.graft"),
+        r#"
+import fedora from registry.fedora { release = "42", arch = "x86_64" }
+import suse from registry.opensuse { release = "tumbleweed", arch = "x86_64" }
+import void from registry.void { release = "glibc", arch = "x86_64" }
+
+let default = shell {
+  env = compose [ fedora.fed-hello ],
+  tools = [ isolate suse.suse-tool, isolate void.void-tool ],
+}
+"#,
+    )
+    .unwrap();
+
+    let mirror_url = format!("http://{}", addr);
+    let lock_out = Command::new(graft_bin())
+        .args(["lock", "graft.graft", "-o", "graft.lock"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_FEDORA_MIRROR", &mirror_url)
+        .env("GRAFT_OPENSUSE_MIRROR", &mirror_url)
+        .env("GRAFT_VOID_MIRROR", &mirror_url)
+        .output()
+        .unwrap();
+    assert!(
+        lock_out.status.success(),
+        "graft lock failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&lock_out.stdout),
+        String::from_utf8_lossy(&lock_out.stderr)
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+
+    // Verify all 3 distros locked cleanly and check works 100% offline.
+    let lock_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(proj.join("graft.lock")).unwrap()).unwrap();
+    let envs = lock_json["environments"].as_object().unwrap();
+    assert_eq!(
+        envs.len(),
+        3,
+        "expected fedora + opensuse + void envs: {:?}",
+        envs
+    );
+
+    let check_out = Command::new(graft_bin())
+        .args(["lock", "graft.graft", "--check", "-o", "graft.lock"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        check_out.status.success(),
+        "offline lock --check failed: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    let verify_out = Command::new(graft_bin())
+        .args(["store", "verify"])
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(verify_out.status.success());
+    let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+    assert!(
+        verify_stdout.contains("Corrupted objects : 0")
+            && verify_stdout.contains("Objects checked   : 3"),
+        "{}",
+        verify_stdout
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
