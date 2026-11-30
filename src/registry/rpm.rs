@@ -4,7 +4,7 @@ use crate::lang::types::AbiDomain;
 use crate::registry::{cache_is_fresh, http_get_bytes, PackageMeta, RegistryIndex};
 use flate2::bufread::GzDecoder;
 use ruzstd::StreamingDecoder;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::Path;
@@ -282,12 +282,12 @@ pub fn load_rpm_index(
                             primary.href.trim_start_matches('/')
                         );
 
-                        // Reuse cached primary.xml if its SHA256 already matches repomd.xml.
+                        let verifiable = !primary.checksum.is_empty()
+                            && RepoDigest::from_name(&primary.checksum_type).is_some();
+                        // Reuse cached primary.xml if its digest already matches repomd.xml.
                         let cache_matches = primary_cache.is_file()
-                            && if primary.checksum_type.eq_ignore_ascii_case("sha256")
-                                && !primary.checksum.is_empty()
-                            {
-                                sha256_file_hex(&primary_cache)
+                            && if verifiable {
+                                file_digest_hex(&primary_cache, &primary.checksum_type)
                                     .map(|h| h.eq_ignore_ascii_case(&primary.checksum))
                                     .unwrap_or(false)
                             } else {
@@ -304,16 +304,21 @@ pub fn load_rpm_index(
                                 }
                                 Err(e) => return Err(format!("rpm repo '{}': {}", repo.name, e)),
                             };
-                            if primary.checksum_type.eq_ignore_ascii_case("sha256")
-                                && !primary.checksum.is_empty()
-                            {
-                                let got = hex::encode(Sha256::digest(&buf));
+                            if verifiable {
+                                let got = RepoDigest::from_name(&primary.checksum_type)
+                                    .map(|d| d.hex(&buf))
+                                    .unwrap_or_default();
                                 if !got.eq_ignore_ascii_case(&primary.checksum) {
                                     return Err(format!(
-                                        "SHA256 mismatch for {}: expected {}, got {}",
-                                        primary_url, primary.checksum, got
+                                        "{} mismatch for {}: expected {}, got {}",
+                                        primary.checksum_type, primary_url, primary.checksum, got
                                     ));
                                 }
+                            } else {
+                                eprintln!(
+                                    "  [warn] rpm repo {}: unverifiable primary checksum type '{}'",
+                                    repo.name, primary.checksum_type
+                                );
                             }
                             write_cache_atomic(&primary_cache, &buf)?;
                         }
@@ -363,20 +368,50 @@ fn write_cache_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn sha256_file_hex(path: &Path) -> Result<String, String> {
-    let mut f = fs::File::open(path).map_err(|e| format!("open {}: {}", path.display(), e))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = f
-            .read(&mut buf)
-            .map_err(|e| format!("read {}: {}", path.display(), e))?;
-        if n == 0 {
-            break;
+/// Digest algorithms accepted for `repomd.xml` `<checksum type="...">` entries.
+#[derive(Clone, Copy)]
+enum RepoDigest {
+    Sha256,
+    Sha512,
+}
+
+impl RepoDigest {
+    fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "sha256" => Some(Self::Sha256),
+            "sha512" => Some(Self::Sha512),
+            _ => None,
         }
-        hasher.update(&buf[..n]);
     }
-    Ok(hex::encode(hasher.finalize()))
+
+    fn hex(self, bytes: &[u8]) -> String {
+        match self {
+            Self::Sha256 => hex::encode(Sha256::digest(bytes)),
+            Self::Sha512 => hex::encode(Sha512::digest(bytes)),
+        }
+    }
+}
+
+fn file_digest_hex(path: &Path, kind: &str) -> Result<String, String> {
+    fn stream<D: Digest>(path: &Path, mut hasher: D) -> Result<String, String> {
+        let mut f = fs::File::open(path).map_err(|e| format!("open {}: {}", path.display(), e))?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = f
+                .read(&mut buf)
+                .map_err(|e| format!("read {}: {}", path.display(), e))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hex::encode(hasher.finalize()))
+    }
+    match RepoDigest::from_name(kind) {
+        Some(RepoDigest::Sha256) => stream(path, Sha256::new()),
+        Some(RepoDigest::Sha512) => stream(path, Sha512::new()),
+        None => Err(format!("unsupported checksum type '{}'", kind)),
+    }
 }
 
 fn primary_extension(href: &str) -> &'static str {
@@ -1472,5 +1507,18 @@ mod tests {
             vec!["baz|foo"]
         );
         assert_eq!(translate_rpm_rich_dep("(foo unless bar)"), vec!["foo|bar"]);
+    }
+
+    #[test]
+    fn repo_digest_supports_sha256_and_sha512() {
+        assert_eq!(
+            RepoDigest::from_name("SHA256").unwrap().hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(RepoDigest::from_name("sha512")
+            .unwrap()
+            .hex(b"abc")
+            .starts_with("ddaf35a193617aba"));
+        assert!(RepoDigest::from_name("md5").is_none());
     }
 }

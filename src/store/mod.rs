@@ -1226,6 +1226,13 @@ impl Store {
                     if uid != 0 || gid != 0 {
                         owners.insert(rel_str.clone(), (uid, gid));
                     }
+                    if filesize > 64 * 1024 {
+                        return Err(format!(
+                            "cpio symlink '{}' has an implausible target length {}",
+                            rel_path.display(),
+                            filesize
+                        ));
+                    }
                     let mut link_buf = vec![0u8; filesize as usize];
                     reader
                         .read_exact(&mut link_buf)
@@ -2615,7 +2622,7 @@ fn tree_contains_inode(dir: &Path, inodes: &std::collections::BTreeSet<(u64, u64
     false
 }
 
-/// Decompresses an `ar` member (`*.tar.xz`, `*.tar.zst`, `*.tar.gz`, or plain `*.tar`).
+/// Skips one RPM header structure (signature or main header), optionally 8-byte aligned.
 fn skip_rpm_header<R: Read>(reader: &mut R, align_to_8: bool) -> Result<(), String> {
     let mut intro = [0u8; 16];
     reader
@@ -2679,6 +2686,7 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result
     Ok(true)
 }
 
+/// Decompresses an `ar` member (`*.tar.xz`, `*.tar.zst`, `*.tar.gz`, or plain `*.tar`).
 fn decompress_member(name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     if name.ends_with(".xz") || data.starts_with(b"\xfd7zXZ\x00") {

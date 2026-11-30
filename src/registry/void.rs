@@ -419,7 +419,9 @@ pub fn parse_xbps_index_plist(
                                         cur_pkg.depends.push(norm);
                                     }
                                 }
-                                "provides" | "replaces" => {
+                                // XBPS `replaces` only marks packages this one may supersede on
+                                // install; like xbps itself, it never satisfies a dependency.
+                                "provides" => {
                                     let norm = normalize_xbps_provide(&val);
                                     if !norm.is_empty() && !cur_pkg.provides.contains(&norm) {
                                         cur_pkg.provides.push(norm);
@@ -493,7 +495,7 @@ pub fn normalize_xbps_spec(raw: &str) -> String {
     s.to_string()
 }
 
-/// Normalizes an XBPS `provides` / `replaces` entry (`awk-0_1` -> `awk=0_1`, `awk>=0` -> `awk`).
+/// Normalizes an XBPS `provides` entry (`awk-0_1` -> `awk=0_1`, `awk>=0` -> `awk`).
 fn normalize_xbps_provide(raw: &str) -> String {
     let s = raw.trim();
     if s.is_empty() {
@@ -661,5 +663,28 @@ mod tests {
         let graph = solver::resolve(&idx, &["jq".into()]).expect("void jq resolves");
         let names: Vec<&str> = graph.packages.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["gawk", "glibc", "jq", "oniguruma"]);
+    }
+
+    #[test]
+    fn xbps_replaces_does_not_satisfy_dependencies() {
+        let plist = r#"<plist version="1.0"><dict>
+  <key>newtool</key>
+  <dict>
+    <key>architecture</key><string>x86_64</string>
+    <key>pkgver</key><string>newtool-2.0_1</string>
+    <key>replaces</key><array><string>oldtool&gt;=0</string></array>
+    <key>provides</key><array><string>tool-0_1</string></array>
+  </dict>
+</dict></plist>"#;
+        let domain = AbiDomain {
+            provider: "void".into(),
+            release: "glibc".into(),
+            arch: "x86_64".into(),
+            repos: Default::default(),
+        };
+        let mut idx = RegistryIndex::new(domain);
+        parse_xbps_index_plist(plist, "https://example.org/current", 10, &mut idx).unwrap();
+        let pkg = idx.get_latest("newtool").unwrap();
+        assert_eq!(pkg.provides, vec!["tool=0_1".to_string()]);
     }
 }
