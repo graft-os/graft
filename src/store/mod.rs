@@ -205,6 +205,15 @@ pub struct StoreLock {
 
 impl StoreLock {
     pub fn acquire(lock_path: PathBuf) -> Result<Self, String> {
+        Self::acquire_with_timeout(lock_path, Some(std::time::Duration::from_secs(30)))
+    }
+
+    /// Like [`StoreLock::acquire`], but `timeout = None` waits indefinitely (locks held by dead
+    /// processes are still reclaimed). Used for long-running work such as sandboxed builds.
+    pub fn acquire_with_timeout(
+        lock_path: PathBuf,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Self, String> {
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir lock dir: {}", e))?;
         }
@@ -213,7 +222,7 @@ impl StoreLock {
         fs::write(&tmp_path, format!("{}\n", pid))
             .map_err(|e| format!("failed staging lock {}: {}", tmp_path.display(), e))?;
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
         loop {
             match fs::hard_link(&tmp_path, &lock_path) {
                 Ok(()) => {
@@ -230,7 +239,7 @@ impl StoreLock {
                             continue;
                         }
                     }
-                    if std::time::Instant::now() >= deadline {
+                    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                         let _ = fs::remove_file(&tmp_path);
                         return Err(format!(
                             "timed out waiting for store lock {} (another graft process is active)",
@@ -614,7 +623,7 @@ impl Store {
         let dl_path = self
             .root
             .join("packages")
-            .join(format!(".dl-{}", next_tmp_tag()));
+            .join(format!(".tmp-dl-{}", next_tmp_tag()));
         let _dl_guard = TempFileGuard(dl_path.clone());
 
         let mut last_seen = 0u64;
@@ -835,7 +844,7 @@ impl Store {
         let tmp_tar_path = self
             .root
             .join("packages")
-            .join(format!(".xztar-{}", next_tmp_tag()));
+            .join(format!(".tmp-xztar-{}", next_tmp_tag()));
         let _guard = TempFileGuard(tmp_tar_path.clone());
         {
             let mut out = std::io::BufWriter::new(
@@ -1610,7 +1619,8 @@ impl Store {
         }
         if !dry_run {
             let stale_cutoff = std::time::Duration::from_secs(120);
-            for sub in ["packages", "envs", "builds"] {
+            // `objects/` root holds `.tmp-stream-*` blobs being hashed before their shard is known.
+            for sub in ["packages", "envs", "builds", "objects"] {
                 if let Ok(rd) = fs::read_dir(self.root.join(sub)) {
                     for entry in rd.flatten() {
                         let name = entry.file_name().to_string_lossy().to_string();

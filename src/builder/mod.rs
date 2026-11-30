@@ -116,7 +116,22 @@ impl DagContext {
         };
 
         if is_owner {
+            // If `build_fn` panics, still publish a result so waiters on this slot never hang.
+            struct PublishOnUnwind<'a>(&'a BuildSlot);
+            impl Drop for PublishOnUnwind<'_> {
+                fn drop(&mut self) {
+                    if std::thread::panicking() {
+                        let mut st = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                        if matches!(*st, SlotState::InProgress) {
+                            *st = SlotState::Ready(Err("upstream build panicked".to_string()));
+                        }
+                        self.0.cvar.notify_all();
+                    }
+                }
+            }
+            let guard = PublishOnUnwind(&slot);
             let res = build_fn();
+            drop(guard);
             let mut st = slot.state.lock().unwrap_or_else(|p| p.into_inner());
             *st = SlotState::Ready(res.clone());
             slot.cvar.notify_all();
@@ -585,11 +600,14 @@ fn run_build_with_inputs_opts(
     }
 
     // Acquire a per-input-hash store lock + bounded DAG job permit before executing the sandbox.
-    let _build_lock = StoreLock::acquire(
+    // No timeout: a concurrent process building the same derivation may legitimately take far
+    // longer than the default 30s store-lock deadline (dead holders are still reclaimed).
+    let _build_lock = StoreLock::acquire_with_timeout(
         store
             .root
             .join("builds")
             .join(format!(".{}.lock", input_hash)),
+        None,
     )?;
     if !force_rebuild && ca_marker.exists() && out_dir.exists() {
         let ca_hash = fs::read_to_string(&ca_marker)
@@ -1164,6 +1182,31 @@ mod tests {
         let expected = crate::store::sha256_hex(&data);
         assert_eq!(streamed, expected);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dag_context_waiters_do_not_hang_when_owner_panics() {
+        let ctx = DagContext {
+            slots: Mutex::new(BTreeMap::new()),
+            jobs: JobSemaphore::new(2),
+        };
+        let ctx = &ctx;
+        let started = std::sync::Barrier::new(2);
+        let started = &started;
+        let waiter_res = std::thread::scope(|s| {
+            let owner = s.spawn(move || {
+                let _ = ctx.get_or_run("boom".to_string(), || {
+                    started.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    panic!("simulated build panic");
+                });
+            });
+            started.wait();
+            let waiter = s.spawn(move || ctx.get_or_run("boom".to_string(), || unreachable!()));
+            assert!(owner.join().is_err());
+            waiter.join().unwrap()
+        });
+        assert!(waiter_res.is_err());
     }
 
     #[test]
