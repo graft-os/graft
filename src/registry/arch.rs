@@ -189,22 +189,8 @@ pub fn load_arch_index(
                         eprintln!("  [fetch] {}", db_url);
                         match http_get_bytes(&db_url) {
                             Ok(buf) => {
-                                if let Some(parent) = cache_file.parent() {
-                                    fs::create_dir_all(parent)
-                                        .map_err(|e| format!("mkdir cache dir: {}", e))?;
-                                }
-                                let tid = format!("{:?}", std::thread::current().id())
-                                    .chars()
-                                    .filter(|c| c.is_ascii_alphanumeric())
-                                    .collect::<String>();
-                                let tmp = cache_file.with_extension(format!(
-                                    "tmp-{}-{}",
-                                    std::process::id(),
-                                    tid
-                                ));
-                                if fs::write(&tmp, &buf).is_ok() {
-                                    let _ = fs::rename(&tmp, &cache_file);
-                                }
+                                // Best effort: a failed cache write only costs a re-fetch next time.
+                                let _ = crate::registry::write_cache_atomic(&cache_file, &buf);
                                 buf
                             }
                             Err(e) if repo.optional => {

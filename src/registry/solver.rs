@@ -1,4 +1,4 @@
-use crate::registry::version::Constraint;
+use crate::registry::version::{Constraint, Scheme};
 use crate::registry::{PackageMeta, RegistryIndex};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -161,7 +161,7 @@ pub fn parse_host_graphics_domain(os_release: &str, arch: &str) -> Option<String
         }
         "arch" | "cachyos" => Some(format!("{}:latest:{}", id_str, arch)),
         "fedora" => {
-            let rel = version_id.or(codename).unwrap_or_else(|| "42".into());
+            let rel = version_id.or(codename).unwrap_or_else(|| "44".into());
             Some(format!("fedora:{}:{}", rel, arch))
         }
         "opensuse-tumbleweed" => Some(format!("opensuse:tumbleweed:{}", arch)),
@@ -219,6 +219,7 @@ pub fn explain_dependency_paths(
     graph: &ResolvedGraph,
     target: &str,
     max_paths: usize,
+    scheme: Scheme,
 ) -> Vec<Vec<String>> {
     let selected: BTreeMap<String, PackageMeta> = graph
         .packages
@@ -244,7 +245,7 @@ pub fn explain_dependency_paths(
             if raw.starts_with('!') {
                 continue;
             }
-            let alts = parse_alternatives(raw);
+            let alts = parse_alternatives(raw, scheme);
             if let Some(sat) = find_satisfying_selected(&selected, &alts) {
                 if sat != pkg.name && !deps.contains(&sat) {
                     deps.push(sat);
@@ -322,9 +323,10 @@ pub fn resolve_with_options(
     if index.domain.provider == "nix" {
         return crate::registry::nix::resolve(index, requested);
     }
+    let scheme = index.scheme();
     let mut initial_queue: VecDeque<(String, Vec<Constraint>)> = VecDeque::new();
     for req in requested {
-        let c = Constraint::parse(req);
+        let c = Constraint::parse_with(req, scheme);
         if c.name.is_empty() {
             continue;
         }
@@ -336,6 +338,7 @@ pub fn resolve_with_options(
         constraints: BTreeMap::new(),
         queue: initial_queue,
         roots: Vec::new(),
+        scheme,
     };
     let mut budget = 25_000usize;
     solve_backtrack(index, &mut state, &mut budget)?;
@@ -351,7 +354,7 @@ pub fn resolve_with_options(
             }
         }
         for (req_by, rec_spec) in rec_queue {
-            let alts = parse_alternatives(&rec_spec);
+            let alts = parse_alternatives(&rec_spec, scheme);
             if alts.is_empty() || dep_satisfied(&state.selected, &alts) {
                 continue;
             }
@@ -377,11 +380,12 @@ struct SolverState {
     constraints: BTreeMap<String, Vec<(String, Constraint)>>,
     queue: VecDeque<(String, Vec<Constraint>)>,
     roots: Vec<String>,
+    scheme: Scheme,
 }
 
-fn parse_alternatives(dep: &str) -> Vec<Constraint> {
+fn parse_alternatives(dep: &str, scheme: Scheme) -> Vec<Constraint> {
     dep.split('|')
-        .map(Constraint::parse)
+        .map(|alt| Constraint::parse_with(alt, scheme))
         .filter(|c| !c.name.is_empty())
         .collect()
 }
@@ -473,7 +477,7 @@ fn apply_choice(
     meta: PackageMeta,
     concrete_c: Option<Constraint>,
 ) -> Result<(), String> {
-    if let Some(conflict_msg) = check_conflicts(&state.selected, &meta) {
+    if let Some(conflict_msg) = check_conflicts(&state.selected, &meta, state.scheme) {
         return Err(conflict_msg);
     }
 
@@ -522,7 +526,7 @@ fn apply_choice(
             if dep.starts_with('!') {
                 continue;
             }
-            let alts = parse_alternatives(dep);
+            let alts = parse_alternatives(dep, state.scheme);
             if !alts.is_empty() {
                 state.queue.push_back((pkg_name.clone(), alts));
             }
@@ -581,7 +585,7 @@ fn gather_candidates(
                 }
             }
             for meta in index.get_all_matching(&name, &req_list) {
-                if check_conflicts(selected, meta).is_some() {
+                if check_conflicts(selected, meta, index.scheme()).is_some() {
                     continue;
                 }
                 if seen.insert((meta.name.clone(), meta.version.clone())) {
@@ -620,9 +624,9 @@ fn gather_candidates(
                             .unwrap_or(true)
                     })
                     .collect();
-                matching.sort_by(|a, b| crate::registry::version::compare(&b.version, &a.version));
+                matching.sort_by(|a, b| index.scheme().compare(&b.version, &a.version));
                 for meta in matching {
-                    if check_conflicts(selected, meta).is_some() {
+                    if check_conflicts(selected, meta, index.scheme()).is_some() {
                         continue;
                     }
                     if seen.insert((meta.name.clone(), meta.version.clone())) {
@@ -640,6 +644,7 @@ fn gather_candidates(
 fn check_conflicts(
     selected: &BTreeMap<String, PackageMeta>,
     candidate: &PackageMeta,
+    scheme: Scheme,
 ) -> Option<String> {
     for other in selected.values() {
         if other.name == candidate.name {
@@ -647,7 +652,7 @@ fn check_conflicts(
         }
         // candidate conflicts with other?
         for spec in &candidate.conflicts {
-            let c = Constraint::parse(spec);
+            let c = Constraint::parse_with(spec, scheme);
             if c.name == candidate.name {
                 continue;
             }
@@ -662,7 +667,7 @@ fn check_conflicts(
         }
         // other conflicts with candidate?
         for spec in &other.conflicts {
-            let c = Constraint::parse(spec);
+            let c = Constraint::parse_with(spec, scheme);
             if c.name == other.name {
                 continue;
             }
@@ -718,7 +723,7 @@ fn diagnose_failure(
                     );
                 }
                 for m in matching {
-                    if let Some(msg) = check_conflicts(selected, m) {
+                    if let Some(msg) = check_conflicts(selected, m, index.scheme()) {
                         return format!("{} (in {})", msg, index.domain);
                     }
                 }
@@ -983,12 +988,12 @@ mod tests {
             pkg("libssl", "3.0", &[], &[]),
         ]);
         let g = resolve(&idx, &["app".into()]).unwrap();
-        let paths = explain_dependency_paths(&g, "libssl", 5);
+        let paths = explain_dependency_paths(&g, "libssl", 5, Scheme::Dpkg);
         assert!(
             paths.contains(&vec!["app".into(), "liba".into(), "libssl".into()]),
             "{:?}",
             paths
         );
-        assert!(explain_dependency_paths(&g, "missing-pkg", 5).is_empty());
+        assert!(explain_dependency_paths(&g, "missing-pkg", 5, Scheme::Dpkg).is_empty());
     }
 }

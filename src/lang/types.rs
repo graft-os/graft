@@ -37,8 +37,9 @@ pub struct RepoSource {
     pub suite: String,
     /// apt only: components (`main`, `stable`, ...). Empty means `["main"]`.
     pub components: Vec<String>,
-    /// apt only: absolute path of the OpenPGP key (`.asc` armored or binary `.gpg`) that
-    /// signs this repository's `InRelease`. When set, a bad or missing signature is fatal.
+    /// apt / RPM-MD only: absolute path of the OpenPGP key (`.asc` armored or binary `.gpg`)
+    /// that signs this repository's `InRelease` (apt) or `repodata/repomd.xml.asc` (Fedora,
+    /// openSUSE). When set, a bad or missing signature is fatal.
     pub key: Option<String>,
 }
 
@@ -2457,7 +2458,7 @@ pub fn default_release_for_provider(provider: &str) -> &'static str {
         // CachyOS: the release names the x86-64 microarchitecture level of its optimized repos
         "cachyos" => "v3",
         "alpine" => "3.21",
-        "fedora" => "42",
+        "fedora" => "44",
         "opensuse" => "tumbleweed",
         "void" => "glibc",
         "nix" => "nixos-unstable",

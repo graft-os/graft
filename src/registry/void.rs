@@ -20,6 +20,98 @@ fn default_void_mirror() -> String {
         .unwrap_or_else(|| VOID_MIRROR.to_string())
 }
 
+/// Void Linux's package signing key (RSA-4096, `signature-by: Void Linux`), exactly as every
+/// official `<arch>-repodata` publishes it in `index-meta.plist` (x86_64, musl, aarch64 and
+/// nonfree share it). It is pinned here because the repodata itself is not signed, so a key
+/// read from a mirror would prove nothing. Override with `GRAFT_VOID_PUBKEY` (PEM file).
+const VOID_SIGNING_KEY_PEM: &str = "\
+-----BEGIN PUBLIC KEY-----\n\
+MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAvrSzBZMvgvOCI3AXbOja\n\
+2rKRkJSTM3c/EjTIgCgDXgum93BPCtY8McFVoCU4OiXHGfTmq39BVNpLvLHL9Kk1\n\
+p278SBhXVOtbB2EVmDKnvfIDETldLGze7rZNRJdtuN2mZ/TVrUB9S0yQc+Iuf4hv\n\
+3+D97VIdTJHA7ASr0428ppEGJGwSShY2XJm9D5I0EuGRWc14MEG7dIKJiYiM0nE4\n\
+tYo2/vH4IFTHdnVA3gYiZyDnbuCAR/8ESfUTU13SNCOdbudf3D5Bcy+UiMDJI3Ye\n\
+4MFKBrT9ZhZ+GsXBZY482lqiZi6CL5ptc9IQFf8/eKZa8jatkiVFVgrKeNRjOTxN\n\
+fWSu2nkxGNX+bhXYthiGWmJEY8cCAPyFN+Lv5RetK256gdcb2skmEqefv2zPC+wV\n\
+WBbdH5bD4bZjn0N6Zl81rv5RzDvnvf+vD14aFUbZ8QFqu75PbL4w6mYM4ldM/g0R\n\
+6NXE8Az9Bwx2tDfYeKuutw1EpPm2YvFyTUb1coyAuTGRyAap1UTHvg9lhPIJmhFQ\n\
+J5kCg1qD7A31Wl0Rlne6hgGo0ZZNJ5cJM/v/zSTKJcuFgwo7H0hOGil6Dfo89B4j\n\
+G96ACyPS+DVKPFXRYwj/AkbHpaQ2f1FMAoSpBquDqHh3ukk71KX6j19t0iF8DQLr\n\
+vtFSSdIjDA02lweV9NaQpWsCAwEAAQ==\n\
+-----END PUBLIC KEY-----\n";
+
+/// Verifies an official Void package against its detached `<file>.sig2` (RSA PKCS#1 v1.5 over
+/// the SHA-256 of the `.xbps`, as xbps-install checks it) using the host's `openssl`.
+///
+/// Only packages served from the configured Void mirror are checked; overlay `repos` are
+/// signed with their own keys and stay TLS-only. Without `openssl` this degrades to a warning
+/// unless `GRAFT_REQUIRE_SIGNATURES=1`.
+pub fn verify_package_signature(download_url: &str, pkg_path: &Path) -> Result<(), String> {
+    let mirror = default_void_mirror();
+    if !download_url.starts_with(&format!("{}/", mirror)) {
+        return Ok(());
+    }
+    let openssl = crate::runtime::find_host_binary("openssl");
+    if !(openssl.is_absolute() && openssl.exists()) {
+        let msg = "Void package signatures NOT verified (`openssl` not found on the host); \
+                   packages are checked against repodata SHA-256 over TLS only";
+        if crate::registry::debian::require_signatures() {
+            return Err(format!("{} (GRAFT_REQUIRE_SIGNATURES=1)", msg));
+        }
+        crate::registry::debian::warn_unverified_once("void-openssl", msg);
+        return Ok(());
+    }
+    let sig_url = format!("{}.sig2", download_url);
+    let sig = http_get_bytes(&sig_url)
+        .map_err(|e| format!("missing Void package signature {}: {}", sig_url, e))?;
+    let key_pem = match std::env::var("GRAFT_VOID_PUBKEY") {
+        Ok(path) if !path.trim().is_empty() => fs::read(path.trim())
+            .map_err(|e| format!("failed reading GRAFT_VOID_PUBKEY {}: {}", path.trim(), e))?,
+        _ => VOID_SIGNING_KEY_PEM.as_bytes().to_vec(),
+    };
+    verify_rsa_sha256_signature(&openssl, &key_pem, &sig, pkg_path)
+        .map_err(|e| format!("{} for {}", e, download_url))
+}
+
+/// `openssl dgst -sha256 -verify <key> -signature <sig> <file>`.
+fn verify_rsa_sha256_signature(
+    openssl: &Path,
+    key_pem: &[u8],
+    sig: &[u8],
+    file: &Path,
+) -> Result<(), String> {
+    let tag = format!(
+        "{}-{}",
+        std::process::id(),
+        &crate::store::sha256_hex(sig)[..12]
+    );
+    let key_path = file.with_extension(format!("pubkey-{}.pem", tag));
+    let sig_path = file.with_extension(format!("sig2-{}", tag));
+    let result = (|| {
+        fs::write(&key_path, key_pem)
+            .map_err(|e| format!("write {}: {}", key_path.display(), e))?;
+        fs::write(&sig_path, sig).map_err(|e| format!("write {}: {}", sig_path.display(), e))?;
+        let status = std::process::Command::new(openssl)
+            .args(["dgst", "-sha256", "-verify"])
+            .arg(&key_path)
+            .arg("-signature")
+            .arg(&sig_path)
+            .arg(file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("failed running openssl: {}", e))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("Void package RSA signature verification FAILED".to_string())
+        }
+    })();
+    let _ = fs::remove_file(&key_path);
+    let _ = fs::remove_file(&sig_path);
+    result
+}
+
 /// One XBPS repository to load in priority order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoidRepo {
@@ -148,22 +240,8 @@ pub fn load_void_index(
                         eprintln!("  [fetch] {}", repodata_url);
                         match http_get_bytes(&repodata_url) {
                             Ok(buf) => {
-                                if let Some(parent) = cache_file.parent() {
-                                    fs::create_dir_all(parent)
-                                        .map_err(|e| format!("mkdir cache dir: {}", e))?;
-                                }
-                                let tid = format!("{:?}", std::thread::current().id())
-                                    .chars()
-                                    .filter(|c| c.is_ascii_alphanumeric())
-                                    .collect::<String>();
-                                let tmp = cache_file.with_extension(format!(
-                                    "tmp-{}-{}",
-                                    std::process::id(),
-                                    tid
-                                ));
-                                if fs::write(&tmp, &buf).is_ok() {
-                                    let _ = fs::rename(&tmp, &cache_file);
-                                }
+                                // Best effort: a failed cache write only costs a re-fetch next time.
+                                let _ = crate::registry::write_cache_atomic(&cache_file, &buf);
                                 buf
                             }
                             Err(e) if repo.optional => {
@@ -197,11 +275,25 @@ pub fn load_void_index(
     Ok(index)
 }
 
-/// Decompresses an XBPS `<arch>-repodata` archive (zstd, gzip, xz, or raw tar) and extracts
-/// the UTF-8 contents of `index.plist`.
+/// Streams an XBPS `<arch>-repodata` archive (zstd, gzip, xz, or raw tar) and extracts the
+/// UTF-8 contents of `index.plist` without materializing the decompressed tar.
 pub fn extract_repodata_index_plist(repodata_bytes: &[u8]) -> Result<String, String> {
-    let tar_bytes = decompress_repodata(repodata_bytes)?;
-    let mut archive = Archive::new(Cursor::new(tar_bytes));
+    let data = repodata_bytes;
+    if data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        let dec = StreamingDecoder::new(Cursor::new(data))
+            .map_err(|e| format!("zstd init error in XBPS repodata: {}", e))?;
+        find_index_plist(dec)
+    } else if data.starts_with(&[0x1f, 0x8b]) {
+        find_index_plist(GzDecoder::new(Cursor::new(data)))
+    } else if data.starts_with(b"\xfd7zXZ\x00") {
+        crate::store::with_xz_stream(Cursor::new(data), |pipe| find_index_plist(pipe))
+    } else {
+        find_index_plist(Cursor::new(data))
+    }
+}
+
+fn find_index_plist<R: Read>(reader: R) -> Result<String, String> {
+    let mut archive = Archive::new(reader);
     let entries = archive
         .entries()
         .map_err(|e| format!("tar read error in XBPS repodata: {}", e))?;
@@ -222,30 +314,6 @@ pub fn extract_repodata_index_plist(repodata_bytes: &[u8]) -> Result<String, Str
         }
     }
     Err("index.plist not found inside XBPS repodata archive".to_string())
-}
-
-fn decompress_repodata(data: &[u8]) -> Result<Vec<u8>, String> {
-    if data.len() >= 4 && data[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
-        let mut dec = StreamingDecoder::new(Cursor::new(data))
-            .map_err(|e| format!("zstd init error in XBPS repodata: {}", e))?;
-        let mut out = Vec::new();
-        dec.read_to_end(&mut out)
-            .map_err(|e| format!("zstd decode error in XBPS repodata: {}", e))?;
-        Ok(out)
-    } else if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
-        let mut dec = GzDecoder::new(Cursor::new(data));
-        let mut out = Vec::new();
-        dec.read_to_end(&mut out)
-            .map_err(|e| format!("gzip decode error in XBPS repodata: {}", e))?;
-        Ok(out)
-    } else if data.len() >= 6 && &data[0..6] == b"\xfd7zXZ\x00" {
-        let mut out = Vec::new();
-        lzma_rs::xz_decompress(&mut Cursor::new(data), &mut out)
-            .map_err(|e| format!("xz decode error in XBPS repodata: {}", e))?;
-        Ok(out)
-    } else {
-        Ok(data.to_vec())
-    }
 }
 
 /// Parses an XBPS Apple XML `index.plist` into `index`.
@@ -686,5 +754,116 @@ mod tests {
         parse_xbps_index_plist(plist, "https://example.org/current", 10, &mut idx).unwrap();
         let pkg = idx.get_latest("newtool").unwrap();
         assert_eq!(pkg.provides, vec!["tool=0_1".to_string()]);
+    }
+
+    #[test]
+    fn pinned_void_key_is_a_pem_public_key() {
+        assert!(VOID_SIGNING_KEY_PEM.starts_with("-----BEGIN PUBLIC KEY-----\n"));
+        assert!(VOID_SIGNING_KEY_PEM.ends_with("-----END PUBLIC KEY-----\n"));
+        assert_eq!(
+            crate::store::sha256_hex(VOID_SIGNING_KEY_PEM.as_bytes()),
+            "82245eb3db6b89e2bc93a8a308d2cd06557aaf62c638eab5d9672de0a05612ee"
+        );
+    }
+
+    #[test]
+    fn rsa_sha256_signature_accepts_valid_and_rejects_tampered_packages() {
+        let openssl = crate::runtime::find_host_binary("openssl");
+        if !(openssl.is_absolute() && openssl.exists()) {
+            eprintln!("skipping: openssl not installed");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "graft-void-sig-{}-{}",
+            std::process::id(),
+            &crate::store::sha256_hex(b"void-sig-test")[..8]
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("key.pem");
+        let pubkey = dir.join("pub.pem");
+        let pkg = dir.join("pkg.xbps");
+        let sig = dir.join("pkg.xbps.sig2");
+        fs::write(&pkg, b"void package payload").unwrap();
+        let run = |args: &[&std::ffi::OsStr]| {
+            assert!(std::process::Command::new(&openssl)
+                .args(args)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success());
+        };
+        run(&[
+            "genpkey".as_ref(),
+            "-algorithm".as_ref(),
+            "RSA".as_ref(),
+            "-pkeyopt".as_ref(),
+            "rsa_keygen_bits:2048".as_ref(),
+            "-out".as_ref(),
+            key.as_os_str(),
+        ]);
+        run(&[
+            "pkey".as_ref(),
+            "-in".as_ref(),
+            key.as_os_str(),
+            "-pubout".as_ref(),
+            "-out".as_ref(),
+            pubkey.as_os_str(),
+        ]);
+        run(&[
+            "dgst".as_ref(),
+            "-sha256".as_ref(),
+            "-sign".as_ref(),
+            key.as_os_str(),
+            "-out".as_ref(),
+            sig.as_os_str(),
+            pkg.as_os_str(),
+        ]);
+        let pem = fs::read(&pubkey).unwrap();
+        let sig_bytes = fs::read(&sig).unwrap();
+        verify_rsa_sha256_signature(&openssl, &pem, &sig_bytes, &pkg).expect("valid signature");
+
+        fs::write(&pkg, b"tampered payload").unwrap();
+        assert!(verify_rsa_sha256_signature(&openssl, &pem, &sig_bytes, &pkg).is_err());
+        // The real Void key must not accept a signature made by another key.
+        fs::write(&pkg, b"void package payload").unwrap();
+        assert!(verify_rsa_sha256_signature(
+            &openssl,
+            VOID_SIGNING_KEY_PEM.as_bytes(),
+            &sig_bytes,
+            &pkg
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xz_repodata_streams_index_plist() {
+        let mut tar_buf = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_buf);
+            for (path, body) in [
+                ("index-meta.plist", &b"<plist/>"[..]),
+                ("index.plist", b"<plist>x</plist>"),
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(body.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(&mut h, path, body).unwrap();
+            }
+            b.finish().unwrap();
+        }
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut Cursor::new(&tar_buf), &mut xz).unwrap();
+        assert_eq!(
+            extract_repodata_index_plist(&xz).unwrap(),
+            "<plist>x</plist>"
+        );
+        // Corrupt xz input is an error, not a silently empty index.
+        let mut bad = xz.clone();
+        let mid = bad.len() / 2;
+        bad[mid] ^= 0xff;
+        assert!(extract_repodata_index_plist(&bad).is_err());
     }
 }

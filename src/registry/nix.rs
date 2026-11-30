@@ -235,7 +235,7 @@ pub fn load_nix_index(
         };
         let bytes = http_get_bytes(&src_url)?;
         let text = String::from_utf8_lossy(&bytes).trim().to_string();
-        write_atomic(&cache, text.as_bytes())?;
+        crate::registry::write_cache_atomic(&cache, text.as_bytes())?;
         text
     };
     let eval = eval.trim();
@@ -249,22 +249,6 @@ pub fn load_nix_index(
     index.cache_dir = Some(cache_dir.to_path_buf());
     index.hydra_eval = Some(eval.to_string());
     Ok(index)
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
-    }
-    let tmp = path.with_extension(format!(
-        "tmp-{}-{}",
-        std::process::id(),
-        &sha256_hex(bytes)[..8]
-    ));
-    fs::write(&tmp, bytes).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("commit {}: {}", path.display(), e)
-    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -410,7 +394,7 @@ fn fetch_narinfo(
         ));
     }
     ni.verify(keys)?;
-    write_atomic(&cache_file, text.as_bytes())?;
+    crate::registry::write_cache_atomic(&cache_file, text.as_bytes())?;
     Ok(ni)
 }
 
@@ -471,7 +455,7 @@ fn hydra_lookup(
             attr, system
         ));
     }
-    write_atomic(&cache_file, &bytes)?;
+    crate::registry::write_cache_atomic(&cache_file, &bytes)?;
     Ok(v)
 }
 

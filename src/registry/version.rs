@@ -1,39 +1,189 @@
 //! Package version comparison and dependency constraint matching.
 //!
-//! Implements the dpkg `verrevcmp` algorithm (epoch, upstream version, revision), which is
-//! also a good approximation for Arch (`pkgver-pkgrel`) and Alpine (`ver-rN`) versions.
+//! Each registry family orders versions with its own algorithm ([`Scheme`]):
+//! - [`Scheme::Dpkg`]: the dpkg `verrevcmp` algorithm (epoch, upstream version, revision), also
+//!   a good approximation for Arch (`pkgver-pkgrel`) and Alpine (`ver-rN`) versions.
+//! - [`Scheme::Rpm`]: RPM `epoch:version-release` with `rpmvercmp` (Fedora, openSUSE).
+//! - [`Scheme::Xbps`]: Void Linux `<version>_<revision>`.
 
 use std::cmp::Ordering;
 
-/// Compares two version strings using dpkg semantics.
-pub fn compare(a: &str, b: &str) -> Ordering {
-    let (ea, ua, ra) = split_version(a);
-    let (eb, ub, rb) = split_version(b);
-    ea.cmp(&eb)
-        .then_with(|| verrevcmp(ua, ub))
-        .then_with(|| verrevcmp(ra, rb))
+/// Version ordering / revision syntax of a registry family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scheme {
+    /// `[epoch:]upstream[-revision]` compared with dpkg `verrevcmp`.
+    #[default]
+    Dpkg,
+    /// `[epoch:]version[-release]` compared with `rpmvercmp`.
+    Rpm,
+    /// `[epoch:]version[_revision]` (XBPS), compared with dpkg `verrevcmp`.
+    Xbps,
 }
 
-fn split_version(v: &str) -> (u64, &str, &str) {
-    let v = v.trim();
-    let (epoch, rest) = match v.split_once(':') {
-        Some((e, r)) if !e.is_empty() && e.chars().all(|c| c.is_ascii_digit()) => {
-            (e.parse().unwrap_or(0), r)
+impl Scheme {
+    /// The scheme a registry provider's versions use.
+    pub fn for_provider(provider: &str) -> Self {
+        match provider {
+            "fedora" | "opensuse" => Scheme::Rpm,
+            "void" => Scheme::Xbps,
+            _ => Scheme::Dpkg,
         }
-        _ => (0, v),
-    };
-    match rest.rfind('-') {
-        Some(idx) => (epoch, &rest[..idx], &rest[idx + 1..]),
-        None => {
-            // Void Linux XBPS revision separator (`<version>_<rev>`, e.g. `1.7.1_1`).
-            if let Some(idx) = rest.rfind('_') {
-                let rev = &rest[idx + 1..];
-                if !rev.is_empty() && rev.chars().all(|c| c.is_ascii_digit()) {
-                    return (epoch, &rest[..idx], rev);
-                }
+    }
+
+    /// Compares two full version strings under this scheme.
+    pub fn compare(self, a: &str, b: &str) -> Ordering {
+        let (ea, ua, ra) = self.split(a);
+        let (eb, ub, rb) = self.split(b);
+        let cmp = match self {
+            Scheme::Rpm => rpmvercmp,
+            Scheme::Dpkg | Scheme::Xbps => verrevcmp,
+        };
+        ea.cmp(&eb)
+            .then_with(|| cmp(ua, ub))
+            .then_with(|| cmp(ra, rb))
+    }
+
+    /// Splits `v` into `(epoch, version, revision)`.
+    fn split(self, v: &str) -> (u64, &str, &str) {
+        let v = v.trim();
+        let (epoch, rest) = match v.split_once(':') {
+            Some((e, r)) if !e.is_empty() && e.chars().all(|c| c.is_ascii_digit()) => {
+                (e.parse().unwrap_or(0), r)
             }
-            (epoch, rest, "")
+            _ => (0, v),
+        };
+        match self.revision_index(rest) {
+            Some(idx) => (epoch, &rest[..idx], &rest[idx + 1..]),
+            None => (epoch, rest, ""),
         }
+    }
+
+    /// Byte index of the separator between version and revision, if `v` carries a revision.
+    fn revision_index(self, v: &str) -> Option<usize> {
+        match self {
+            Scheme::Dpkg | Scheme::Rpm => v.rfind('-'),
+            Scheme::Xbps => v.rfind('_').filter(|&i| {
+                let rev = &v[i + 1..];
+                !rev.is_empty() && rev.chars().all(|c| c.is_ascii_digit())
+            }),
+        }
+    }
+
+    fn has_revision(self, v: &str) -> bool {
+        let rest = v.split_once(':').map(|(_, r)| r).unwrap_or(v);
+        self.revision_index(rest).is_some()
+    }
+
+    /// Drops the revision from `v`, keeping a non-zero epoch.
+    fn without_revision(self, v: &str) -> String {
+        let (e, u, _) = self.split(v);
+        if e > 0 {
+            format!("{}:{}", e, u)
+        } else {
+            u.to_string()
+        }
+    }
+}
+
+/// Compares two version strings using dpkg semantics.
+pub fn compare(a: &str, b: &str) -> Ordering {
+    Scheme::Dpkg.compare(a, b)
+}
+
+/// `rpmvercmp` from rpm 4.x: alternating numeric / alphabetic segments, with `~` sorting
+/// before everything (pre-releases) and `^` sorting after the end of a version (snapshots).
+fn rpmvercmp(a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0usize, 0usize);
+    let sep = |c: u8| !c.is_ascii_alphanumeric() && c != b'~' && c != b'^';
+    while i < a.len() || j < b.len() {
+        while i < a.len() && sep(a[i]) {
+            i += 1;
+        }
+        while j < b.len() && sep(b[j]) {
+            j += 1;
+        }
+        let (ac, bc) = (a.get(i).copied(), b.get(j).copied());
+        if ac == Some(b'~') || bc == Some(b'~') {
+            if ac != Some(b'~') {
+                return Ordering::Greater;
+            }
+            if bc != Some(b'~') {
+                return Ordering::Less;
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+        if ac == Some(b'^') || bc == Some(b'^') {
+            if ac.is_none() {
+                return Ordering::Less;
+            }
+            if bc.is_none() {
+                return Ordering::Greater;
+            }
+            if ac != Some(b'^') {
+                return Ordering::Greater;
+            }
+            if bc != Some(b'^') {
+                return Ordering::Less;
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+        if ac.is_none() || bc.is_none() {
+            break;
+        }
+        let numeric = a[i].is_ascii_digit();
+        let class = |c: &u8| {
+            if numeric {
+                c.is_ascii_digit()
+            } else {
+                c.is_ascii_alphabetic()
+            }
+        };
+        let si = i;
+        while i < a.len() && class(&a[i]) {
+            i += 1;
+        }
+        let sj = j;
+        while j < b.len() && class(&b[j]) {
+            j += 1;
+        }
+        let (mut sa, mut sb) = (&a[si..i], &b[sj..j]);
+        if sb.is_empty() {
+            // Segment types differ: numeric beats alphabetic.
+            return if numeric {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
+        }
+        if numeric {
+            while sa.first() == Some(&b'0') {
+                sa = &sa[1..];
+            }
+            while sb.first() == Some(&b'0') {
+                sb = &sb[1..];
+            }
+            match sa.len().cmp(&sb.len()) {
+                Ordering::Equal => {}
+                other => return other,
+            }
+        }
+        match sa.cmp(sb) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    match (i < a.len(), j < b.len()) {
+        (false, false) => Ordering::Equal,
+        (true, _) => Ordering::Greater,
+        (false, true) => Ordering::Less,
     }
 }
 
@@ -98,10 +248,18 @@ pub struct Constraint {
     pub name: String,
     pub op: Option<String>,
     pub version: Option<String>,
+    /// How candidate versions are ordered against `version`.
+    pub scheme: Scheme,
 }
 
 impl Constraint {
+    /// Parses a dependency spec using dpkg version semantics.
     pub fn parse(spec: &str) -> Self {
+        Self::parse_with(spec, Scheme::Dpkg)
+    }
+
+    /// Parses a dependency spec whose versions follow `scheme`.
+    pub fn parse_with(spec: &str, scheme: Scheme) -> Self {
         let spec = spec.trim().trim_start_matches('!');
         let idx = spec.find(['<', '>', '=', '~']);
         match idx {
@@ -109,6 +267,7 @@ impl Constraint {
                 name: spec.to_string(),
                 op: None,
                 version: None,
+                scheme,
             },
             Some(i) => {
                 let name = spec[..i].trim().to_string();
@@ -123,6 +282,7 @@ impl Constraint {
                     name,
                     op: if ver.is_empty() { None } else { Some(op) },
                     version: if ver.is_empty() { None } else { Some(ver) },
+                    scheme,
                 }
             }
         }
@@ -133,27 +293,17 @@ impl Constraint {
         let (Some(op), Some(req)) = (&self.op, &self.version) else {
             return true;
         };
-        // A requirement without a revision (`foo=1.2`, pacman/apk/rpm/xbps style) matches any
-        // revision of that version (`1.2-3` or `1.2_3`), while `foo=1.2-3` / `foo=1.2_3` matches
-        // that exact revision.
-        let req_has_rev = req.contains('-')
-            || req
-                .rfind('_')
-                .map(|i| {
-                    let r = &req[i + 1..];
-                    !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())
-                })
-                .unwrap_or(false);
-        let ord = if !req_has_rev && matches!(op.as_str(), "=" | "==") {
-            let (e, u, _) = split_version(candidate);
-            let cand_no_rev = if e > 0 {
-                format!("{}:{}", e, u)
-            } else {
-                u.to_string()
-            };
-            compare(&cand_no_rev, req)
+        let scheme = self.scheme;
+        // A requirement without a revision (`foo=1.2`, pacman/apk/xbps style) matches any
+        // revision of that version (`1.2-3` / `1.2_3`), while `foo=1.2-3` matches only that
+        // revision. RPM goes further: a release-less requirement ignores the candidate's
+        // release for every operator (`foo <= 1.2` is satisfied by `1.2-3`).
+        let strip_rev = !scheme.has_revision(req)
+            && (scheme == Scheme::Rpm || matches!(op.as_str(), "=" | "=="));
+        let ord = if strip_rev {
+            scheme.compare(&scheme.without_revision(candidate), req)
         } else {
-            compare(candidate, req)
+            scheme.compare(candidate, req)
         };
         match op.as_str() {
             ">=" => ord != Ordering::Less,
@@ -184,11 +334,34 @@ mod tests {
         assert_eq!(compare("1.0a", "1.0"), Ordering::Greater);
         assert_eq!(compare("1.0+b1", "1.0"), Ordering::Greater);
         assert_eq!(compare("9.1.0-r0", "9.1.0-r2"), Ordering::Less);
-        // RPM EVR & Void XBPS `<ver>_<rev>` ordering
-        assert_eq!(compare("1.7.1-2.fc42", "1.7.1-10.fc42"), Ordering::Less);
-        assert_eq!(compare("1.0_1", "1.0.1_1"), Ordering::Less);
-        assert_eq!(compare("1.7.1_2", "1.7.1_10"), Ordering::Less);
-        assert_eq!(compare("0_1", "0"), Ordering::Greater);
+        // dpkg never treats `_` as a revision separator.
+        assert_eq!(compare("1.2_3", "1.2_10"), Ordering::Less);
+    }
+
+    #[test]
+    fn test_rpm_version_ordering() {
+        let c = |a, b| Scheme::Rpm.compare(a, b);
+        assert_eq!(c("1.7.1-2.fc42", "1.7.1-10.fc42"), Ordering::Less);
+        assert_eq!(c("1.0", "1.0"), Ordering::Equal);
+        assert_eq!(c("1.0~rc1", "1.0"), Ordering::Less);
+        assert_eq!(c("1.0^20240101", "1.0"), Ordering::Greater);
+        assert_eq!(c("1.0^20240101", "1.0.1"), Ordering::Less);
+        assert_eq!(c("1.0a", "1.0.1"), Ordering::Less);
+        assert_eq!(c("1.0.010", "1.0.9"), Ordering::Greater);
+        assert_eq!(c("1.0_1", "1.0.1"), Ordering::Equal);
+        assert_eq!(c("2:1.0-1", "1:9.9-1"), Ordering::Greater);
+        assert_eq!(c("5.2-1.fc42", "5.2-1.fc42.1"), Ordering::Less);
+    }
+
+    #[test]
+    fn test_xbps_version_ordering() {
+        let c = |a, b| Scheme::Xbps.compare(a, b);
+        assert_eq!(c("1.0_1", "1.0.1_1"), Ordering::Less);
+        assert_eq!(c("1.7.1_2", "1.7.1_10"), Ordering::Less);
+        assert_eq!(c("0_1", "0"), Ordering::Greater);
+        assert_eq!(Scheme::for_provider("void"), Scheme::Xbps);
+        assert_eq!(Scheme::for_provider("fedora"), Scheme::Rpm);
+        assert_eq!(Scheme::for_provider("arch"), Scheme::Dpkg);
     }
 
     #[test]
@@ -203,11 +376,24 @@ mod tests {
         let c = Constraint::parse("systemd-libs=262.2");
         assert!(c.matches("262.2-1"));
         assert!(!c.matches("262.3-1"));
-        let c = Constraint::parse("jq=1.7.1_1");
+        let c = Constraint::parse_with("jq=1.7.1_1", Scheme::Xbps);
         assert!(c.matches("1.7.1_1"));
         assert!(!c.matches("1.7.1_2"));
-        let c = Constraint::parse("awk>=0");
+        let c = Constraint::parse_with("jq=1.7.1", Scheme::Xbps);
+        assert!(c.matches("1.7.1_2"));
+        let c = Constraint::parse_with("awk>=0", Scheme::Xbps);
         assert!(c.matches("0_1"));
+        // pacman pkgver may contain `_digits`: not a revision under dpkg/pacman rules.
+        let c = Constraint::parse("foo=1.2_3");
+        assert!(c.matches("1.2_3-1"));
+        assert!(!c.matches("1.2_4-1"));
+        // RPM ignores the candidate release when the requirement has none, for every operator.
+        let c = Constraint::parse_with("bash<=5.2", Scheme::Rpm);
+        assert!(c.matches("5.2-3.fc42"));
+        let c = Constraint::parse_with("bash<5.2", Scheme::Rpm);
+        assert!(!c.matches("5.2-3.fc42"));
+        let c = Constraint::parse_with("bash>=5.2-4", Scheme::Rpm);
+        assert!(!c.matches("5.2-3.fc42"));
         let c = Constraint::parse("bar");
         assert!(c.op.is_none());
         assert!(c.matches("anything"));

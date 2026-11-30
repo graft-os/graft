@@ -549,7 +549,7 @@ pub fn run_tree(
         let gpu_pkgs = solver::detect_gpu_abi_packages(resolved.packages.iter().map(|p| &p.name));
 
         if let Some(why_pkg) = why {
-            let paths = solver::explain_dependency_paths(&resolved, why_pkg, 8);
+            let paths = solver::explain_dependency_paths(&resolved, why_pkg, 8, idx.scheme());
             if json {
                 json_envs.push(serde_json::json!({
                     "label": label,

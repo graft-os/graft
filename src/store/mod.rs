@@ -713,6 +713,25 @@ impl Store {
                 meta.name, meta.upstream_checksum, sha256
             ));
         }
+        // RPM-MD repositories may publish SHA-512 package digests instead (128 hex chars).
+        if meta.upstream_checksum.len() == 128
+            && meta
+                .upstream_checksum
+                .chars()
+                .all(|c| c.is_ascii_hexdigit())
+        {
+            let sha512 = sha512_file_hex(&dl_path)?;
+            if !meta.upstream_checksum.eq_ignore_ascii_case(&sha512) {
+                return Err(format!(
+                    "upstream SHA512 mismatch for {}: upstream {}, got {}",
+                    meta.name, meta.upstream_checksum, sha512
+                ));
+            }
+        }
+
+        if meta.download_url.ends_with(".xbps") {
+            crate::registry::void::verify_package_signature(&meta.download_url, &dl_path)?;
+        }
 
         let pkg_dir = self.package_dir(&sha256);
         if !self.package_ready(&sha256) {
@@ -889,51 +908,15 @@ impl Store {
         }
     }
 
-    /// Streams an XZ-compressed tar reader straight into the CAS tar extractor: a scoped thread
-    /// decompresses into a bounded in-memory pipe, so large `.tar.xz` archives (compilers/LLVM)
-    /// are never fully buffered in RAM nor spilled to a temporary tar on disk.
+    /// Streams an XZ-compressed tar reader straight into the CAS tar extractor (see
+    /// [`with_xz_stream`]), so large `.tar.xz` archives (compilers/LLVM) are never fully
+    /// buffered in RAM nor spilled to a temporary tar on disk.
     fn extract_xz_tar_reader<R: BufRead + Send>(
         &self,
-        mut reader: R,
+        reader: R,
         dest_dir: &Path,
     ) -> Result<(), String> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(XZ_PIPE_DEPTH);
-        std::thread::scope(|s| {
-            let decoder = s.spawn(move || {
-                let mut out = std::io::BufWriter::with_capacity(XZ_PIPE_CHUNK, ChannelWriter(tx));
-                lzma_rs::xz_decompress(&mut reader, &mut out)
-                    .map_err(|e| match e {
-                        lzma_rs::error::Error::IoError(io) => io,
-                        other => {
-                            std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string())
-                        }
-                    })
-                    .and_then(|()| out.flush())
-            });
-            let mut pipe = ChannelReader {
-                rx,
-                cur: Vec::new(),
-                pos: 0,
-            };
-            let extracted = self.extract_tar_reader(&mut pipe, dest_dir);
-            if extracted.is_ok() {
-                // Consume trailing padding so the decoder reaches the end of the xz stream and
-                // verifies its block checksums (as a full in-memory decode would have).
-                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-            }
-            // On a tar error, hang up so the decoder stops early with BrokenPipe.
-            drop(pipe);
-            let decoded = decoder
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("xz decoder thread panicked")));
-            match decoded {
-                // BrokenPipe only means we hung up after a tar error, which stands on its own.
-                Ok(()) => extracted,
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => extracted,
-                // A decode failure truncates the pipe; report the root cause, not the tar symptom.
-                Err(e) => Err(format!("xz decode error: {}", e)),
-            }
-        })
+        with_xz_stream(reader, |pipe| self.extract_tar_reader(pipe, dest_dir))
     }
 
     /// Streaming `.deb` (`ar`) extractor that reads `ar` member headers from disk and streams
@@ -1061,7 +1044,7 @@ impl Store {
                 .map_err(|e| format!("rpm zstd payload init error: {}", e))?;
             self.extract_cpio_reader(dec, dest_dir)
         } else if magic.starts_with(b"\xfd7zXZ\x00") {
-            self.extract_xz_cpio_reader(reader, dest_dir)
+            with_xz_stream(reader, |pipe| self.extract_cpio_reader(pipe, dest_dir))
         } else if magic.starts_with(&[0x1f, 0x8b]) {
             let dec = GzDecoder::new(reader);
             self.extract_cpio_reader(dec, dest_dir)
@@ -1074,46 +1057,6 @@ impl Store {
                 preview.join(" ")
             ))
         }
-    }
-
-    /// Streams an XZ-compressed CPIO payload straight into the CAS CPIO extractor via a bounded pipe.
-    fn extract_xz_cpio_reader<R: BufRead + Send>(
-        &self,
-        mut reader: R,
-        dest_dir: &Path,
-    ) -> Result<(), String> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(XZ_PIPE_DEPTH);
-        std::thread::scope(|s| {
-            let decoder = s.spawn(move || {
-                let mut out = std::io::BufWriter::with_capacity(XZ_PIPE_CHUNK, ChannelWriter(tx));
-                lzma_rs::xz_decompress(&mut reader, &mut out)
-                    .map_err(|e| match e {
-                        lzma_rs::error::Error::IoError(io) => io,
-                        other => {
-                            std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string())
-                        }
-                    })
-                    .and_then(|()| out.flush())
-            });
-            let mut pipe = ChannelReader {
-                rx,
-                cur: Vec::new(),
-                pos: 0,
-            };
-            let extracted = self.extract_cpio_reader(&mut pipe, dest_dir);
-            if extracted.is_ok() {
-                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-            }
-            drop(pipe);
-            let decoded = decoder
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("xz decoder thread panicked")));
-            match decoded {
-                Ok(()) => extracted,
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => extracted,
-                Err(e) => Err(format!("rpm xz payload decode error: {}", e)),
-            }
-        })
     }
 
     /// Streaming SVR4 CPIO (`newc` `070701` / `crc` `070702`) extractor into CAS.
@@ -2620,6 +2563,64 @@ fn tree_contains_inode(dir: &Path, inodes: &std::collections::BTreeSet<(u64, u64
         }
     }
     false
+}
+
+/// Decompresses an XZ stream on a scoped thread into a bounded in-memory pipe and hands the
+/// decompressed bytes to `consume` as they arrive, so memory stays at `XZ_PIPE_DEPTH` chunks
+/// whatever the stream size.
+///
+/// A decode failure truncates the pipe, so it is reported in place of `consume`'s (symptom)
+/// error; when `consume` fails first, the decoder is hung up on and stops with BrokenPipe.
+pub(crate) fn with_xz_stream<R, T>(
+    mut reader: R,
+    consume: impl FnOnce(&mut dyn Read) -> Result<T, String>,
+) -> Result<T, String>
+where
+    R: BufRead + Send,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(XZ_PIPE_DEPTH);
+    std::thread::scope(|s| {
+        let decoder = s.spawn(move || {
+            let mut out = std::io::BufWriter::with_capacity(XZ_PIPE_CHUNK, ChannelWriter(tx));
+            lzma_rs::xz_decompress(&mut reader, &mut out)
+                .map_err(|e| match e {
+                    lzma_rs::error::Error::IoError(io) => io,
+                    other => {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string())
+                    }
+                })
+                .and_then(|()| out.flush())
+        });
+        let mut pipe = ChannelReader {
+            rx,
+            cur: Vec::new(),
+            pos: 0,
+        };
+        let consumed = consume(&mut pipe);
+        if consumed.is_ok() {
+            // Drain trailing bytes so the decoder reaches the end of the xz stream and verifies
+            // its block checksums (as a full in-memory decode would have).
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        }
+        drop(pipe);
+        let decoded = decoder
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("xz decoder thread panicked")));
+        match decoded {
+            Ok(()) => consumed,
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => consumed,
+            Err(e) => Err(format!("xz decode error: {}", e)),
+        }
+    })
+}
+
+/// Streams `path` through SHA-512 and returns the lowercase hex digest.
+fn sha512_file_hex(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha512};
+    let mut f = fs::File::open(path).map_err(|e| format!("open {}: {}", path.display(), e))?;
+    let mut hasher = Sha512::new();
+    std::io::copy(&mut f, &mut hasher).map_err(|e| format!("read {}: {}", path.display(), e))?;
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Skips one RPM header structure (signature or main header), optionally 8-byte aligned.

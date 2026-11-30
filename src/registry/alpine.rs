@@ -56,22 +56,8 @@ pub fn load_alpine_index(
                     } else {
                         eprintln!("  [fetch] {}", index_url);
                         let buf = http_get_bytes(&index_url)?;
-                        if let Some(parent) = cache_file.parent() {
-                            fs::create_dir_all(parent)
-                                .map_err(|e| format!("failed creating cache dir: {}", e))?;
-                        }
-                        let tid = format!("{:?}", std::thread::current().id())
-                            .chars()
-                            .filter(|c| c.is_ascii_alphanumeric())
-                            .collect::<String>();
-                        let tmp = cache_file.with_extension(format!(
-                            "tmp-{}-{}",
-                            std::process::id(),
-                            tid
-                        ));
-                        if fs::write(&tmp, &buf).is_ok() {
-                            let _ = fs::rename(&tmp, &cache_file);
-                        }
+                        // Best effort: a failed cache write only costs a re-fetch next time.
+                        let _ = crate::registry::write_cache_atomic(&cache_file, &buf);
                         buf
                     };
                     let text = extract_apkindex_text(&bytes)?;

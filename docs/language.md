@@ -168,7 +168,7 @@ Registries are imported with `import <alias> from registry.<provider> { release,
 | `arch` | `latest` (default), `2025-11-01` (Arch Linux Archive pin) | core/extra/multilib |
 | `cachyos` | `v3` (default), `v4`, `znver4`, `generic` | CachyOS repos layered over Arch's |
 | `alpine` | `3.21` (default), `edge` | |
-| `fedora` | `42` (default), `41`, `43`, `rawhide` | RPM-MD (`Everything` + `updates`) |
+| `fedora` | `44` (default), any release number (`43`, `45`, ...), `rawhide` | RPM-MD (`Everything` + `updates`); end-of-life releases are fetched from the archive mirror |
 | `opensuse` | `tumbleweed` (default), `slowroll`, `15.6`, `16.0` | RPM-MD (`oss` + Leap updates) |
 | `void` | `glibc` (default), `musl` | XBPS (`current` + optional `nonfree`) |
 | `nix` | `nixos-unstable` (default), `nixos-25.05`, `nixpkgs-unstable`, `<channel>@<release>` | see below |
@@ -189,6 +189,9 @@ import arch from registry.arch {
 apt repos take `suite` (a trailing `/` means a flat repository), `components` (default `main`)
 and `key`; with a `key`, the repository's signature must verify (`gpgv` required). pacman
 `url`s are `pacman.conf` server templates; like pacman, earlier repositories shadow later ones.
+RPM repos (`fedora`, `opensuse`) take `url` (with `$releasever` / `$basearch` expanded) and an
+optional `key` that must verify `repodata/repomd.xml.asc`; XBPS repos (`void`) take `url`
+(with `$arch` / `$xbps_arch`).
 
 `registry.nix` fetches prebuilt store paths from cache.nixos.org without Nix: names are nixpkgs
 attributes (`nix.ripgrep`, `nix."python3Packages.requests"`, `nix."jq^man"` for one output),

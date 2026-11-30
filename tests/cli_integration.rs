@@ -1184,15 +1184,16 @@ fn cli_mock_http_e2e_fedora_opensuse_and_void() {
 
     let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
     routes.insert(
-        "/releases/42/Everything/x86_64/os/repodata/repomd.xml".into(),
+        "/archive/releases/42/Everything/x86_64/os/repodata/repomd.xml".into(),
         fed_repomd.into_bytes(),
     );
     routes.insert(
-        "/releases/42/Everything/x86_64/os/repodata/primary.xml.gz".into(),
+        "/archive/releases/42/Everything/x86_64/os/repodata/primary.xml.gz".into(),
         fed_primary_gz,
     );
     routes.insert(
-        "/releases/42/Everything/x86_64/os/Packages/f/fed-hello-1.0.0-1.fc42.x86_64.rpm".into(),
+        "/archive/releases/42/Everything/x86_64/os/Packages/f/fed-hello-1.0.0-1.fc42.x86_64.rpm"
+            .into(),
         fed_rpm,
     );
     routes.insert(
@@ -1208,6 +1209,54 @@ fn cli_mock_http_e2e_fedora_opensuse_and_void() {
         suse_rpm,
     );
     routes.insert("/current/x86_64-repodata".into(), void_repodata);
+    // Sign the .xbps like Void does (`.sig2`: RSA over SHA-256) with a throwaway key.
+    let void_pubkey = tmp_sign_dir().and_then(|dir| {
+        let openssl = which("openssl")?;
+        let key = dir.join("void.key");
+        let pubkey = dir.join("void.pub.pem");
+        let pkg = dir.join("void-tool.xbps");
+        let sig = dir.join("void-tool.xbps.sig2");
+        fs::write(&pkg, &void_xbps).ok()?;
+        let ok = |args: &[&std::ffi::OsStr]| {
+            Command::new(&openssl)
+                .args(args)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        let signed = ok(&[
+            "genpkey".as_ref(),
+            "-algorithm".as_ref(),
+            "RSA".as_ref(),
+            "-pkeyopt".as_ref(),
+            "rsa_keygen_bits:2048".as_ref(),
+            "-out".as_ref(),
+            key.as_os_str(),
+        ]) && ok(&[
+            "pkey".as_ref(),
+            "-in".as_ref(),
+            key.as_os_str(),
+            "-pubout".as_ref(),
+            "-out".as_ref(),
+            pubkey.as_os_str(),
+        ]) && ok(&[
+            "dgst".as_ref(),
+            "-sha256".as_ref(),
+            "-sign".as_ref(),
+            key.as_os_str(),
+            "-out".as_ref(),
+            sig.as_os_str(),
+            pkg.as_os_str(),
+        ]);
+        signed.then(|| (pubkey, fs::read(&sig).unwrap()))
+    });
+    if let Some((_, sig)) = &void_pubkey {
+        routes.insert(
+            "/current/void-tool-3.1.0_1.x86_64.xbps.sig2".into(),
+            sig.clone(),
+        );
+    }
     routes.insert("/current/void-tool-3.1.0_1.x86_64.xbps".into(), void_xbps);
 
     let listener = match TcpListener::bind("127.0.0.1:0") {
@@ -1300,20 +1349,46 @@ let default = shell {
     .unwrap();
 
     let mirror_url = format!("http://{}", addr);
-    let lock_out = Command::new(graft_bin())
+    let mut lock_cmd = Command::new(graft_bin());
+    lock_cmd
         .args(["lock", "graft.graft", "-o", "graft.lock"])
         .current_dir(&proj)
         .env("GRAFT_STORE", &store)
+        // Fedora 42 only exists on the archive mirror: exercises the end-of-life fallback.
         .env("GRAFT_FEDORA_MIRROR", &mirror_url)
+        .env(
+            "GRAFT_FEDORA_ARCHIVE_MIRROR",
+            format!("{}/archive", mirror_url),
+        )
         .env("GRAFT_OPENSUSE_MIRROR", &mirror_url)
-        .env("GRAFT_VOID_MIRROR", &mirror_url)
-        .output()
-        .unwrap();
+        .env("GRAFT_VOID_MIRROR", &mirror_url);
+    match &void_pubkey {
+        Some((pubkey, _)) => {
+            lock_cmd.env("GRAFT_VOID_PUBKEY", pubkey);
+        }
+        // Without openssl, graft degrades Void signature checks to a warning.
+        None => eprintln!("openssl unavailable: Void signature path not exercised"),
+    }
+    let lock_out = lock_cmd.output().unwrap();
+    let lock_stderr = String::from_utf8_lossy(&lock_out.stderr);
     assert!(
         lock_out.status.success(),
         "graft lock failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&lock_out.stdout),
-        String::from_utf8_lossy(&lock_out.stderr)
+        lock_stderr
+    );
+    // A failed signature aborts `graft lock`, so success means the .sig2 verified.
+    if void_pubkey.is_some() {
+        assert!(
+            !lock_stderr.contains("Void package signatures NOT verified"),
+            "{}",
+            lock_stderr
+        );
+    }
+    assert!(
+        lock_stderr.contains("/archive/releases/42/"),
+        "expected the Fedora archive fallback to be used:\n{}",
+        lock_stderr
     );
 
     stop.store(true, Ordering::Relaxed);
@@ -1359,4 +1434,20 @@ let default = shell {
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Absolute path of `bin` on `PATH`, if installed.
+fn which(bin: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|d| d.join(bin))
+            .find(|p| p.is_file())
+    })
+}
+
+/// A fresh scratch directory for signing fixtures.
+fn tmp_sign_dir() -> Option<PathBuf> {
+    let dir = temp_dir("mock-void-signing");
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir)
 }

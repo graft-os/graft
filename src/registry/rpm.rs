@@ -1,35 +1,44 @@
 //! RPM-MD (`repomd.xml` + `primary.xml.{zst,gz,xz}`) registry provider for **Fedora** and **openSUSE**.
 
 use crate::lang::types::AbiDomain;
-use crate::registry::{cache_is_fresh, http_get_bytes, PackageMeta, RegistryIndex};
+use crate::registry::debian::{
+    require_signatures, verify_release_signature, warn_unverified_once, SignaturePolicy,
+};
+use crate::registry::{
+    cache_is_fresh, http_get_bytes, write_cache_atomic, PackageMeta, RegistryIndex,
+};
 use flate2::bufread::GzDecoder;
 use ruzstd::StreamingDecoder;
 use sha2::{Digest, Sha256, Sha512};
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const FEDORA_MIRROR: &str = "https://dl.fedoraproject.org/pub/fedora/linux";
+/// End-of-life Fedora releases move here (frozen, so cached indices never expire).
+const FEDORA_ARCHIVE_MIRROR: &str = "https://archives.fedoraproject.org/pub/archive/fedora/linux";
 const OPENSUSE_MIRROR: &str = "https://download.opensuse.org";
 
-fn default_fedora_mirror() -> String {
-    std::env::var("GRAFT_FEDORA_MIRROR")
+fn env_mirror(var: &str, default: &str) -> String {
+    std::env::var(var)
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| FEDORA_MIRROR.to_string())
+        .unwrap_or_else(|| default.to_string())
 }
 
-fn default_opensuse_mirror() -> String {
-    std::env::var("GRAFT_OPENSUSE_MIRROR")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| OPENSUSE_MIRROR.to_string())
+/// How a repository's `repomd.xml` is authenticated.
+#[derive(Clone)]
+pub enum RpmSignature {
+    /// Detached OpenPGP `repodata/repomd.xml.asc`, checked with `gpgv` under this policy.
+    Detached(SignaturePolicy),
+    /// The distribution does not sign its repository metadata (Fedora signs packages only),
+    /// so integrity of the index relies on TLS.
+    UpstreamUnsigned { distro: &'static str },
 }
 
 /// One RPM-MD repository to fetch and merge into the `RegistryIndex`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct RpmRepo {
     pub name: String,
     /// Base URL containing `repodata/repomd.xml` and the package `<location href="..."/>` paths.
@@ -39,6 +48,10 @@ pub struct RpmRepo {
     pub priority: u32,
     pub optional: bool,
     pub immutable: bool,
+    pub signature: RpmSignature,
+    /// Where the same repository lives once it disappears from `base_url` (HTTP 404), such as
+    /// an end-of-life Fedora release moved to the archive mirror.
+    pub fallback: Option<Box<RpmRepo>>,
 }
 
 /// Expands DNF/Zypper-style `$arch` / `$basearch` / `$releasever` variables in user repo URLs.
@@ -60,6 +73,15 @@ pub fn rpm_repo_plan(domain: &AbiDomain) -> Result<Vec<RpmRepo>, String> {
     // User overlay `repos` get highest provider priority.
     for r in domain.repos.iter() {
         let url_tag = &crate::store::sha256_hex(r.url.as_bytes())[..12];
+        let policy = match &r.key {
+            Some(k) => SignaturePolicy::Required {
+                key: PathBuf::from(k),
+                repo: r.name.clone(),
+            },
+            None => SignaturePolicy::Unsigned {
+                repo: r.name.clone(),
+            },
+        };
         plan.push(RpmRepo {
             name: r.name.clone(),
             base_url: expand_rpm_repo_url(&r.url, release, arch),
@@ -67,58 +89,106 @@ pub fn rpm_repo_plan(domain: &AbiDomain) -> Result<Vec<RpmRepo>, String> {
             priority: 20,
             optional: false,
             immutable: false,
+            signature: RpmSignature::Detached(policy),
+            fallback: None,
         });
     }
 
+    let repo = |name: String,
+                base_url: String,
+                cache_file_tag: String,
+                priority: u32,
+                optional: bool,
+                immutable: bool,
+                signature: &RpmSignature| RpmRepo {
+        name,
+        base_url,
+        cache_file_tag,
+        priority,
+        optional,
+        immutable,
+        signature: signature.clone(),
+        fallback: None,
+    };
+
     match domain.provider.as_str() {
         "fedora" => {
-            let mirror = default_fedora_mirror();
+            let mirror = env_mirror("GRAFT_FEDORA_MIRROR", FEDORA_MIRROR);
+            let archive = env_mirror("GRAFT_FEDORA_ARCHIVE_MIRROR", FEDORA_ARCHIVE_MIRROR);
+            let sig = RpmSignature::UpstreamUnsigned { distro: "Fedora" };
             if release.eq_ignore_ascii_case("rawhide") {
-                plan.push(RpmRepo {
-                    name: "rawhide".to_string(),
-                    base_url: format!("{}/development/rawhide/Everything/{}/os", mirror, arch),
-                    cache_file_tag: format!("fedora-rawhide-{}", arch),
-                    priority: 10,
-                    optional: false,
-                    immutable: false,
-                });
+                plan.push(repo(
+                    "rawhide".to_string(),
+                    format!("{}/development/rawhide/Everything/{}/os", mirror, arch),
+                    format!("fedora-rawhide-{}", arch),
+                    10,
+                    false,
+                    false,
+                    &sig,
+                ));
             } else {
-                // Stable Fedora release: base Everything + updates
-                plan.push(RpmRepo {
-                    name: format!("fedora-{}-updates", release),
-                    base_url: format!("{}/updates/{}/Everything/{}", mirror, release, arch),
-                    cache_file_tag: format!("fedora-{}-updates-{}", release, arch),
-                    priority: 12,
-                    optional: true,
-                    immutable: false,
-                });
-                plan.push(RpmRepo {
-                    name: format!("fedora-{}", release),
-                    base_url: format!("{}/releases/{}/Everything/{}/os", mirror, release, arch),
-                    cache_file_tag: format!("fedora-{}-release-{}", release, arch),
-                    priority: 10,
-                    optional: false,
-                    immutable: true,
-                });
+                // Stable Fedora release: base Everything + updates, each falling back to the
+                // archive mirror once the release reaches end of life.
+                for (kind, path, priority, optional, immutable) in [
+                    (
+                        "updates",
+                        format!("updates/{}/Everything/{}", release, arch),
+                        12,
+                        true,
+                        false,
+                    ),
+                    (
+                        "release",
+                        format!("releases/{}/Everything/{}/os", release, arch),
+                        10,
+                        false,
+                        true,
+                    ),
+                ] {
+                    let name = if kind == "updates" {
+                        format!("fedora-{}-updates", release)
+                    } else {
+                        format!("fedora-{}", release)
+                    };
+                    let mut main = repo(
+                        name.clone(),
+                        format!("{}/{}", mirror, path),
+                        format!("fedora-{}-{}-{}", release, kind, arch),
+                        priority,
+                        optional,
+                        immutable,
+                        &sig,
+                    );
+                    main.fallback = Some(Box::new(repo(
+                        format!("{} (archive)", name),
+                        format!("{}/{}", archive, path),
+                        format!("fedora-{}-{}-archive-{}", release, kind, arch),
+                        priority,
+                        optional,
+                        true,
+                        &sig,
+                    )));
+                    plan.push(main);
+                }
             }
         }
         "opensuse" => {
-            let mirror = default_opensuse_mirror();
+            let mirror = env_mirror("GRAFT_OPENSUSE_MIRROR", OPENSUSE_MIRROR);
+            let sig = RpmSignature::Detached(SignaturePolicy::Archive {
+                keyring: std::env::var("GRAFT_OPENSUSE_KEYRING")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from),
+                keyring_hint: "GRAFT_OPENSUSE_KEYRING",
+            });
             let rel_lower = release.to_ascii_lowercase();
             let leap_ver = rel_lower
                 .strip_prefix("leap-")
                 .or_else(|| rel_lower.strip_prefix("leap:"))
                 .or_else(|| {
-                    if rel_lower
-                        .chars()
-                        .next()
-                        .map(|c| c.is_ascii_digit())
-                        .unwrap_or(false)
-                    {
-                        Some(rel_lower.as_str())
-                    } else {
-                        None
-                    }
+                    rel_lower
+                        .starts_with(|c: char| c.is_ascii_digit())
+                        .then_some(rel_lower.as_str())
                 });
 
             if rel_lower == "tumbleweed" || rel_lower == "latest" {
@@ -127,14 +197,15 @@ pub fn rpm_repo_plan(domain: &AbiDomain) -> Result<Vec<RpmRepo>, String> {
                 } else {
                     format!("{}/ports/{}/tumbleweed/repo/oss", mirror, arch)
                 };
-                plan.push(RpmRepo {
-                    name: "opensuse-tumbleweed-oss".to_string(),
+                plan.push(repo(
+                    "opensuse-tumbleweed-oss".to_string(),
                     base_url,
-                    cache_file_tag: format!("opensuse-tumbleweed-oss-{}", arch),
-                    priority: 10,
-                    optional: false,
-                    immutable: false,
-                });
+                    format!("opensuse-tumbleweed-oss-{}", arch),
+                    10,
+                    false,
+                    false,
+                    &sig,
+                ));
             } else if rel_lower == "slowroll" {
                 let (oss_url, upd_url) = if arch == "x86_64" {
                     (
@@ -147,61 +218,64 @@ pub fn rpm_repo_plan(domain: &AbiDomain) -> Result<Vec<RpmRepo>, String> {
                         format!("{}/ports/{}/update/slowroll/repo/oss", mirror, arch),
                     )
                 };
-                plan.push(RpmRepo {
-                    name: "opensuse-slowroll-update".to_string(),
-                    base_url: upd_url,
-                    cache_file_tag: format!("opensuse-slowroll-update-{}", arch),
-                    priority: 12,
-                    optional: true,
-                    immutable: false,
-                });
-                plan.push(RpmRepo {
-                    name: "opensuse-slowroll-oss".to_string(),
-                    base_url: oss_url,
-                    cache_file_tag: format!("opensuse-slowroll-oss-{}", arch),
-                    priority: 10,
-                    optional: false,
-                    immutable: false,
-                });
+                plan.push(repo(
+                    "opensuse-slowroll-update".to_string(),
+                    upd_url,
+                    format!("opensuse-slowroll-update-{}", arch),
+                    12,
+                    true,
+                    false,
+                    &sig,
+                ));
+                plan.push(repo(
+                    "opensuse-slowroll-oss".to_string(),
+                    oss_url,
+                    format!("opensuse-slowroll-oss-{}", arch),
+                    10,
+                    false,
+                    false,
+                    &sig,
+                ));
             } else if let Some(ver) = leap_ver {
                 let safe_ver = ver.replace(['/', ':'], "_");
-                plan.push(RpmRepo {
-                    name: format!("opensuse-leap-{}-update-oss", ver),
-                    base_url: format!("{}/update/leap/{}/oss", mirror, ver),
-                    cache_file_tag: format!("opensuse-leap-{}-update-oss-{}", safe_ver, arch),
-                    priority: 12,
-                    optional: true,
-                    immutable: false,
-                });
+                plan.push(repo(
+                    format!("opensuse-leap-{}-update-oss", ver),
+                    format!("{}/update/leap/{}/oss", mirror, ver),
+                    format!("opensuse-leap-{}-update-oss-{}", safe_ver, arch),
+                    12,
+                    true,
+                    false,
+                    &sig,
+                ));
                 if ver.starts_with("15.") {
-                    plan.push(RpmRepo {
-                        name: format!("opensuse-leap-{}-update-sle", ver),
-                        base_url: format!("{}/update/leap/{}/sle", mirror, ver),
-                        cache_file_tag: format!("opensuse-leap-{}-update-sle-{}", safe_ver, arch),
-                        priority: 12,
-                        optional: true,
-                        immutable: false,
-                    });
-                    plan.push(RpmRepo {
-                        name: format!("opensuse-leap-{}-update-backports", ver),
-                        base_url: format!("{}/update/leap/{}/backports", mirror, ver),
-                        cache_file_tag: format!(
-                            "opensuse-leap-{}-update-backports-{}",
-                            safe_ver, arch
-                        ),
-                        priority: 11,
-                        optional: true,
-                        immutable: false,
-                    });
+                    plan.push(repo(
+                        format!("opensuse-leap-{}-update-sle", ver),
+                        format!("{}/update/leap/{}/sle", mirror, ver),
+                        format!("opensuse-leap-{}-update-sle-{}", safe_ver, arch),
+                        12,
+                        true,
+                        false,
+                        &sig,
+                    ));
+                    plan.push(repo(
+                        format!("opensuse-leap-{}-update-backports", ver),
+                        format!("{}/update/leap/{}/backports", mirror, ver),
+                        format!("opensuse-leap-{}-update-backports-{}", safe_ver, arch),
+                        11,
+                        true,
+                        false,
+                        &sig,
+                    ));
                 }
-                plan.push(RpmRepo {
-                    name: format!("opensuse-leap-{}-oss", ver),
-                    base_url: format!("{}/distribution/leap/{}/repo/oss", mirror, ver),
-                    cache_file_tag: format!("opensuse-leap-{}-oss-{}", safe_ver, arch),
-                    priority: 10,
-                    optional: false,
-                    immutable: true,
-                });
+                plan.push(repo(
+                    format!("opensuse-leap-{}-oss", ver),
+                    format!("{}/distribution/leap/{}/repo/oss", mirror, ver),
+                    format!("opensuse-leap-{}-oss-{}", safe_ver, arch),
+                    10,
+                    false,
+                    true,
+                    &sig,
+                ));
             } else {
                 return Err(format!(
                     "unknown openSUSE release '{}' (use \"tumbleweed\", \"slowroll\", or a Leap version like \"15.6\" / \"16.0\")",
@@ -233,102 +307,11 @@ pub fn load_rpm_index(
     let plan = rpm_repo_plan(domain)?;
     let mut index = RegistryIndex::new(domain.clone());
 
-    let fetched: Vec<Option<(RpmRepo, std::path::PathBuf)>> = std::thread::scope(|s| {
+    let fetched: Vec<Option<(RpmRepo, PathBuf)>> = std::thread::scope(|s| {
         let handles: Vec<_> = plan
             .iter()
-            .map(|repo| {
-                s.spawn(
-                    move || -> Result<Option<(RpmRepo, std::path::PathBuf)>, String> {
-                        let indices_dir = cache_dir.join("indices");
-                        let repomd_cache =
-                            indices_dir.join(format!("{}-repomd.xml", repo.cache_file_tag));
-                        let repomd_url = format!("{}/repodata/repomd.xml", repo.base_url);
-
-                        let repomd_bytes = if cache_is_fresh(&repomd_cache, repo.immutable, refresh)
-                        {
-                            fs::read(&repomd_cache).map_err(|e| {
-                                format!("failed reading cached {}: {}", repomd_cache.display(), e)
-                            })?
-                        } else {
-                            eprintln!("  [fetch] {}", repomd_url);
-                            match http_get_bytes(&repomd_url) {
-                                Ok(buf) => {
-                                    write_cache_atomic(&repomd_cache, &buf)?;
-                                    buf
-                                }
-                                Err(e) if repo.optional => {
-                                    eprintln!("  [skip] optional rpm repo {} ({})", repo.name, e);
-                                    return Ok(None);
-                                }
-                                Err(e) => return Err(format!("rpm repo '{}': {}", repo.name, e)),
-                            }
-                        };
-
-                        let repomd_text = String::from_utf8(repomd_bytes)
-                            .map_err(|_| format!("invalid UTF-8 in {}", repomd_url))?;
-                        let primary = parse_repomd_primary(&repomd_text).ok_or_else(|| {
-                            format!(
-                                "repomd.xml for '{}' has no <data type=\"primary\"> entry",
-                                repo.name
-                            )
-                        })?;
-
-                        let ext = primary_extension(&primary.href);
-                        let primary_cache =
-                            indices_dir.join(format!("{}-primary{}", repo.cache_file_tag, ext));
-                        let primary_url = format!(
-                            "{}/{}",
-                            repo.base_url.trim_end_matches('/'),
-                            primary.href.trim_start_matches('/')
-                        );
-
-                        let verifiable = !primary.checksum.is_empty()
-                            && RepoDigest::from_name(&primary.checksum_type).is_some();
-                        // Reuse cached primary.xml if its digest already matches repomd.xml.
-                        let cache_matches = primary_cache.is_file()
-                            && if verifiable {
-                                file_digest_hex(&primary_cache, &primary.checksum_type)
-                                    .map(|h| h.eq_ignore_ascii_case(&primary.checksum))
-                                    .unwrap_or(false)
-                            } else {
-                                cache_is_fresh(&primary_cache, repo.immutable, refresh)
-                            };
-
-                        if !cache_matches {
-                            eprintln!("  [fetch] {}", primary_url);
-                            let buf = match http_get_bytes(&primary_url) {
-                                Ok(b) => b,
-                                Err(e) if repo.optional => {
-                                    eprintln!("  [skip] optional rpm repo {} ({})", repo.name, e);
-                                    return Ok(None);
-                                }
-                                Err(e) => return Err(format!("rpm repo '{}': {}", repo.name, e)),
-                            };
-                            if verifiable {
-                                let got = RepoDigest::from_name(&primary.checksum_type)
-                                    .map(|d| d.hex(&buf))
-                                    .unwrap_or_default();
-                                if !got.eq_ignore_ascii_case(&primary.checksum) {
-                                    return Err(format!(
-                                        "{} mismatch for {}: expected {}, got {}",
-                                        primary.checksum_type, primary_url, primary.checksum, got
-                                    ));
-                                }
-                            } else {
-                                eprintln!(
-                                    "  [warn] rpm repo {}: unverifiable primary checksum type '{}'",
-                                    repo.name, primary.checksum_type
-                                );
-                            }
-                            write_cache_atomic(&primary_cache, &buf)?;
-                        }
-
-                        Ok(Some((repo.clone(), primary_cache)))
-                    },
-                )
-            })
+            .map(|repo| s.spawn(move || fetch_rpm_repo(repo, cache_dir, refresh)))
             .collect();
-
         let mut out = Vec::with_capacity(handles.len());
         for h in handles {
             out.push(
@@ -352,20 +335,151 @@ pub fn load_rpm_index(
     Ok(index)
 }
 
-fn write_cache_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir cache dir: {}", e))?;
+fn repomd_cache_path(cache_dir: &Path, repo: &RpmRepo) -> PathBuf {
+    cache_dir
+        .join("indices")
+        .join(format!("{}-repomd.xml", repo.cache_file_tag))
+}
+
+/// Fetches (or reuses from cache) one repository's verified `repomd.xml` and `primary.xml.*`.
+/// Returns the repository actually used (the fallback when the main location is gone) and the
+/// cached primary file, or `None` when an optional repository is unavailable.
+fn fetch_rpm_repo(
+    repo: &RpmRepo,
+    cache_dir: &Path,
+    refresh: bool,
+) -> Result<Option<(RpmRepo, PathBuf)>, String> {
+    // A previously used fallback (an archived release) is frozen: keep using it.
+    if let Some(fb) = &repo.fallback {
+        if !refresh && repomd_cache_path(cache_dir, fb).is_file() {
+            return fetch_rpm_repo(fb, cache_dir, refresh);
+        }
     }
-    let tid = format!("{:?}", std::thread::current().id())
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>();
-    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), tid));
-    fs::write(&tmp, bytes).map_err(|e| format!("write cache {}: {}", tmp.display(), e))?;
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(&tmp);
+
+    let indices_dir = cache_dir.join("indices");
+    let repomd_cache = repomd_cache_path(cache_dir, repo);
+    let repomd_url = format!("{}/repodata/repomd.xml", repo.base_url);
+
+    let repomd_bytes = if cache_is_fresh(&repomd_cache, repo.immutable, refresh) {
+        fs::read(&repomd_cache)
+            .map_err(|e| format!("failed reading cached {}: {}", repomd_cache.display(), e))?
+    } else {
+        eprintln!("  [fetch] {}", repomd_url);
+        match http_get_bytes(&repomd_url) {
+            Ok(buf) => {
+                verify_repomd_signature(repo, &buf, &repomd_cache)?;
+                write_cache_atomic(&repomd_cache, &buf)?;
+                buf
+            }
+            Err(e) if e.starts_with("HTTP 404") && repo.fallback.is_some() => {
+                let fb = repo.fallback.as_deref().expect("checked above");
+                eprintln!(
+                    "  [info] {} is gone from {} (end of life?); trying {}",
+                    repo.name, repo.base_url, fb.base_url
+                );
+                return fetch_rpm_repo(fb, cache_dir, refresh);
+            }
+            Err(e) if repo.optional => {
+                eprintln!("  [skip] optional rpm repo {} ({})", repo.name, e);
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("rpm repo '{}': {}", repo.name, e)),
+        }
+    };
+
+    let repomd_text =
+        String::from_utf8(repomd_bytes).map_err(|_| format!("invalid UTF-8 in {}", repomd_url))?;
+    let primary = parse_repomd_primary(&repomd_text).ok_or_else(|| {
+        format!(
+            "repomd.xml for '{}' has no <data type=\"primary\"> entry",
+            repo.name
+        )
+    })?;
+
+    let ext = primary_extension(&primary.href);
+    let primary_cache = indices_dir.join(format!("{}-primary{}", repo.cache_file_tag, ext));
+    let primary_url = format!(
+        "{}/{}",
+        repo.base_url.trim_end_matches('/'),
+        primary.href.trim_start_matches('/')
+    );
+
+    let digest =
+        RepoDigest::from_name(&primary.checksum_type).filter(|_| !primary.checksum.is_empty());
+    // Reuse cached primary.xml if its digest already matches repomd.xml.
+    let cache_matches = primary_cache.is_file()
+        && match digest {
+            Some(d) => d
+                .file_hex(&primary_cache)
+                .map(|h| h.eq_ignore_ascii_case(&primary.checksum))
+                .unwrap_or(false),
+            None => cache_is_fresh(&primary_cache, repo.immutable, refresh),
+        };
+
+    if !cache_matches {
+        eprintln!("  [fetch] {}", primary_url);
+        let buf = match http_get_bytes(&primary_url) {
+            Ok(b) => b,
+            Err(e) if repo.optional => {
+                eprintln!("  [skip] optional rpm repo {} ({})", repo.name, e);
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("rpm repo '{}': {}", repo.name, e)),
+        };
+        match digest {
+            Some(d) => {
+                let got = d.hex(&buf);
+                if !got.eq_ignore_ascii_case(&primary.checksum) {
+                    return Err(format!(
+                        "{} mismatch for {}: expected {}, got {}",
+                        primary.checksum_type, primary_url, primary.checksum, got
+                    ));
+                }
+            }
+            None => eprintln!(
+                "  [warn] rpm repo {}: unverifiable primary checksum type '{}'",
+                repo.name, primary.checksum_type
+            ),
+        }
+        write_cache_atomic(&primary_cache, &buf)?;
     }
-    Ok(())
+
+    Ok(Some((repo.clone(), primary_cache)))
+}
+
+/// Authenticates a freshly downloaded `repomd.xml` (its digests then authenticate everything
+/// else: `primary.xml` and, through it, every package's checksum).
+fn verify_repomd_signature(repo: &RpmRepo, repomd: &[u8], cache_path: &Path) -> Result<(), String> {
+    match &repo.signature {
+        RpmSignature::UpstreamUnsigned { distro } => {
+            let msg = format!(
+                "{} does not sign repomd.xml (only packages): the {} index is trusted on TLS only",
+                distro, repo.name
+            );
+            if require_signatures() {
+                return Err(format!("{} (GRAFT_REQUIRE_SIGNATURES=1)", msg));
+            }
+            warn_unverified_once(distro, &msg);
+            Ok(())
+        }
+        RpmSignature::Detached(policy) => {
+            let asc_url = format!("{}/repodata/repomd.xml.asc", repo.base_url);
+            match http_get_bytes(&asc_url) {
+                Ok(sig) => verify_release_signature("rpm", &sig, Some(repomd), cache_path, policy),
+                Err(e) => {
+                    if matches!(policy, SignaturePolicy::Required { .. }) {
+                        return Err(format!(
+                            "rpm repo '{}' sets `key` but publishes no repomd.xml.asc ({})",
+                            repo.name, e
+                        ));
+                    }
+                    // Unsigned: with a configured archive keyring this fails verification;
+                    // without one it is the usual TLS-only warning.
+                    verify_release_signature("rpm", repomd, None, cache_path, policy)
+                }
+            }
+        }
+    }
 }
 
 /// Digest algorithms accepted for `repomd.xml` `<checksum type="...">` entries.
@@ -390,27 +504,23 @@ impl RepoDigest {
             Self::Sha512 => hex::encode(Sha512::digest(bytes)),
         }
     }
-}
 
-fn file_digest_hex(path: &Path, kind: &str) -> Result<String, String> {
-    fn stream<D: Digest>(path: &Path, mut hasher: D) -> Result<String, String> {
-        let mut f = fs::File::open(path).map_err(|e| format!("open {}: {}", path.display(), e))?;
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = f
-                .read(&mut buf)
+    /// Streams `path` through this digest.
+    fn file_hex(self, path: &Path) -> Result<String, String> {
+        fn stream<D: Digest + std::io::Write>(
+            path: &Path,
+            mut hasher: D,
+        ) -> Result<String, String> {
+            let mut f =
+                fs::File::open(path).map_err(|e| format!("open {}: {}", path.display(), e))?;
+            std::io::copy(&mut f, &mut hasher)
                 .map_err(|e| format!("read {}: {}", path.display(), e))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
+            Ok(hex::encode(hasher.finalize()))
         }
-        Ok(hex::encode(hasher.finalize()))
-    }
-    match RepoDigest::from_name(kind) {
-        Some(RepoDigest::Sha256) => stream(path, Sha256::new()),
-        Some(RepoDigest::Sha512) => stream(path, Sha512::new()),
-        None => Err(format!("unsupported checksum type '{}'", kind)),
+        match self {
+            Self::Sha256 => stream(path, Sha256::new()),
+            Self::Sha512 => stream(path, Sha512::new()),
+        }
     }
 }
 
@@ -516,16 +626,16 @@ pub fn parse_primary_xml_file(
             index,
         )
     } else if magic.starts_with(b"\xfd7zXZ\x00") {
-        let mut raw = Vec::new();
-        lzma_rs::xz_decompress(&mut BufReader::new(file), &mut raw)
-            .map_err(|e| format!("xz decode {}: {}", path.display(), e))?;
-        parse_primary_xml_reader(
-            Cursor::new(raw),
-            repo_base_url,
-            target_arch,
-            provider_priority,
-            index,
-        )
+        crate::store::with_xz_stream(BufReader::new(file), |pipe| {
+            parse_primary_xml_reader(
+                BufReader::new(pipe),
+                repo_base_url,
+                target_arch,
+                provider_priority,
+                index,
+            )
+        })
+        .map_err(|e| format!("{}: {}", path.display(), e))
     } else {
         parse_primary_xml_reader(
             BufReader::new(file),
@@ -576,7 +686,7 @@ pub fn parse_primary_xml_reader<R: BufRead>(
     let mut arch = String::new();
     let mut version = String::new();
     let mut checksum = String::new();
-    let mut checksum_is_sha256 = false;
+    let mut checksum_verifiable = false;
     let mut description = String::new();
     let mut license = String::new();
     let mut size = 0u64;
@@ -606,7 +716,7 @@ pub fn parse_primary_xml_reader<R: BufRead>(
                         arch.clear();
                         version.clear();
                         checksum.clear();
-                        checksum_is_sha256 = false;
+                        checksum_verifiable = false;
                         description.clear();
                         license.clear();
                         size = 0;
@@ -630,7 +740,8 @@ pub fn parse_primary_xml_reader<R: BufRead>(
                     }
                     "checksum" if section == Section::None && !empty => {
                         let ty = attr_val(&attrs, "type").unwrap_or("");
-                        checksum_is_sha256 = ty.eq_ignore_ascii_case("sha256");
+                        checksum_verifiable =
+                            ty.eq_ignore_ascii_case("sha256") || ty.eq_ignore_ascii_case("sha512");
                         text_field = TextField::Checksum;
                     }
                     "version" if section == Section::None => {
@@ -711,7 +822,7 @@ pub fn parse_primary_xml_reader<R: BufRead>(
                     TextField::Name => name.push_str(&t),
                     TextField::Arch => arch.push_str(&t),
                     TextField::Checksum => {
-                        if checksum_is_sha256 {
+                        if checksum_verifiable {
                             checksum.push_str(t.trim());
                         }
                     }
@@ -1520,5 +1631,52 @@ mod tests {
             .hex(b"abc")
             .starts_with("ddaf35a193617aba"));
         assert!(RepoDigest::from_name("md5").is_none());
+    }
+
+    #[test]
+    fn xz_primary_xml_is_streamed_from_disk() {
+        let xml = r#"<metadata><package type="rpm"><name>xzpkg</name><arch>noarch</arch>
+<version epoch="0" ver="1.0" rel="1"/><location href="Packages/x/xzpkg-1.0-1.noarch.rpm"/>
+</package></metadata>"#;
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut Cursor::new(xml.as_bytes()), &mut xz).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "graft-rpm-xz-{}-primary.xml.xz",
+            std::process::id()
+        ));
+        fs::write(&path, &xz).unwrap();
+        let domain = AbiDomain {
+            provider: "opensuse".into(),
+            release: "tumbleweed".into(),
+            arch: "x86_64".into(),
+            repos: Default::default(),
+        };
+        let mut idx = RegistryIndex::new(domain);
+        parse_primary_xml_file(&path, "https://example.org/oss", "x86_64", 10, &mut idx).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(idx.get_latest("xzpkg").unwrap().version, "1.0-1");
+    }
+
+    #[test]
+    fn fedora_plan_falls_back_to_the_archive_mirror() {
+        let f = AbiDomain {
+            provider: "fedora".into(),
+            release: "40".into(),
+            arch: "x86_64".into(),
+            repos: Default::default(),
+        };
+        let plan = rpm_repo_plan(&f).unwrap();
+        for repo in &plan {
+            let fb = repo
+                .fallback
+                .as_deref()
+                .expect("stable releases have an archive fallback");
+            assert!(
+                fb.base_url.starts_with(FEDORA_ARCHIVE_MIRROR)
+                    || std::env::var("GRAFT_FEDORA_ARCHIVE_MIRROR").is_ok()
+            );
+            assert!(fb.immutable, "archived releases are frozen");
+            assert_ne!(fb.cache_file_tag, repo.cache_file_tag);
+        }
     }
 }

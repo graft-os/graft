@@ -987,6 +987,9 @@ impl Evaluator {
             for k in fields.keys() {
                 let allowed: &[&str] = if apt {
                     &["name", "url", "suite", "components", "key"]
+                } else if matches!(provider, "fedora" | "opensuse") {
+                    // RPM-MD repos verify `repodata/repomd.xml.asc` against `key`.
+                    &["name", "url", "key"]
                 } else {
                     &["name", "url"]
                 };
@@ -1079,19 +1082,19 @@ impl Evaluator {
                         )))
                     }
                 };
-                if let Some(k) = get_str("key")? {
-                    let p = resolve_import_path(self.base_dir.as_deref(), &k);
-                    let p = fs::canonicalize(&p).map_err(|e| {
-                        err(format!(
-                            "registry.{}: key for repo '{}' not readable ({}): {}",
-                            provider,
-                            name,
-                            p.display(),
-                            e
-                        ))
-                    })?;
-                    src.key = Some(p.to_string_lossy().into_owned());
-                }
+            }
+            if let Some(k) = get_str("key")? {
+                let p = resolve_import_path(self.base_dir.as_deref(), &k);
+                let p = fs::canonicalize(&p).map_err(|e| {
+                    err(format!(
+                        "registry.{}: key for repo '{}' not readable ({}): {}",
+                        provider,
+                        name,
+                        p.display(),
+                        e
+                    ))
+                })?;
+                src.key = Some(p.to_string_lossy().into_owned());
             }
             out.push(src);
         }
@@ -3824,7 +3827,7 @@ mod tests {
             panic!("expected Registry");
         };
         assert_eq!(f_dom.provider, "fedora");
-        assert_eq!(f_dom.release, "42");
+        assert_eq!(f_dom.release, "44");
         assert_eq!(f_dom.repos.len(), 1);
         let Value::Registry(s_dom) = &out.bindings["suse"] else {
             panic!("expected Registry");

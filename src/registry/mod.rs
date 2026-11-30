@@ -78,6 +78,24 @@ pub fn cache_is_fresh(path: &Path, immutable: bool, force_refresh: bool) -> bool
         .unwrap_or(false)
 }
 
+/// Atomically replaces the index cache file `path` with `bytes` (unique temp file + rename),
+/// so concurrent fetch threads or processes never observe a half-written cache entry.
+pub(crate) fn write_cache_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
+    }
+    let tid = format!("{:?}", std::thread::current().id())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), tid));
+    fs::write(&tmp, bytes).map_err(|e| format!("failed caching {}: {}", path.display(), e))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed committing cache {}: {}", path.display(), e)
+    })
+}
+
 /// Result of streaming an HTTP GET directly to disk while computing its SHA256.
 #[derive(Debug, Clone)]
 pub struct DownloadedFile {
@@ -297,10 +315,16 @@ impl RegistryIndex {
             .collect()
     }
 
+    /// The version ordering this index's provider uses.
+    pub fn scheme(&self) -> version::Scheme {
+        version::Scheme::for_provider(&self.domain.provider)
+    }
+
     pub fn get_latest(&self, name: &str) -> Option<&PackageMeta> {
+        let scheme = self.scheme();
         self.packages.get(name).and_then(|v| {
             v.iter()
-                .max_by(|a, b| version::compare(&a.version, &b.version))
+                .max_by(|a, b| scheme.compare(&a.version, &b.version))
         })
     }
 
@@ -310,10 +334,11 @@ impl RegistryIndex {
         name: &str,
         constraint: &version::Constraint,
     ) -> Option<&PackageMeta> {
+        let scheme = self.scheme();
         self.packages.get(name).and_then(|v| {
             v.iter()
                 .filter(|m| constraint.matches(&m.version))
-                .max_by(|a, b| version::compare(&a.version, &b.version))
+                .max_by(|a, b| scheme.compare(&a.version, &b.version))
         })
     }
 
@@ -330,7 +355,8 @@ impl RegistryIndex {
             .iter()
             .filter(|m| constraints.iter().all(|c| c.matches(&m.version)))
             .collect();
-        out.sort_by(|a, b| version::compare(&b.version, &a.version));
+        let scheme = self.scheme();
+        out.sort_by(|a, b| scheme.compare(&b.version, &a.version));
         out
     }
 
@@ -340,7 +366,7 @@ impl RegistryIndex {
     /// the constraint is unversioned) simply match the capability name.
     pub fn provides_satisfies(pkg: &PackageMeta, constraint: &version::Constraint) -> bool {
         for raw in &pkg.provides {
-            let p = version::Constraint::parse(raw);
+            let p = version::Constraint::parse_with(raw, constraint.scheme);
             if p.name != constraint.name {
                 continue;
             }

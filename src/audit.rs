@@ -327,16 +327,20 @@ pub fn cvss3_base_score(vector: &str) -> Option<f64> {
 }
 
 /// The first `fixed` event greater than `installed` in the affected entry's ranges.
-fn osv_fixed_version(affected: &serde_json::Value, installed: &str) -> Option<String> {
+fn osv_fixed_version(
+    affected: &serde_json::Value,
+    installed: &str,
+    scheme: version::Scheme,
+) -> Option<String> {
     let mut fixes: Vec<String> = affected["ranges"]
         .as_array()
         .into_iter()
         .flatten()
         .flat_map(|r| r["events"].as_array().cloned().unwrap_or_default())
         .filter_map(|e| e["fixed"].as_str().map(str::to_string))
-        .filter(|f| version::compare(f, installed) == std::cmp::Ordering::Greater)
+        .filter(|f| scheme.compare(f, installed) == std::cmp::Ordering::Greater)
         .collect();
-    fixes.sort_by(|a, b| version::compare(a, b));
+    fixes.sort_by(|a, b| scheme.compare(a, b));
     fixes.into_iter().next()
 }
 
@@ -388,6 +392,7 @@ fn osv_severity(vuln: &serde_json::Value, affected: &serde_json::Value) -> (Seve
 
 fn audit_osv(
     pkgs: &[&AuditPackage],
+    provider: &str,
     ecosystem: &str,
     domain: &str,
     cache_dir: &Path,
@@ -509,7 +514,11 @@ fn audit_osv(
             cvss_score,
             package: src.clone(),
             installed_version: ver.clone(),
-            fixed_version: osv_fixed_version(&affected, ver),
+            fixed_version: osv_fixed_version(
+                &affected,
+                ver,
+                version::Scheme::for_provider(provider),
+            ),
             binaries: bins.iter().cloned().collect(),
             envs: envs.iter().cloned().collect(),
             domain: domain.to_string(),
@@ -849,7 +858,14 @@ pub fn audit(
                         domain,
                         eco
                     );
-                    audit_osv(&list, &eco, &domain, cache_dir, &mut report.findings)?;
+                    audit_osv(
+                        &list,
+                        &provider,
+                        &eco,
+                        &domain,
+                        cache_dir,
+                        &mut report.findings,
+                    )?;
                     report.packages_checked += list.len();
                 }
                 Err(e) => report.skipped.push((domain, e)),
@@ -965,10 +981,13 @@ mod tests {
             "ecosystem_specific": { "urgency": "not yet assigned" }
         });
         assert_eq!(
-            osv_fixed_version(&affected, "1.7.1-6").as_deref(),
+            osv_fixed_version(&affected, "1.7.1-6", version::Scheme::Dpkg).as_deref(),
             Some("1.7.1-6+deb13u3")
         );
-        assert_eq!(osv_fixed_version(&affected, "1.7.1-6+deb13u3"), None);
+        assert_eq!(
+            osv_fixed_version(&affected, "1.7.1-6+deb13u3", version::Scheme::Dpkg),
+            None
+        );
         let vuln = serde_json::json!({ "severity": [{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" }] });
         // Unassigned distro urgency falls back to CVSS.
         assert_eq!(

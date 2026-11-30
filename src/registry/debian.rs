@@ -1,14 +1,17 @@
 use crate::lang::types::AbiDomain;
-use crate::registry::{cache_is_fresh, http_get_bytes, PackageMeta, RegistryIndex};
+use crate::registry::{
+    cache_is_fresh, http_get_bytes, write_cache_atomic, PackageMeta, RegistryIndex,
+};
 use crate::store::sha256_hex;
 use flate2::read::GzDecoder;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
-static WARNED_UNVERIFIED_INRELEASE: AtomicBool = AtomicBool::new(false);
+/// Keyring hints already warned about (one "TLS only" warning per archive family per run).
+static WARNED_UNVERIFIED_ARCHIVES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 const DEBIAN_MIRROR: &str = "https://deb.debian.org/debian";
 const DEBIAN_SECURITY_MIRROR: &str = "https://security.debian.org/debian-security";
@@ -64,8 +67,9 @@ struct AptSuite<'a> {
     optional_components: bool,
 }
 
+/// How a repository's signed metadata (apt `InRelease`, RPM-MD `repomd.xml`) is verified.
 #[derive(Clone)]
-enum SignaturePolicy {
+pub enum SignaturePolicy {
     /// Distribution archive: use this keyring when available; unsigned is a warning unless
     /// `GRAFT_REQUIRE_SIGNATURES=1`.
     Archive {
@@ -288,7 +292,7 @@ fn fetch_release_file(
     eprintln!("  [fetch] {}", inrelease_url);
     match http_get_bytes(&inrelease_url) {
         Ok(bytes) => {
-            verify_release_signature(&bytes, None, &inrelease_cache, policy)?;
+            verify_release_signature("apt", &bytes, None, &inrelease_cache, policy)?;
             write_cache_atomic(&inrelease_cache, &bytes)?;
             Ok(bytes)
         }
@@ -307,9 +311,9 @@ fn fetch_release_file(
                 ));
             }
             if let Some(sig) = &sig {
-                verify_release_signature(sig, Some(&bytes), &inrelease_cache, policy)?;
+                verify_release_signature("apt", sig, Some(&bytes), &inrelease_cache, policy)?;
             } else {
-                verify_release_signature(&bytes, None, &inrelease_cache, policy)?;
+                verify_release_signature("apt", &bytes, None, &inrelease_cache, policy)?;
             }
             write_cache_atomic(&inrelease_cache, &bytes)?;
             Ok(bytes)
@@ -486,22 +490,6 @@ fn load_debian_suite(
     Ok(())
 }
 
-fn write_cache_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir cache dir: {}", e))?;
-    }
-    let tid = format!("{:?}", std::thread::current().id())
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>();
-    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), tid));
-    fs::write(&tmp, bytes).map_err(|e| format!("failed caching {}: {}", path.display(), e))?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed committing cache {}: {}", path.display(), e)
-    })
-}
-
 /// Parses the `SHA256:` section of a Debian `Release`/`InRelease` file into path -> hash.
 pub fn parse_inrelease_sha256(text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -525,21 +513,21 @@ pub fn parse_inrelease_sha256(text: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// Verifies an apt release file with `gpgv`: either a clearsigned `InRelease` (`data = None`)
-/// or a detached `Release.gpg` signature over `data`.
+/// Verifies a repository metadata file with `gpgv`: either a clearsigned document
+/// (`data = None`, apt `InRelease`) or a detached signature over `data` (apt `Release.gpg`,
+/// RPM-MD `repomd.xml.asc`). `family` names the repository kind in messages (`apt`, `rpm`).
 ///
 /// Distribution archives fall back to TLS-only (warned once) when `gpgv` or the archive keyring
 /// is missing, unless `GRAFT_REQUIRE_SIGNATURES=1`. A third-party repository with an explicit
 /// `key` must verify; one without a key is TLS-only and warned about.
-fn verify_release_signature(
+pub(crate) fn verify_release_signature(
+    family: &str,
     sig_or_clearsigned: &[u8],
     data: Option<&[u8]>,
     cache_path: &Path,
     policy: &SignaturePolicy,
 ) -> Result<(), String> {
-    let require = std::env::var("GRAFT_REQUIRE_SIGNATURES")
-        .map(|v| v == "1")
-        .unwrap_or(false);
+    let require = require_signatures();
     let gpgv = crate::runtime::find_host_binary("gpgv");
     let have_gpgv = gpgv.is_absolute() && gpgv.exists();
     let (keyring, label) = match policy {
@@ -549,25 +537,23 @@ fn verify_release_signature(
         } => {
             let Some(k) = keyring.clone().filter(|_| have_gpgv) else {
                 let msg = format!(
-                    "apt InRelease signature NOT verified (need `gpgv` and the archive keyring; \
+                    "{} repository signature NOT verified (need `gpgv` and the archive keyring; \
                      set {}). Index integrity relies on TLS only.",
-                    keyring_hint
+                    family, keyring_hint
                 );
                 if require {
                     return Err(format!("{} (GRAFT_REQUIRE_SIGNATURES=1)", msg));
                 }
-                if !WARNED_UNVERIFIED_INRELEASE.swap(true, Ordering::Relaxed) {
-                    eprintln!("  [warn] {}", msg);
-                }
+                warn_unverified_once(keyring_hint, &msg);
                 return Ok(());
             };
-            (k, "archive".to_string())
+            (dearmor_keyring(&k, cache_path)?, "archive".to_string())
         }
         SignaturePolicy::Unsigned { repo } => {
             let msg = format!(
-                "extra apt repo '{}' has no `key`: its index is trusted on TLS only \
+                "extra {} repo '{}' has no `key`: its index is trusted on TLS only \
                  (add `key = ./repo-key.asc` to verify it)",
-                repo
+                family, repo
             );
             if require {
                 return Err(format!("{} (GRAFT_REQUIRE_SIGNATURES=1)", msg));
@@ -578,8 +564,8 @@ fn verify_release_signature(
         SignaturePolicy::Required { key, repo } => {
             if !have_gpgv {
                 return Err(format!(
-                    "extra apt repo '{}' sets `key` but `gpgv` is not installed on the host",
-                    repo
+                    "extra {} repo '{}' sets `key` but `gpgv` is not installed on the host",
+                    family, repo
                 ));
             }
             (
@@ -617,10 +603,28 @@ fn verify_release_signature(
             Ok(())
         }
         Ok(_) => Err(format!(
-            "{} apt release OpenPGP signature verification FAILED",
-            label
+            "{} {} release OpenPGP signature verification FAILED",
+            label, family
         )),
         Err(e) => Err(format!("failed running gpgv: {}", e)),
+    }
+}
+
+/// True when `GRAFT_REQUIRE_SIGNATURES=1` makes unverifiable repository metadata fatal.
+pub(crate) fn require_signatures() -> bool {
+    std::env::var("GRAFT_REQUIRE_SIGNATURES")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+/// Prints `msg` as a warning the first time `hint` is seen in this process.
+pub(crate) fn warn_unverified_once(hint: &'static str, msg: &str) {
+    let mut seen = WARNED_UNVERIFIED_ARCHIVES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&hint) {
+        seen.push(hint);
+        eprintln!("  [warn] {}", msg);
     }
 }
 
