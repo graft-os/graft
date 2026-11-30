@@ -1068,7 +1068,7 @@ Sig: cache.nixos.org-1:ixVHiX6p79Oa7Hb9JRCKhXUj3VKHXSNzo8Oj7GvHrpF81ZxEFl6IfttSy
     fn nar_str(out: &mut Vec<u8>, s: &[u8]) {
         out.extend_from_slice(&(s.len() as u64).to_le_bytes());
         out.extend_from_slice(s);
-        while !out.len().is_multiple_of(8) {
+        while out.len() % 8 != 0 {
             out.push(0);
         }
     }

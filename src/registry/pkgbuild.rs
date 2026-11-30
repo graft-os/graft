@@ -98,9 +98,9 @@ pub fn parse_srcinfo(text: &str, carch: &str) -> Result<SrcInfo, String> {
 /// Where a vendored recipe came from.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecipeSource {
-    /// `aur:<name>` — https://aur.archlinux.org/<name>.git
+    /// `aur:<name>` — `https://aur.archlinux.org/<name>.git`
     Aur(String),
-    /// `arch:<name>` — https://gitlab.archlinux.org/archlinux/packaging/packages/<name>
+    /// `arch:<name>` — `https://gitlab.archlinux.org/archlinux/packaging/packages/<name>`
     Arch(String),
 }
 
