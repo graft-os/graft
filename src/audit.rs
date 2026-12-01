@@ -3,11 +3,14 @@
 //! Because graft installs the distributions' own binaries unmodified, each package can be
 //! matched exactly against its distribution's security data:
 //!
-//! * Debian, Ubuntu, Alpine — [OSV](https://osv.dev) (`Debian:13`, `Ubuntu:24.04:LTS`,
-//!   `Alpine:v3.21`), queried by *source* package and version. Vulnerability details are cached
-//!   under `<store>/indices/osv/` and refreshed when OSV reports a newer `modified` time.
+//! * Debian, Ubuntu, Alpine, openSUSE — [OSV](https://osv.dev) (`Debian:13`, `Ubuntu:24.04:LTS`,
+//!   `Alpine:v3.21`, `openSUSE:Tumbleweed`), queried by *source* package and version. Vulnerability
+//!   details are cached under `<store>/indices/osv/` and refreshed when OSV reports a newer
+//!   `modified` time.
 //! * Arch Linux, CachyOS — the Arch security tracker (`security.archlinux.org/issues/all.json`).
-//! * Nix — no per-store-path advisory feed exists; Nix environments are reported as not audited.
+//! * Fedora — official RPM-MD `updateinfo.xml` security advisories from Fedora's `updates`
+//!   repository (verified against `repomd.xml` digests).
+//! * Void Linux, Nix — no machine-readable per-package advisory feed exists; reported as skipped.
 //!
 //! Severity prefers the distribution's own rating (Debian urgency, Ubuntu priority, Arch
 //! severity) and falls back to the CVSS v3 base score computed from the advisory's vector.
@@ -627,6 +630,67 @@ pub fn match_arch_groups(
     out
 }
 
+/// Matches packages against Fedora `updateinfo.xml` security advisories using RPM EVR comparison.
+pub fn match_fedora_advisories(
+    advisories: &[crate::registry::rpm::FedoraAdvisory],
+    pkgs: &[&AuditPackage],
+    domain: &str,
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for adv in advisories {
+        // Group matched binaries by `(source_name, installed_version, fixed_version)`.
+        type MatchKey = (String, String, String);
+        type MatchBins = (BTreeSet<String>, BTreeSet<String>);
+        let mut matched: BTreeMap<MatchKey, MatchBins> = BTreeMap::new();
+        for p in pkgs {
+            // Prefer exact binary-name match; fall back to source-package match. Always compare
+            // `p.version` because RPM `<rpm:sourcerpm>` omits the package epoch.
+            let matched_ap = adv
+                .packages
+                .iter()
+                .find(|ap| ap.name == p.name)
+                .or_else(|| {
+                    adv.packages.iter().find(|ap| {
+                        ap.source.as_deref() == Some(p.source_name()) || ap.name == p.source_name()
+                    })
+                });
+            let fixed = matched_ap.and_then(|ap| {
+                if version::Scheme::Rpm.compare(&p.version, &ap.fixed_version)
+                    == std::cmp::Ordering::Less
+                {
+                    Some((p.version.clone(), ap.fixed_version.clone()))
+                } else {
+                    None
+                }
+            });
+            if let Some((inst_ver, fix_ver)) = fixed {
+                let entry = matched
+                    .entry((p.source_name().to_string(), inst_ver, fix_ver))
+                    .or_default();
+                entry.0.insert(p.name.clone());
+                entry.1.insert(p.env.clone());
+            }
+        }
+        for ((src, inst_ver, fix_ver), (bins, envs)) in matched {
+            out.push(Finding {
+                id: adv.id.clone(),
+                aliases: adv.cves.clone(),
+                severity: Severity::parse(&adv.severity).unwrap_or(Severity::Unknown),
+                cvss_score: None,
+                package: src,
+                installed_version: inst_ver,
+                fixed_version: Some(fix_ver),
+                binaries: bins.into_iter().collect(),
+                envs: envs.into_iter().collect(),
+                domain: domain.to_string(),
+                summary: summarize(&adv.summary),
+                url: adv.url.clone(),
+            });
+        }
+    }
+    out
+}
+
 /// Packages of a lockfile, with source packages filled in from the registry index for
 /// lockfiles written before graft recorded them.
 pub fn packages_from_lockfile(
@@ -639,7 +703,7 @@ pub fn packages_from_lockfile(
         let missing_source = env.packages.iter().any(|p| p.source.is_none())
             && matches!(
                 env.provider.as_str(),
-                "debian" | "ubuntu" | "alpine" | "opensuse"
+                "debian" | "ubuntu" | "alpine" | "opensuse" | "fedora"
             );
         let index = if missing_source {
             let domain = crate::lang::types::AbiDomain::new(&env.provider, &env.release, &env.arch);
@@ -886,6 +950,36 @@ pub fn audit(
                 ));
                 report.packages_checked += list.len();
             }
+            "fedora" => {
+                if release.eq_ignore_ascii_case("rawhide") {
+                    report.skipped.push((
+                        domain,
+                        "Fedora Rawhide has no updateinfo security advisory feed; not audited"
+                            .into(),
+                    ));
+                } else {
+                    eprintln!(
+                        "==> Auditing {} package(s) of {} against Fedora updateinfo.xml",
+                        list.len(),
+                        domain
+                    );
+                    let advisories = crate::registry::rpm::load_fedora_updateinfo(
+                        &release,
+                        std::env::consts::ARCH,
+                        cache_dir,
+                        refresh,
+                    )?;
+                    report
+                        .findings
+                        .extend(match_fedora_advisories(&advisories, &list, &domain));
+                    report.packages_checked += list.len();
+                }
+            }
+            "void" => report.skipped.push((
+                domain,
+                "Void Linux publishes no machine-readable security advisory feed; not audited"
+                    .into(),
+            )),
             "nix" => report.skipped.push((
                 domain,
                 "Nix store paths have no per-path advisory feed; not audited".into(),
@@ -959,6 +1053,10 @@ mod tests {
         assert_eq!(osv_ecosystem("alpine", "3.21").unwrap(), "Alpine:v3.21");
         assert_eq!(
             osv_ecosystem("opensuse", "tumbleweed").unwrap(),
+            "openSUSE:Tumbleweed"
+        );
+        assert_eq!(
+            osv_ecosystem("opensuse", "tumbleweed@20261130").unwrap(),
             "openSUSE:Tumbleweed"
         );
         assert_eq!(
@@ -1043,5 +1141,85 @@ mod tests {
         assert_eq!(match_arch_groups(&groups, &refs, "arch:latest").len(), 1);
         assert_eq!(f[0].severity, Severity::Medium);
         assert_eq!(f[0].fixed_version.as_deref(), Some("9.0.1225-1"));
+    }
+
+    #[test]
+    fn fedora_updateinfo_advisories_match_evr_and_skip_bugfix() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<updates>
+  <update from="updates@fedoraproject.org" status="final" type="bugfix" version="2.0">
+    <id>FEDORA-2026-BUGFIX</id>
+    <title>curl-8.10.0-2.fc44</title>
+    <severity>Low</severity>
+    <pkglist><collection short="F44">
+      <package name="curl" version="8.10.0" release="2.fc44" epoch="0" arch="x86_64" src="curl-8.10.0-2.fc44.src.rpm"/>
+    </collection></pkglist>
+  </update>
+  <update from="updates@fedoraproject.org" status="final" type="security" version="2.0">
+    <id>FEDORA-2026-SEC001</id>
+    <title>openssl-3.2.2-1.fc44</title>
+    <severity>Important</severity>
+    <description>Fix CVE-2026-9999 in OpenSSL.</description>
+    <references>
+      <reference href="https://nvd.nist.gov/vuln/detail/CVE-2026-9999" id="CVE-2026-9999" type="cve"/>
+      <reference href="https://bodhi.fedoraproject.org/updates/FEDORA-2026-SEC001" id="FEDORA-2026-SEC001" type="self"/>
+    </references>
+    <pkglist><collection short="F44">
+      <package name="openssl" version="3.2.2" release="1.fc44" epoch="1" arch="x86_64" src="openssl-3.2.2-1.fc44.src.rpm"/>
+      <package name="openssl-libs" version="3.2.2" release="1.fc44" epoch="1" arch="x86_64" src="openssl-3.2.2-1.fc44.src.rpm"/>
+    </collection></pkglist>
+  </update>
+</updates>"#;
+        let advisories =
+            crate::registry::rpm::parse_updateinfo_reader(std::io::Cursor::new(xml.as_bytes()))
+                .unwrap();
+        assert_eq!(advisories.len(), 1);
+        assert_eq!(advisories[0].id, "FEDORA-2026-SEC001");
+        assert_eq!(advisories[0].cves, vec!["CVE-2026-9999"]);
+
+        let old_pkg = AuditPackage {
+            env: "primary".into(),
+            provider: "fedora".into(),
+            release: "44".into(),
+            name: "openssl-libs".into(),
+            version: "1:3.2.1-1.fc44".into(),
+            source: Some("openssl".into()),
+            source_version: Some("3.2.1-1.fc44".into()),
+        };
+        let fixed_pkg = AuditPackage {
+            env: "primary".into(),
+            provider: "fedora".into(),
+            release: "44".into(),
+            name: "openssl-libs".into(),
+            version: "1:3.2.2-1.fc44".into(),
+            source: Some("openssl".into()),
+            source_version: Some("3.2.2-1.fc44".into()),
+        };
+        let findings = match_fedora_advisories(&advisories, &[&old_pkg], "fedora:44");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "FEDORA-2026-SEC001");
+        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].fixed_version.as_deref(), Some("1:3.2.2-1.fc44"));
+        assert_eq!(findings[0].aliases, vec!["CVE-2026-9999"]);
+
+        assert!(match_fedora_advisories(&advisories, &[&fixed_pkg], "fedora:44").is_empty());
+
+        // Void environments report a clear skipped reason offline.
+        let void_pkg = AuditPackage {
+            env: "primary".into(),
+            provider: "void".into(),
+            release: "glibc".into(),
+            name: "openssl".into(),
+            version: "3.3.0_1".into(),
+            source: Some("openssl".into()),
+            source_version: Some("3.3.0_1".into()),
+        };
+        let rep = audit(&[void_pkg], Path::new("/tmp"), false).unwrap();
+        assert_eq!(rep.skipped.len(), 1);
+        assert!(
+            rep.skipped[0].1.contains("Void Linux"),
+            "{:?}",
+            rep.skipped[0]
+        );
     }
 }

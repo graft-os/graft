@@ -1115,8 +1115,13 @@ fn primary_extension(href: &str) -> &'static str {
 
 /// Parses `<data type="primary">` from a `repomd.xml` document.
 pub fn parse_repomd_primary(xml: &str) -> Option<RepomdPrimary> {
+    parse_repomd_data(xml, "primary")
+}
+
+/// Parses `<data type="<data_type>">` (e.g. `"primary"` or `"updateinfo"`) from `repomd.xml`.
+pub fn parse_repomd_data(xml: &str, data_type: &str) -> Option<RepomdPrimary> {
     let mut scanner = XmlScanner::new(Cursor::new(xml.as_bytes()));
-    let mut in_primary = false;
+    let mut in_section = false;
     let mut in_checksum = false;
     let mut href = String::new();
     let mut checksum_type = String::new();
@@ -1126,9 +1131,9 @@ pub fn parse_repomd_primary(xml: &str) -> Option<RepomdPrimary> {
         match ev {
             XmlEvent::Start { name, attrs, empty } => {
                 let local = strip_xml_ns(&name);
-                if local == "data" && attr_val(&attrs, "type") == Some("primary") {
-                    in_primary = !empty;
-                } else if in_primary {
+                if local == "data" && attr_val(&attrs, "type") == Some(data_type) {
+                    in_section = !empty;
+                } else if in_section {
                     if local == "location" {
                         if let Some(h) = attr_val(&attrs, "href") {
                             href = h.to_string();
@@ -1148,7 +1153,7 @@ pub fn parse_repomd_primary(xml: &str) -> Option<RepomdPrimary> {
                 let local = strip_xml_ns(&name);
                 if local == "checksum" {
                     in_checksum = false;
-                } else if local == "data" && in_primary {
+                } else if local == "data" && in_section {
                     break;
                 }
             }
@@ -1164,6 +1169,298 @@ pub fn parse_repomd_primary(xml: &str) -> Option<RepomdPrimary> {
             checksum,
         })
     }
+}
+
+/// One fixed package entry inside a Fedora `updateinfo.xml` security advisory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FedoraAdvisoryPkg {
+    pub name: String,
+    pub source: Option<String>,
+    pub fixed_version: String,
+    pub arch: String,
+}
+
+/// One security advisory parsed from a Fedora `updateinfo.xml` document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FedoraAdvisory {
+    pub id: String,
+    pub title: String,
+    pub severity: String,
+    pub summary: String,
+    pub cves: Vec<String>,
+    pub url: String,
+    pub packages: Vec<FedoraAdvisoryPkg>,
+}
+
+/// Streams a decompressed RPM-MD `updateinfo.xml` reader, returning all `type="security"` advisories.
+pub fn parse_updateinfo_reader<R: BufRead>(reader: R) -> Result<Vec<FedoraAdvisory>, String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Field {
+        None,
+        Id,
+        Title,
+        Severity,
+        Summary,
+        Description,
+    }
+
+    let mut scanner = XmlScanner::new(reader);
+    let mut out = Vec::new();
+    let mut in_security_update = false;
+    let mut field = Field::None;
+
+    let mut id = String::new();
+    let mut title = String::new();
+    let mut severity = String::new();
+    let mut summary = String::new();
+    let mut description = String::new();
+    let mut cves: Vec<String> = Vec::new();
+    let mut url = String::new();
+    let mut packages: Vec<FedoraAdvisoryPkg> = Vec::new();
+
+    while let Some(ev) = scanner.next_event()? {
+        match ev {
+            XmlEvent::Start {
+                name: tag,
+                attrs,
+                empty,
+            } => {
+                let local = strip_xml_ns(&tag);
+                if !in_security_update {
+                    if local == "update"
+                        && !empty
+                        && attr_val(&attrs, "type")
+                            .map(|t| t.eq_ignore_ascii_case("security"))
+                            .unwrap_or(false)
+                    {
+                        in_security_update = true;
+                        field = Field::None;
+                        id.clear();
+                        title.clear();
+                        severity.clear();
+                        summary.clear();
+                        description.clear();
+                        cves.clear();
+                        url.clear();
+                        packages.clear();
+                    }
+                    continue;
+                }
+                match local {
+                    "id" if !empty => field = Field::Id,
+                    "title" if !empty => field = Field::Title,
+                    "severity" if !empty => field = Field::Severity,
+                    "summary" if !empty => field = Field::Summary,
+                    "description" if !empty => field = Field::Description,
+                    "reference" => {
+                        let rtype = attr_val(&attrs, "type").unwrap_or("");
+                        let rid = attr_val(&attrs, "id").unwrap_or("");
+                        let href = attr_val(&attrs, "href").unwrap_or("");
+                        if rtype.eq_ignore_ascii_case("cve") || rid.starts_with("CVE-") {
+                            if !rid.is_empty() && !cves.iter().any(|c| c == rid) {
+                                cves.push(rid.to_string());
+                            }
+                        } else if (rtype.eq_ignore_ascii_case("self") || url.is_empty())
+                            && !href.is_empty()
+                        {
+                            url = href.to_string();
+                        }
+                    }
+                    "package" => {
+                        let pname = attr_val(&attrs, "name").unwrap_or("").trim();
+                        let ver = attr_val(&attrs, "version").unwrap_or("");
+                        let rel = attr_val(&attrs, "release").unwrap_or("");
+                        let epoch = attr_val(&attrs, "epoch").unwrap_or("");
+                        let arch = attr_val(&attrs, "arch").unwrap_or("").trim();
+                        let src_raw = attr_val(&attrs, "src").unwrap_or("");
+                        let evr = format_rpm_evr(epoch, ver, rel);
+                        if !pname.is_empty() && !evr.is_empty() {
+                            let (src_name, _) = parse_sourcerpm(src_raw);
+                            packages.push(FedoraAdvisoryPkg {
+                                name: pname.to_string(),
+                                source: src_name,
+                                fixed_version: evr,
+                                arch: arch.to_string(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            XmlEvent::Text(t) => {
+                if !in_security_update {
+                    continue;
+                }
+                match field {
+                    Field::Id => id.push_str(&t),
+                    Field::Title => title.push_str(&t),
+                    Field::Severity => severity.push_str(&t),
+                    Field::Summary => summary.push_str(&t),
+                    Field::Description => description.push_str(&t),
+                    Field::None => {}
+                }
+            }
+            XmlEvent::End(tag) => {
+                if !in_security_update {
+                    continue;
+                }
+                let local = strip_xml_ns(&tag);
+                match local {
+                    "id" | "title" | "severity" | "summary" | "description" => {
+                        field = Field::None;
+                    }
+                    "update" => {
+                        in_security_update = false;
+                        field = Field::None;
+                        let adv_id = id.trim().to_string();
+                        if !adv_id.is_empty() && !packages.is_empty() {
+                            cves.sort();
+                            let adv_url = if url.is_empty() {
+                                format!("https://bodhi.fedoraproject.org/updates/{}", adv_id)
+                            } else {
+                                std::mem::take(&mut url)
+                            };
+                            let sum_text = if !summary.trim().is_empty() {
+                                summary.trim().to_string()
+                            } else if !description.trim().is_empty() {
+                                description.trim().to_string()
+                            } else {
+                                title.trim().to_string()
+                            };
+                            out.push(FedoraAdvisory {
+                                id: adv_id,
+                                title: title.trim().to_string(),
+                                severity: severity.trim().to_string(),
+                                summary: sum_text,
+                                cves: std::mem::take(&mut cves),
+                                url: adv_url,
+                                packages: std::mem::take(&mut packages),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_updateinfo_file(path: &Path) -> Result<Vec<FedoraAdvisory>, String> {
+    let mut magic = [0u8; 6];
+    let n = {
+        let mut f = fs::File::open(path).map_err(|e| format!("open {}: {}", path.display(), e))?;
+        f.read(&mut magic)
+            .map_err(|e| format!("read magic {}: {}", path.display(), e))?
+    };
+    let magic = &magic[..n];
+    let file = fs::File::open(path).map_err(|e| format!("open {}: {}", path.display(), e))?;
+    if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        let dec = StreamingDecoder::new(BufReader::new(file))
+            .map_err(|e| format!("zstd decode {}: {}", path.display(), e))?;
+        parse_updateinfo_reader(BufReader::new(dec))
+    } else if magic.starts_with(&[0x1f, 0x8b]) {
+        parse_updateinfo_reader(BufReader::new(GzDecoder::new(BufReader::new(file))))
+    } else if magic.starts_with(b"\xfd7zXZ\x00") {
+        crate::store::with_xz_stream(BufReader::new(file), |pipe| {
+            parse_updateinfo_reader(BufReader::new(pipe))
+        })
+        .map_err(|e| format!("{}: {}", path.display(), e))
+    } else {
+        parse_updateinfo_reader(BufReader::new(file))
+    }
+}
+
+/// Fetches (or reads from cache) Fedora's `updateinfo.xml` security advisories from the release's
+/// `updates` repository (falling back to the archive mirror for EOL releases).
+pub fn load_fedora_updateinfo(
+    release: &str,
+    arch: &str,
+    cache_dir: &Path,
+    refresh: bool,
+) -> Result<Vec<FedoraAdvisory>, String> {
+    let domain = AbiDomain::new("fedora", release, arch);
+    let plan = rpm_repo_plan(&domain)?;
+    let Some(updates_repo) = plan.into_iter().find(|r| r.name.ends_with("-updates")) else {
+        return Ok(Vec::new());
+    };
+    fetch_rpm_updateinfo(&updates_repo, cache_dir, refresh)
+}
+
+fn fetch_rpm_updateinfo(
+    repo: &RpmRepo,
+    cache_dir: &Path,
+    refresh: bool,
+) -> Result<Vec<FedoraAdvisory>, String> {
+    if let Some(fb) = &repo.fallback {
+        if !refresh && repomd_cache_path(cache_dir, fb).is_file() {
+            return fetch_rpm_updateinfo(fb, cache_dir, refresh);
+        }
+    }
+    let indices_dir = cache_dir.join("indices");
+    let repomd_cache = repomd_cache_path(cache_dir, repo);
+    let repomd_url = format!("{}/repodata/repomd.xml", repo.base_url);
+
+    let repomd_bytes = if cache_is_fresh(&repomd_cache, repo.immutable, refresh) {
+        fs::read(&repomd_cache)
+            .map_err(|e| format!("failed reading cached {}: {}", repomd_cache.display(), e))?
+    } else {
+        eprintln!("  [fetch] {}", repomd_url);
+        match http_get_bytes(&repomd_url) {
+            Ok(buf) => {
+                write_cache_atomic(&repomd_cache, &buf)?;
+                buf
+            }
+            Err(e) if e.starts_with("HTTP 404") && repo.fallback.is_some() => {
+                let fb = repo.fallback.as_deref().expect("checked above");
+                return fetch_rpm_updateinfo(fb, cache_dir, refresh);
+            }
+            Err(e) if repomd_cache.is_file() => {
+                eprintln!("  [warn] {} (using cached repomd.xml)", e);
+                fs::read(&repomd_cache).map_err(|e| e.to_string())?
+            }
+            Err(e) => return Err(format!("fedora updateinfo '{}': {}", repo.name, e)),
+        }
+    };
+
+    let repomd_text =
+        String::from_utf8(repomd_bytes).map_err(|_| format!("invalid UTF-8 in {}", repomd_url))?;
+    let Some(info) = parse_repomd_data(&repomd_text, "updateinfo") else {
+        return Ok(Vec::new());
+    };
+
+    let ext = primary_extension(&info.href);
+    let info_cache = indices_dir.join(format!("{}-updateinfo{}", repo.cache_file_tag, ext));
+    let info_url = format!(
+        "{}/{}",
+        repo.base_url.trim_end_matches('/'),
+        info.href.trim_start_matches('/')
+    );
+    let digest = RepoDigest::from_name(&info.checksum_type).filter(|_| !info.checksum.is_empty());
+    let cache_matches = info_cache.is_file()
+        && match digest {
+            Some(d) => d
+                .file_hex(&info_cache)
+                .map(|h| h.eq_ignore_ascii_case(&info.checksum))
+                .unwrap_or(false),
+            None => cache_is_fresh(&info_cache, repo.immutable, refresh),
+        };
+    if !cache_matches {
+        eprintln!("  [fetch] {}", info_url);
+        let buf = http_get_bytes(&info_url)?;
+        if let Some(d) = digest {
+            let got = d.hex(&buf);
+            if !got.eq_ignore_ascii_case(&info.checksum) {
+                return Err(format!(
+                    "{} mismatch for {}: expected {}, got {}",
+                    info.checksum_type, info_url, info.checksum, got
+                ));
+            }
+        }
+        write_cache_atomic(&info_cache, &buf)?;
+    }
+
+    parse_updateinfo_file(&info_cache)
 }
 
 /// Decompresses (zstd/gz/xz/plain) and streams a `primary.xml.*` file into `index`.
