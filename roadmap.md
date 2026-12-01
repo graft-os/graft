@@ -50,16 +50,14 @@ snapshot.debian.org) and Arch (via the Arch Linux Archive) avoid this with pinne
 
 ## P1: Functional gaps
 
-### Vulnerability audit for Fedora and Void
-`graft audit` covers debian, ubuntu, alpine, arch, and opensuse. OSV has no Fedora or Void
-ecosystem.
+### ~~Vulnerability audit for Fedora and Void~~ (implemented for Fedora; Void documented)
+`graft audit` now covers debian, ubuntu, alpine, arch, opensuse, **and fedora**:
 
-- Fedora: consider Bodhi security updates or Fedora's OVAL/CSAF data, keyed by `source` (from
-  `sourcerpm`).
-- Void: no advisory feed exists. Document the limitation, or match against upstream CVEs by
-  `sourcepkg` + version (lower precision).
-- ~~Void `source_version` is always `None` today.~~ **(implemented)** Populated from `pkgver`
-  when `sourcepkg` is present.
+- **Fedora (implemented)**: `graft audit` fetches and verifies Fedora's official RPM-MD
+  `updateinfo.xml` security advisories from the release's `updates` repository (with archive
+  fallback for EOL releases) and compares RPM EVRs (`Scheme::Rpm`) cleanly against fixed versions.
+- **Void (documented)**: Void publishes no machine-readable advisory feed; `graft audit` reports a
+  clear skipped reason. `source_version` is populated from `pkgver` when `sourcepkg` is present.
 
 ### Leap 16.0 update repository path
 `update/leap/16.0/oss` returns 404 **(verified)**. It is optional, so the solve still works, but
@@ -101,33 +99,33 @@ under `/lib` or `/usr/lib` and maps musl Void hosts to `void:musl:<arch>`.
 
 ## P2: Robustness and maintenance
 
-### RPM dependency semantics are approximated
-In `rpm.rs`:
+### RPM dependency semantics are approximated (partially improved)
+In `src/registry/rpm.rs`:
 
-- `(A if B)` without `else` is dropped (treated as an optional enhancement).
-- `and` / `with` inside an `or` branch keeps only the left term.
-- `without` keeps only the left side.
-- Rich (parenthesized) `Conflicts` are ignored.
-- `Obsoletes`, `Suggests`, `Supplements`, and `Enhances` are ignored.
-- An epoch-less requirement is compared as epoch 0. rpm's own rules for a missing epoch differ in
-  edge cases.
+- ~~`and` / `with` inside an `or` branch keeps only the left term.~~ **(implemented)** Exact CNF
+  distribution (`(A or (B and C))` → `A|B` and `A|C`, bounded to 64 clauses).
+- ~~Rich (parenthesized) `Conflicts` are ignored.~~ **(implemented)** Disjunctive rich conflicts
+  (`(A or B)`) and parenthesized atoms are translated into conflicts.
+- ~~`Obsoletes` are ignored.~~ **(implemented)** Non-self `<rpm:obsoletes>` entries are recorded
+  as conflicts.
+- Remaining: `(A if B)` without `else` is dropped (treated as an optional enhancement), `without`
+  keeps only the left side, weak deps (`Suggests`, `Supplements`, `Enhances`) are ignored, and an
+  epoch-less requirement is compared as epoch 0.
 
-Each of these can pick a different closure than dnf or zypper would. Add fixtures taken from
-real Fedora/openSUSE packages that use each construct.
+### ~~XBPS semantics~~ (mostly implemented)
+- ~~Versions are ordered with dpkg's `verrevcmp`~~ **(implemented)**: `Scheme::Xbps` now uses the
+  XBPS/NetBSD dewey comparator (`alpha` < `beta` < `pre` == `rc` < release < letter < next point,
+  `pl` as dot separator, arbitrary-length numeric components).
+- ~~`replaces` is not used as an implicit conflict~~ **(implemented)**: non-self `replaces` entries
+  in `index.plist` are recorded as implicit conflicts while never satisfying `provides`.
+- `shlib-requires` remains unused (Void's `run_depends` already records the owning packages).
 
-### XBPS semantics
-- Versions are ordered with dpkg's `verrevcmp`, an approximation of xbps' dewey comparison.
-  Compare the two on real Void version pairs (alpha suffixes, `rc`, `pre`) and implement the
-  xbps algorithm if they diverge.
-- `replaces` no longer counts as `provides` (correct), but it is also not used as an implicit
-  conflict, as xbps does.
-- `shlib-requires` is unused; resolution relies on `run_depends` alone.
-
-### RPM extraction details
-- File capabilities (the RPM `FILECAPS` header, e.g. `ping`) and other xattrs are not applied.
-  Check which Fedora/openSUSE binaries depend on them.
-- Device nodes and FIFOs in cpio payloads are skipped, consistent with the other formats, but
-  undocumented.
+### RPM extraction details (partially implemented)
+- **File capabilities (partially implemented)**: RPM `FILECAPS` (tag 5010) are now extracted into
+  `.graft-caps.json` and exposed via `Store::load_package_file_caps` for image builders; unprivileged
+  CAS sandboxes do not apply Linux xattr capabilities directly.
+- **Device nodes and FIFOs (documented)**: skipped in `extract_cpio_reader`, consistent with tar
+  extraction for unprivileged CAS stores.
 - `%pre` / `%post` scriptlets are not run. Note which packages need their effects (ldconfig,
   alternatives, systemd presets) and whether graft's rootfs assembly covers them.
 
@@ -137,18 +135,17 @@ when those tools are missing. The `rsa` crate (with `sha2`, already a dependency
 verification self-contained. An OpenPGP crate could do the same for gpgv, at a much higher
 dependency cost.
 
-### Hand-written XML scanner
-`rpm.rs` has its own streaming XML scanner. It handles the createrepo_c / libxml2 output it was
-tested on, but not arbitrary XML (for example, a raw `>` inside an attribute value, or entity
-declarations). Consider `quick-xml`, or at least fuzz the scanner against real
-`primary.xml` files.
+### ~~Hand-written XML scanner~~ (hardened)
+`XmlScanner` in `src/registry/rpm.rs` now scans tags quote-aware (handling raw `>` inside quoted
+attribute values) and skips DOCTYPE internal subsets (`<!DOCTYPE ... [ ... ]>`), comments, and
+CDATA cleanly. Follow-up: fuzz against full distro `primary.xml` files or migrate to `quick-xml`
+if more XML features are ever needed.
 
-### Live-mirror smoke tests
-All Fedora/openSUSE/Void tests use synthetic fixtures or a mock HTTP server. The bugs found in
-this review (Fedora 42 being EOL, sha512 in Tumbleweed, the Leap 16 update path, wrong package
-names) were only visible against the real mirrors. Add a scheduled (non-blocking) CI job that
-resolves a few packages from each provider and checks the signature paths, so breakage shows up
-before users hit it.
+### ~~Live-mirror smoke tests~~ (implemented)
+Added weekly non-blocking `.github/workflows/live-mirror-smoke.yml` (plus `workflow_dispatch`)
+that resolves packages across live Debian, Arch, Alpine, Fedora (failing if the default release
+hits EOL archive fallback), openSUSE, and Void (`GRAFT_REQUIRE_SIGNATURES=1`) mirrors and runs
+`graft audit fedora#jq`.
 
 ### ~~Integration test coverage for failure paths~~ (implemented)
 Implemented in `tests/cli_integration.rs` (`cli_mock_http_failure_paths_and_signatures`), covering

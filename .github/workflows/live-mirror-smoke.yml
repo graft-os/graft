@@ -1,0 +1,58 @@
+name: Live Mirror Smoke Tests
+
+on:
+  schedule:
+    # Weekly non-blocking check so upstream mirror moves, EOL defaults, or signing key rotations
+    # show up before users hit them.
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build graft
+        run: cargo build --bin graft
+      - name: Smoke test Debian, Arch, Alpine, Fedora, openSUSE, and Void live mirrors
+        run: |
+          set -euo pipefail
+          GRAFT="$PWD/target/debug/graft"
+          TMPDIR="$(mktemp -d)"
+          export GRAFT_STORE="$TMPDIR/store"
+          trap 'rm -rf "$TMPDIR"' EXIT
+
+          echo "==> Debian (trixie)"
+          "$GRAFT" info debian#jq
+
+          echo "==> Arch Linux"
+          "$GRAFT" info arch#jq
+
+          echo "==> Alpine Linux"
+          "$GRAFT" info alpine#jq
+
+          echo "==> Fedora (default release; check it is not EOL)"
+          "$GRAFT" info fedora#jq 2>&1 | tee "$TMPDIR/fedora.log"
+          if grep -q "end of life" "$TMPDIR/fedora.log"; then
+            echo "::warning::Default Fedora release fell back to archive mirror (EOL)!"
+            exit 1
+          fi
+
+          echo "==> openSUSE Tumbleweed"
+          "$GRAFT" info opensuse#jq
+
+          echo "==> Void Linux (with strict .sig2 verification against pinned key)"
+          GRAFT_REQUIRE_SIGNATURES=1 "$GRAFT" lock /dev/stdin -o "$TMPDIR/void.lock" <<'EOF'
+          import v from registry.void { release = "glibc", arch = "x86_64" }
+          let default = compose [ v.jq ]
+          EOF
+          test -s "$TMPDIR/void.lock"
+
+          echo "==> Fedora vulnerability audit (updateinfo.xml)"
+          "$GRAFT" audit fedora#jq --fail-on none

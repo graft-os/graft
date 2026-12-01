@@ -1066,15 +1066,16 @@ impl Store {
 
         // 1. Signature header (padded to 8-byte boundary)
         skip_rpm_header(&mut reader, true)?;
-        // 2. Main header (payload follows immediately with no padding)
-        skip_rpm_header(&mut reader, false)?;
+        // 2. Main header (payload follows immediately with no padding); extract any FILECAPS metadata.
+        let main_hdr = crate::registry::rpm::read_rpm_header_bytes(&mut reader, false)?;
+        let file_caps = crate::registry::rpm::extract_rpm_file_caps(&main_hdr);
 
         // 3. Detect payload compression from magic bytes and stream CPIO directly into CAS
         let magic = reader
             .fill_buf()
             .map_err(|e| format!("failed reading .rpm payload magic: {}", e))?
             .to_vec();
-        if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        let res = if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
             let dec = StreamingDecoder::new(reader)
                 .map_err(|e| format!("rpm zstd payload init error: {}", e))?;
             self.extract_cpio_reader(dec, dest_dir)
@@ -1091,10 +1092,23 @@ impl Store {
                 "unsupported .rpm payload format (magic: {})",
                 preview.join(" ")
             ))
+        };
+        res?;
+        if !file_caps.is_empty() {
+            let caps_path = dest_dir.join(".graft-caps.json");
+            if let Ok(json) = serde_json::to_string_pretty(&file_caps) {
+                let _ = fs::write(&caps_path, json + "\n");
+            }
         }
+        Ok(())
     }
 
     /// Streaming SVR4 CPIO (`newc` `070701` / `crc` `070702`) extractor into CAS.
+    ///
+    /// Regular files, directories, symlinks, and hardlink groups are unpacked; special permission
+    /// bits (`0o7000`) and non-root `(uid, gid)` ownership are recorded in `.graft-modes.json` and
+    /// `.graft-owners.json` (and RPM `FILECAPS` in `.graft-caps.json`). Device nodes, sockets, and
+    /// FIFOs are intentionally skipped, matching `.deb`/tar extraction for unprivileged CAS stores.
     fn extract_cpio_reader<R: Read>(&self, mut reader: R, dest_dir: &Path) -> Result<(), String> {
         use std::os::unix::ffi::OsStrExt;
 
@@ -1618,6 +1632,15 @@ impl Store {
     /// Reads recorded non-root ownership (`uid`, `gid`) for files of an unpacked CAS package.
     pub fn load_package_owners(&self, pkg_sha256: &str) -> BTreeMap<String, (u64, u64)> {
         let p = self.package_dir(pkg_sha256).join(".graft-owners.json");
+        fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// Reads recorded POSIX file capabilities (from RPM `FILECAPS`) for an unpacked CAS package.
+    pub fn load_package_file_caps(&self, pkg_sha256: &str) -> BTreeMap<String, String> {
+        let p = self.package_dir(pkg_sha256).join(".graft-caps.json");
         fs::read_to_string(p)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())

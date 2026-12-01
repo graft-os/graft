@@ -668,6 +668,10 @@ const RPMSIGTAG_RSA: u32 = 268;
 const RPMSIGTAG_OPENPGP: u32 = 278;
 const RPMSIGTAG_PGP: u32 = 1002;
 const RPMSIGTAG_GPG: u32 = 1005;
+const RPMTAG_DIRINDEXES: u32 = 1116;
+const RPMTAG_BASENAMES: u32 = 1117;
+const RPMTAG_DIRNAMES: u32 = 1118;
+const RPMTAG_FILECAPS: u32 = 5010;
 const RPMTAG_PAYLOADDIGEST: u32 = 5092;
 const RPMTAG_PAYLOADDIGESTALGO: u32 = 5093;
 
@@ -750,17 +754,33 @@ impl<'a> RpmHeaderIndex<'a> {
     }
 
     fn get_first_u32(&self, wanted_tag: u32) -> Option<u32> {
+        self.get_u32_vec(wanted_tag).into_iter().next()
+    }
+
+    fn get_u32_vec(&self, wanted_tag: u32) -> Vec<u32> {
+        let mut out = Vec::new();
         for &(tag, dtype, offset, count) in &self.entries {
-            if tag == wanted_tag && dtype == RPM_INT32_TYPE && count >= 1 {
-                let b = self.store.get(offset..offset + 4)?;
-                return Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+            if tag == wanted_tag && dtype == RPM_INT32_TYPE {
+                for i in 0..count {
+                    let Some(off) = offset.checked_add(i * 4) else {
+                        break;
+                    };
+                    let Some(b) = self.store.get(off..off + 4) else {
+                        break;
+                    };
+                    out.push(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                }
+                break;
             }
         }
-        None
+        out
     }
 }
 
-fn read_rpm_header_bytes<R: Read>(reader: &mut R, align_to_8: bool) -> Result<Vec<u8>, String> {
+pub(crate) fn read_rpm_header_bytes<R: Read>(
+    reader: &mut R,
+    align_to_8: bool,
+) -> Result<Vec<u8>, String> {
     let mut intro = [0u8; 16];
     reader
         .read_exact(&mut intro)
@@ -793,6 +813,44 @@ fn read_rpm_header_bytes<R: Read>(reader: &mut R, align_to_8: bool) -> Result<Ve
         }
     }
     Ok(raw)
+}
+
+/// Extracts non-empty POSIX file capabilities (`RPMTAG_FILECAPS` 5010) from a parsed RPM main
+/// header, keyed by normalized rootfs-relative path (e.g. `usr/bin/ping` -> `cap_net_raw=p`).
+pub(crate) fn extract_rpm_file_caps(main_hdr: &[u8]) -> BTreeMap<String, String> {
+    let Ok(idx) = RpmHeaderIndex::parse(main_hdr) else {
+        return BTreeMap::new();
+    };
+    let caps = idx.get_strings(RPMTAG_FILECAPS);
+    if caps.is_empty() || caps.iter().all(|c| c.trim().is_empty()) {
+        return BTreeMap::new();
+    }
+    let basenames = idx.get_strings(RPMTAG_BASENAMES);
+    let dirnames = idx.get_strings(RPMTAG_DIRNAMES);
+    let dirindexes = idx.get_u32_vec(RPMTAG_DIRINDEXES);
+
+    let mut out = BTreeMap::new();
+    for (i, cap) in caps.into_iter().enumerate() {
+        let cap = cap.trim();
+        if cap.is_empty() {
+            continue;
+        }
+        let Some(base) = basenames.get(i) else {
+            continue;
+        };
+        let Some(&dir_idx) = dirindexes.get(i) else {
+            continue;
+        };
+        let Some(dir) = dirnames.get(dir_idx as usize) else {
+            continue;
+        };
+        let full = format!("{}{}", dir, base);
+        let rel = full.trim_start_matches('/');
+        if !rel.is_empty() && !rel.split('/').any(|c| c == "..") {
+            out.insert(rel.to_string(), cap.to_string());
+        }
+    }
+    out
 }
 
 fn run_gpgv_detached(
@@ -3050,5 +3108,33 @@ mod tests {
         assert!(err.contains("no OpenPGP signature"), "{}", err);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_rpm_file_caps_maps_paths_from_main_header() {
+        let dirnames = b"/usr/bin/\0/usr/sbin/\0";
+        let basenames = b"ping\0normal\0arping\0";
+        let dirindexes = [0u32, 0u32, 1u32]
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect::<Vec<_>>();
+        let filecaps = b"cap_net_raw=p\0\0cap_net_raw+ep\0";
+
+        let main_hdr = build_rpm_header(&[
+            (RPMTAG_DIRINDEXES, RPM_INT32_TYPE, &dirindexes, 3),
+            (RPMTAG_BASENAMES, RPM_STRING_ARRAY_TYPE, basenames, 3),
+            (RPMTAG_DIRNAMES, RPM_STRING_ARRAY_TYPE, dirnames, 2),
+            (RPMTAG_FILECAPS, RPM_STRING_ARRAY_TYPE, filecaps, 3),
+        ]);
+        let caps = extract_rpm_file_caps(&main_hdr);
+        assert_eq!(caps.len(), 2);
+        assert_eq!(
+            caps.get("usr/bin/ping").map(String::as_str),
+            Some("cap_net_raw=p")
+        );
+        assert_eq!(
+            caps.get("usr/sbin/arping").map(String::as_str),
+            Some("cap_net_raw+ep")
+        );
     }
 }

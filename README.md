@@ -211,7 +211,7 @@ cargo run -- develop examples/extra_repos.graft -c docker --version
 cargo run -- pkgbuild fetch aur:yay-bin          # vendor ./pkgbuilds/yay-bin (review it!)
 cargo run -- build examples/pkgbuild.graft && cargo run -- run examples/pkgbuild.graft
 
-# 9c. Vulnerability audit (OSV for Debian/Ubuntu/Alpine, Arch security tracker for Arch/CachyOS)
+# 9c. Vulnerability audit (OSV for Debian/Ubuntu/Alpine/openSUSE, Arch security tracker for Arch/CachyOS, updateinfo.xml for Fedora)
 cargo run -- audit                               # ./graft.lock (or resolve ./graft.graft)
 cargo run -- audit 'debian#openssl,curl' --min-severity high
 cargo run -- audit graft.lock --fixable --json   # CI: exits 1 on fixable >= --fail-on (high)
