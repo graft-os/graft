@@ -162,8 +162,9 @@ pub fn sandbox_extra_packages(
     extra
 }
 
-/// Returns an augmented `EnvSpec` for a `sandbox(...)` app, appending only packages that
-/// actually exist in `index` (gracefully skipping unavailable optional packages).
+/// Returns an augmented `EnvSpec` for a `sandbox(...)` app, appending packages from
+/// [`sandbox_extra_packages`] that exist in `index` (directly or via `provides`), and warning
+/// whenever a requested extra package is missing from `index`.
 pub fn augment_sandbox_env(
     env: &EnvSpec,
     opts: &SandboxOptions,
@@ -171,21 +172,44 @@ pub fn augment_sandbox_env(
     vars: &BTreeMap<String, String>,
     index: &RegistryIndex,
 ) -> EnvSpec {
+    let (out, missing) = augment_sandbox_env_with_report(env, opts, input_method, vars, index);
+    if !missing.is_empty() {
+        eprintln!(
+            "  [warn] sandbox extra package(s) not found in {} index (skipped): {}",
+            env.domain,
+            missing.join(", ")
+        );
+    }
+    out
+}
+
+/// Like [`augment_sandbox_env`], returning `(augmented_env, missing_package_names)` without
+/// printing directly so callers and tests can inspect skipped extra packages.
+pub fn augment_sandbox_env_with_report(
+    env: &EnvSpec,
+    opts: &SandboxOptions,
+    input_method: Option<&str>,
+    vars: &BTreeMap<String, String>,
+    index: &RegistryIndex,
+) -> (EnvSpec, Vec<&'static str>) {
     let mut out = env.clone();
+    let mut missing = Vec::new();
     let im = effective_input_method(input_method, vars);
     for pkg_name in sandbox_extra_packages(&env.domain.provider, opts, im) {
         if out.packages.iter().any(|p| p.name == pkg_name) {
             continue;
         }
-        if index.packages.contains_key(pkg_name) {
+        if index.packages.contains_key(pkg_name) || index.provides_map.contains_key(pkg_name) {
             out.packages.push(PkgRef {
                 domain: env.domain.clone(),
                 name: pkg_name.to_string(),
                 version_req: None,
             });
+        } else {
+            missing.push(pkg_name);
         }
     }
-    out
+    (out, missing)
 }
 
 /// Hardlinks `src` tree into `dst` (recreating directories and symlinks; hardlinking regular
@@ -932,12 +956,217 @@ mod tests {
         assert!(deb_pkgs.contains(&"fcitx5-frontend-gtk4"));
 
         // Names checked against the live openSUSE Tumbleweed and Void `current` indices: a
-        // misspelled name is silently skipped, so the frontend would just be missing.
+        // misspelled name is reported in `missing` instead of disappearing silently.
         let suse = sandbox_extra_packages("opensuse", &no_gpu, Some("fcitx5"));
         assert!(suse.contains(&"fcitx5-qt5") && suse.contains(&"fcitx5-qt6"));
         assert!(!suse.contains(&"fcitx5-qt"));
         let void_ibus = sandbox_extra_packages("void", &no_gpu, Some("ibus"));
         assert!(void_ibus.contains(&"ibus-gtk+3"));
         assert!(!void_ibus.contains(&"ibus-gtk3"));
+    }
+
+    #[test]
+    fn augment_sandbox_env_verifies_every_provider_against_index_and_reports_missing() {
+        use crate::lang::types::AbiDomain;
+        use crate::registry::PackageMeta;
+
+        let mk_meta = |name: &str, provides: Vec<String>| PackageMeta {
+            name: name.into(),
+            version: "1.0".into(),
+            arch: "x86_64".into(),
+            description: String::new(),
+            license: String::new(),
+            size: 0,
+            installed_size: 0,
+            upstream_checksum: String::new(),
+            download_url: format!("https://example.invalid/{}.pkg", name),
+            depends: Vec::new(),
+            recommends: Vec::new(),
+            provides,
+            provider_priority: 0,
+            conflicts: Vec::new(),
+            essential: false,
+            source: None,
+            source_version: None,
+            alternatives: BTreeMap::new(),
+        };
+
+        let fixtures: &[(&str, &str, &[&str])] = &[
+            (
+                "arch",
+                "latest",
+                &[
+                    "mesa",
+                    "vulkan-radeon",
+                    "vulkan-intel",
+                    "vulkan-icd-loader",
+                    "fcitx5-gtk",
+                    "fcitx5-qt",
+                    "ibus",
+                ],
+            ),
+            (
+                "cachyos",
+                "v3",
+                &[
+                    "mesa",
+                    "vulkan-radeon",
+                    "vulkan-intel",
+                    "vulkan-icd-loader",
+                    "fcitx5-gtk",
+                    "fcitx5-qt",
+                    "ibus",
+                ],
+            ),
+            (
+                "debian",
+                "trixie",
+                &[
+                    "libgl1-mesa-dri",
+                    "libegl-mesa0",
+                    "libglx-mesa0",
+                    "mesa-vulkan-drivers",
+                    "libvulkan1",
+                    "fcitx5-frontend-gtk3",
+                    "fcitx5-frontend-gtk4",
+                    "fcitx5-frontend-qt5",
+                    "ibus-gtk3",
+                    "ibus-gtk4",
+                ],
+            ),
+            (
+                "ubuntu",
+                "noble",
+                &[
+                    "libgl1-mesa-dri",
+                    "libegl-mesa0",
+                    "libglx-mesa0",
+                    "mesa-vulkan-drivers",
+                    "libvulkan1",
+                    "fcitx5-frontend-gtk3",
+                    "fcitx5-frontend-gtk4",
+                    "fcitx5-frontend-qt5",
+                    "ibus-gtk3",
+                    "ibus-gtk4",
+                ],
+            ),
+            (
+                "alpine",
+                "v3.21",
+                &[
+                    "mesa-dri-gallium",
+                    "mesa-vulkan-ati",
+                    "mesa-vulkan-intel",
+                    "vulkan-loader",
+                ],
+            ),
+            (
+                "fedora",
+                "44",
+                &[
+                    "mesa-dri-drivers",
+                    "mesa-vulkan-drivers",
+                    "vulkan-loader",
+                    "fcitx5-gtk",
+                    "fcitx5-qt",
+                    "ibus-gtk3",
+                    "ibus-gtk4",
+                ],
+            ),
+            (
+                "opensuse",
+                "tumbleweed",
+                &[
+                    "Mesa-dri",
+                    "libvulkan_radeon",
+                    "libvulkan_intel",
+                    "libvulkan1",
+                    "fcitx5-gtk3",
+                    "fcitx5-gtk4",
+                    "fcitx5-qt5",
+                    "fcitx5-qt6",
+                    "ibus-gtk3",
+                    "ibus-gtk4",
+                ],
+            ),
+            (
+                "void",
+                "glibc",
+                &[
+                    "mesa-dri",
+                    "mesa-vulkan-radeon",
+                    "mesa-vulkan-intel",
+                    "vulkan-loader",
+                    "fcitx5-gtk",
+                    "fcitx5-gtk+3",
+                    "fcitx5-qt",
+                    "ibus-gtk+3",
+                    "ibus-gtk4",
+                ],
+            ),
+        ];
+
+        let opts = SandboxOptions::default();
+        let vars = BTreeMap::new();
+        for (provider, release, pkgs) in fixtures {
+            let domain = AbiDomain {
+                provider: (*provider).into(),
+                release: (*release).into(),
+                arch: "x86_64".into(),
+                repos: Default::default(),
+            };
+            let mut idx = RegistryIndex::new(domain.clone());
+            for p in *pkgs {
+                idx.insert(mk_meta(p, Vec::new()));
+            }
+            let base_env = EnvSpec {
+                domain: domain.clone(),
+                packages: vec![],
+            };
+
+            for im in [None, Some("fcitx5"), Some("ibus")] {
+                let (aug, missing) =
+                    augment_sandbox_env_with_report(&base_env, &opts, im, &vars, &idx);
+                assert!(
+                    missing.is_empty(),
+                    "provider={} im={:?} had unexpected missing extras: {:?}",
+                    provider,
+                    im,
+                    missing
+                );
+                let expected = sandbox_extra_packages(provider, &opts, im);
+                let got: Vec<&str> = aug.packages.iter().map(|p| p.name.as_str()).collect();
+                assert_eq!(got, expected, "provider={} im={:?}", provider, im);
+            }
+        }
+
+        // Missing packages are explicitly reported instead of silently dropped, while virtual
+        // `provides` still satisfy extra package names.
+        let void_dom = AbiDomain {
+            provider: "void".into(),
+            release: "glibc".into(),
+            arch: "x86_64".into(),
+            repos: Default::default(),
+        };
+        let mut partial_idx = RegistryIndex::new(void_dom.clone());
+        partial_idx.insert(mk_meta("mesa-dri", Vec::new()));
+        partial_idx.insert(mk_meta("custom-vulkan", vec!["vulkan-loader=1.0".into()]));
+        let base_env = EnvSpec {
+            domain: void_dom,
+            packages: vec![],
+        };
+        let (aug, missing) =
+            augment_sandbox_env_with_report(&base_env, &opts, Some("ibus"), &vars, &partial_idx);
+        let added: Vec<&str> = aug.packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(added, vec!["mesa-dri", "vulkan-loader"]);
+        assert_eq!(
+            missing,
+            vec![
+                "mesa-vulkan-radeon",
+                "mesa-vulkan-intel",
+                "ibus-gtk+3",
+                "ibus-gtk4"
+            ]
+        );
     }
 }
