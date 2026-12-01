@@ -2,22 +2,102 @@
 
 use crate::lang::types::AbiDomain;
 use crate::registry::debian::{
-    require_signatures, verify_release_signature, warn_unverified_once, SignaturePolicy,
+    base64_decode_str, dearmor_keyring, require_signatures, verify_release_signature,
+    warn_unverified_once, SignaturePolicy,
 };
 use crate::registry::{
     cache_is_fresh, http_get_bytes, write_cache_atomic, PackageMeta, RegistryIndex,
 };
 use flate2::bufread::GzDecoder;
 use ruzstd::StreamingDecoder;
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Cursor, Read};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const FEDORA_MIRROR: &str = "https://dl.fedoraproject.org/pub/fedora/linux";
 /// End-of-life Fedora releases move here (frozen, so cached indices never expire).
 const FEDORA_ARCHIVE_MIRROR: &str = "https://archives.fedoraproject.org/pub/archive/fedora/linux";
 const OPENSUSE_MIRROR: &str = "https://download.opensuse.org";
+/// End-of-life openSUSE Leap releases move here (frozen, so cached indices never expire).
+const OPENSUSE_ARCHIVE_MIRROR: &str = "https://ftp5.gwdg.de/pub/opensuse/discontinued";
+
+/// Per-repository RPM package signature verification policy registered when loading RPM indices.
+#[derive(Debug, Clone)]
+struct RpmPkgSigPolicy {
+    distro: &'static str,
+    keyring: Option<PathBuf>,
+    keyring_hint: &'static str,
+    /// When `true` (Fedora, where `repomd.xml` is unsigned), missing keyring/gpgv fails under
+    /// `GRAFT_REQUIRE_SIGNATURES=1`.
+    required_when_strict: bool,
+}
+
+static RPM_PKG_POLICIES: Mutex<BTreeMap<String, RpmPkgSigPolicy>> = Mutex::new(BTreeMap::new());
+
+fn register_rpm_pkg_policy(base_url: &str, policy: RpmPkgSigPolicy) {
+    let key = base_url.trim_end_matches('/').to_string();
+    RPM_PKG_POLICIES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, policy);
+}
+
+fn lookup_rpm_pkg_policy(download_url: &str) -> Option<RpmPkgSigPolicy> {
+    let map = RPM_PKG_POLICIES.lock().unwrap_or_else(|p| p.into_inner());
+    map.iter()
+        .filter(|(base, _)| {
+            download_url.starts_with(base.as_str())
+                && download_url.as_bytes().get(base.len()) == Some(&b'/')
+        })
+        .max_by_key(|(base, _)| base.len())
+        .map(|(_, p)| p.clone())
+}
+
+fn env_path(var: &str) -> Option<PathBuf> {
+    std::env::var(var)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_fedora_keyring(release: &str, mirror: &str) -> Option<PathBuf> {
+    if let Some(p) = env_path("GRAFT_FEDORA_KEYRING") {
+        return Some(p);
+    }
+    // Auto-detect host Fedora GPG keys only when talking to official mirrors so local mock
+    // servers on Fedora hosts aren't forced to verify unsigned synthetic test RPMs.
+    if mirror == FEDORA_MIRROR || mirror == FEDORA_ARCHIVE_MIRROR {
+        let host_key = PathBuf::from(format!(
+            "/etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-{}-primary",
+            release
+        ));
+        if host_key.is_file() {
+            return Some(host_key);
+        }
+    }
+    None
+}
+
+fn resolve_opensuse_keyring(mirror: &str) -> Option<PathBuf> {
+    if let Some(p) = env_path("GRAFT_OPENSUSE_KEYRING") {
+        return Some(p);
+    }
+    if mirror == OPENSUSE_MIRROR || mirror == OPENSUSE_ARCHIVE_MIRROR {
+        let host_dir = PathBuf::from("/usr/lib/rpm/gnupg/keys");
+        if host_dir.is_dir()
+            && fs::read_dir(&host_dir)
+                .map(|mut rd| rd.next().is_some())
+                .unwrap_or(false)
+        {
+            return Some(host_dir);
+        }
+    }
+    None
+}
 
 fn env_mirror(var: &str, default: &str) -> String {
     std::env::var(var)
@@ -32,9 +112,14 @@ fn env_mirror(var: &str, default: &str) -> String {
 pub enum RpmSignature {
     /// Detached OpenPGP `repodata/repomd.xml.asc`, checked with `gpgv` under this policy.
     Detached(SignaturePolicy),
-    /// The distribution does not sign its repository metadata (Fedora signs packages only),
-    /// so integrity of the index relies on TLS.
-    UpstreamUnsigned { distro: &'static str },
+    /// The distribution does not sign its repository metadata (Fedora signs `.rpm` packages only).
+    /// When `pkg_keyring` is available, every downloaded `.rpm` is verified with `gpgv` +
+    /// `PAYLOADDIGEST`; otherwise index and packages rely on TLS only.
+    UpstreamUnsigned {
+        distro: &'static str,
+        pkg_keyring: Option<PathBuf>,
+        pkg_keyring_hint: &'static str,
+    },
 }
 
 /// One RPM-MD repository to fetch and merge into the `RegistryIndex`.
@@ -115,7 +200,16 @@ pub fn rpm_repo_plan(domain: &AbiDomain) -> Result<Vec<RpmRepo>, String> {
         "fedora" => {
             let mirror = env_mirror("GRAFT_FEDORA_MIRROR", FEDORA_MIRROR);
             let archive = env_mirror("GRAFT_FEDORA_ARCHIVE_MIRROR", FEDORA_ARCHIVE_MIRROR);
-            let sig = RpmSignature::UpstreamUnsigned { distro: "Fedora" };
+            let sig = RpmSignature::UpstreamUnsigned {
+                distro: "Fedora",
+                pkg_keyring: resolve_fedora_keyring(release, &mirror),
+                pkg_keyring_hint: "GRAFT_FEDORA_KEYRING",
+            };
+            let archive_sig = RpmSignature::UpstreamUnsigned {
+                distro: "Fedora",
+                pkg_keyring: resolve_fedora_keyring(release, &archive),
+                pkg_keyring_hint: "GRAFT_FEDORA_KEYRING",
+            };
             if release.eq_ignore_ascii_case("rawhide") {
                 plan.push(repo(
                     "rawhide".to_string(),
@@ -166,7 +260,7 @@ pub fn rpm_repo_plan(domain: &AbiDomain) -> Result<Vec<RpmRepo>, String> {
                         priority,
                         optional,
                         true,
-                        &sig,
+                        &archive_sig,
                     )));
                     plan.push(main);
                 }
@@ -174,11 +268,13 @@ pub fn rpm_repo_plan(domain: &AbiDomain) -> Result<Vec<RpmRepo>, String> {
         }
         "opensuse" => {
             let mirror = env_mirror("GRAFT_OPENSUSE_MIRROR", OPENSUSE_MIRROR);
+            let archive = env_mirror("GRAFT_OPENSUSE_ARCHIVE_MIRROR", OPENSUSE_ARCHIVE_MIRROR);
             let sig = RpmSignature::Detached(SignaturePolicy::Archive {
-                keyring: std::env::var("GRAFT_OPENSUSE_KEYRING")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from),
+                keyring: resolve_opensuse_keyring(&mirror),
+                keyring_hint: "GRAFT_OPENSUSE_KEYRING",
+            });
+            let archive_sig = RpmSignature::Detached(SignaturePolicy::Archive {
+                keyring: resolve_opensuse_keyring(&archive),
                 keyring_hint: "GRAFT_OPENSUSE_KEYRING",
             });
             let rel_lower = release.to_ascii_lowercase();
@@ -191,7 +287,38 @@ pub fn rpm_repo_plan(domain: &AbiDomain) -> Result<Vec<RpmRepo>, String> {
                         .then_some(rel_lower.as_str())
                 });
 
-            if rel_lower == "tumbleweed" || rel_lower == "latest" {
+            if let Some(date) = rel_lower
+                .strip_prefix("tumbleweed@")
+                .map(|d| d.trim())
+                .filter(|d| !d.is_empty())
+            {
+                if !date
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                {
+                    return Err(format!(
+                        "invalid openSUSE Tumbleweed snapshot '{}' (expected tumbleweed@YYYYMMDD)",
+                        release
+                    ));
+                }
+                let base_url = if arch == "x86_64" || arch == "i586" {
+                    format!("{}/history/{}/tumbleweed/repo/oss", mirror, date)
+                } else {
+                    format!(
+                        "{}/ports/{}/history/{}/tumbleweed/repo/oss",
+                        mirror, arch, date
+                    )
+                };
+                plan.push(repo(
+                    format!("opensuse-tumbleweed-{}-oss", date),
+                    base_url,
+                    format!("opensuse-tumbleweed-{}-oss-{}", date, arch),
+                    10,
+                    false,
+                    true,
+                    &sig,
+                ));
+            } else if rel_lower == "tumbleweed" || rel_lower == "latest" {
                 let base_url = if arch == "x86_64" || arch == "i586" {
                     format!("{}/tumbleweed/repo/oss", mirror)
                 } else {
@@ -238,47 +365,64 @@ pub fn rpm_repo_plan(domain: &AbiDomain) -> Result<Vec<RpmRepo>, String> {
                 ));
             } else if let Some(ver) = leap_ver {
                 let safe_ver = ver.replace(['/', ':'], "_");
-                plan.push(repo(
+                let mut leap_repos: Vec<(String, String, String, u32, bool, bool)> = vec![(
                     format!("opensuse-leap-{}-update-oss", ver),
-                    format!("{}/update/leap/{}/oss", mirror, ver),
+                    format!("update/leap/{}/oss", ver),
                     format!("opensuse-leap-{}-update-oss-{}", safe_ver, arch),
                     12,
                     true,
                     false,
-                    &sig,
-                ));
+                )];
                 if ver.starts_with("15.") {
-                    plan.push(repo(
+                    leap_repos.push((
                         format!("opensuse-leap-{}-update-sle", ver),
-                        format!("{}/update/leap/{}/sle", mirror, ver),
+                        format!("update/leap/{}/sle", ver),
                         format!("opensuse-leap-{}-update-sle-{}", safe_ver, arch),
                         12,
                         true,
                         false,
-                        &sig,
                     ));
-                    plan.push(repo(
+                    leap_repos.push((
                         format!("opensuse-leap-{}-update-backports", ver),
-                        format!("{}/update/leap/{}/backports", mirror, ver),
+                        format!("update/leap/{}/backports", ver),
                         format!("opensuse-leap-{}-update-backports-{}", safe_ver, arch),
                         11,
                         true,
                         false,
-                        &sig,
                     ));
                 }
-                plan.push(repo(
+                leap_repos.push((
                     format!("opensuse-leap-{}-oss", ver),
-                    format!("{}/distribution/leap/{}/repo/oss", mirror, ver),
+                    format!("distribution/leap/{}/repo/oss", ver),
                     format!("opensuse-leap-{}-oss-{}", safe_ver, arch),
                     10,
                     false,
                     true,
-                    &sig,
                 ));
+                for (name, rel_path, tag, priority, optional, immutable) in leap_repos {
+                    let mut main = repo(
+                        name.clone(),
+                        format!("{}/{}", mirror, rel_path),
+                        tag.clone(),
+                        priority,
+                        optional,
+                        immutable,
+                        &sig,
+                    );
+                    main.fallback = Some(Box::new(repo(
+                        format!("{} (archive)", name),
+                        format!("{}/{}", archive, rel_path),
+                        format!("{}-archive", tag),
+                        priority,
+                        optional,
+                        true,
+                        &archive_sig,
+                    )));
+                    plan.push(main);
+                }
             } else {
                 return Err(format!(
-                    "unknown openSUSE release '{}' (use \"tumbleweed\", \"slowroll\", or a Leap version like \"15.6\" / \"16.0\")",
+                    "unknown openSUSE release '{}' (use \"tumbleweed\", \"tumbleweed@YYYYMMDD\", \"slowroll\", or a Leap version like \"15.6\" / \"16.0\")",
                     release
                 ));
             }
@@ -323,6 +467,31 @@ pub fn load_rpm_index(
     })?;
 
     for (repo, primary_path) in fetched.into_iter().flatten() {
+        let pkg_policy = match &repo.signature {
+            RpmSignature::UpstreamUnsigned {
+                distro,
+                pkg_keyring,
+                pkg_keyring_hint,
+            } => Some(RpmPkgSigPolicy {
+                distro,
+                keyring: pkg_keyring.clone(),
+                keyring_hint: pkg_keyring_hint,
+                required_when_strict: true,
+            }),
+            RpmSignature::Detached(SignaturePolicy::Archive {
+                keyring,
+                keyring_hint,
+            }) => Some(RpmPkgSigPolicy {
+                distro: "openSUSE",
+                keyring: keyring.clone(),
+                keyring_hint,
+                required_when_strict: false,
+            }),
+            _ => None,
+        };
+        if let Some(p) = pkg_policy {
+            register_rpm_pkg_policy(&repo.base_url, p);
+        }
         parse_primary_xml_file(
             &primary_path,
             &repo.base_url,
@@ -451,10 +620,22 @@ fn fetch_rpm_repo(
 /// else: `primary.xml` and, through it, every package's checksum).
 fn verify_repomd_signature(repo: &RpmRepo, repomd: &[u8], cache_path: &Path) -> Result<(), String> {
     match &repo.signature {
-        RpmSignature::UpstreamUnsigned { distro } => {
+        RpmSignature::UpstreamUnsigned {
+            distro,
+            pkg_keyring,
+            pkg_keyring_hint,
+        } => {
+            let gpgv = crate::runtime::find_host_binary("gpgv");
+            let have_gpgv = gpgv.is_absolute() && gpgv.exists();
+            if pkg_keyring.is_some() && have_gpgv {
+                // Fedora signs individual `.rpm` packages rather than `repomd.xml`; every
+                // downloaded package will be OpenPGP + PAYLOADDIGEST verified against `pkg_keyring`.
+                return Ok(());
+            }
             let msg = format!(
-                "{} does not sign repomd.xml (only packages): the {} index is trusted on TLS only",
-                distro, repo.name
+                "{} does not sign repomd.xml (only packages) and no package keyring/`gpgv` is \
+                 available (set {}): the {} index and packages are trusted on TLS only",
+                distro, pkg_keyring_hint, repo.name
             );
             if require_signatures() {
                 return Err(format!("{} (GRAFT_REQUIRE_SIGNATURES=1)", msg));
@@ -480,6 +661,402 @@ fn verify_repomd_signature(repo: &RpmRepo, repomd: &[u8], cache_path: &Path) -> 
             }
         }
     }
+}
+
+const RPMSIGTAG_DSA: u32 = 267;
+const RPMSIGTAG_RSA: u32 = 268;
+const RPMSIGTAG_OPENPGP: u32 = 278;
+const RPMSIGTAG_PGP: u32 = 1002;
+const RPMSIGTAG_GPG: u32 = 1005;
+const RPMTAG_PAYLOADDIGEST: u32 = 5092;
+const RPMTAG_PAYLOADDIGESTALGO: u32 = 5093;
+
+const RPM_INT32_TYPE: u32 = 4;
+const RPM_STRING_TYPE: u32 = 6;
+const RPM_BIN_TYPE: u32 = 7;
+const RPM_STRING_ARRAY_TYPE: u32 = 8;
+
+/// Max RPM header size we will buffer in memory (64 MiB).
+const MAX_RPM_HEADER_BYTES: usize = 64 * 1024 * 1024;
+
+struct RpmHeaderIndex<'a> {
+    entries: Vec<(u32, u32, usize, usize)>,
+    store: &'a [u8],
+}
+
+impl<'a> RpmHeaderIndex<'a> {
+    fn parse(raw: &'a [u8]) -> Result<Self, String> {
+        if raw.len() < 16 || raw[0..4] != [0x8e, 0xad, 0xe8, 0x01] || raw[4..8] != [0, 0, 0, 0] {
+            return Err("invalid .rpm header magic".to_string());
+        }
+        let nindex = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+        let hsize = u32::from_be_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+        let store_start = 16usize
+            .checked_add(nindex.checked_mul(16).ok_or("rpm header index overflow")?)
+            .ok_or("rpm header index overflow")?;
+        if store_start.saturating_add(hsize) > raw.len() {
+            return Err("truncated .rpm header store".to_string());
+        }
+        let mut entries = Vec::with_capacity(nindex);
+        for idx in 0..nindex {
+            let off = 16 + idx * 16;
+            let tag = u32::from_be_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+            let dtype =
+                u32::from_be_bytes([raw[off + 4], raw[off + 5], raw[off + 6], raw[off + 7]]);
+            let val_off =
+                u32::from_be_bytes([raw[off + 8], raw[off + 9], raw[off + 10], raw[off + 11]])
+                    as usize;
+            let count =
+                u32::from_be_bytes([raw[off + 12], raw[off + 13], raw[off + 14], raw[off + 15]])
+                    as usize;
+            entries.push((tag, dtype, val_off, count));
+        }
+        Ok(Self {
+            entries,
+            store: &raw[store_start..store_start + hsize],
+        })
+    }
+
+    fn get_bin(&self, wanted_tag: u32) -> Option<&'a [u8]> {
+        for &(tag, dtype, offset, count) in &self.entries {
+            if tag == wanted_tag && dtype == RPM_BIN_TYPE {
+                let end = offset.checked_add(count)?;
+                return self.store.get(offset..end);
+            }
+        }
+        None
+    }
+
+    fn get_strings(&self, wanted_tag: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        for &(tag, dtype, mut offset, count) in &self.entries {
+            if tag == wanted_tag && (dtype == RPM_STRING_TYPE || dtype == RPM_STRING_ARRAY_TYPE) {
+                let n = if dtype == RPM_STRING_TYPE { 1 } else { count };
+                for _ in 0..n {
+                    if offset >= self.store.len() {
+                        break;
+                    }
+                    let rest = &self.store[offset..];
+                    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                    if let Ok(s) = std::str::from_utf8(&rest[..end]) {
+                        out.push(s.to_string());
+                    }
+                    offset = offset.saturating_add(end + 1);
+                }
+                break;
+            }
+        }
+        out
+    }
+
+    fn get_first_u32(&self, wanted_tag: u32) -> Option<u32> {
+        for &(tag, dtype, offset, count) in &self.entries {
+            if tag == wanted_tag && dtype == RPM_INT32_TYPE && count >= 1 {
+                let b = self.store.get(offset..offset + 4)?;
+                return Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+            }
+        }
+        None
+    }
+}
+
+fn read_rpm_header_bytes<R: Read>(reader: &mut R, align_to_8: bool) -> Result<Vec<u8>, String> {
+    let mut intro = [0u8; 16];
+    reader
+        .read_exact(&mut intro)
+        .map_err(|e| format!("invalid .rpm header intro: {}", e))?;
+    if intro[0..4] != [0x8e, 0xad, 0xe8, 0x01] || intro[4..8] != [0, 0, 0, 0] {
+        return Err("invalid .rpm archive: bad header magic".to_string());
+    }
+    let nindex = u32::from_be_bytes([intro[8], intro[9], intro[10], intro[11]]) as usize;
+    let hsize = u32::from_be_bytes([intro[12], intro[13], intro[14], intro[15]]) as usize;
+    let body_len = nindex
+        .checked_mul(16)
+        .and_then(|v| v.checked_add(hsize))
+        .ok_or_else(|| "invalid .rpm header length overflow".to_string())?;
+    if body_len > MAX_RPM_HEADER_BYTES {
+        return Err(format!("invalid .rpm header size ({} bytes)", body_len));
+    }
+    let mut raw = Vec::with_capacity(16 + body_len);
+    raw.extend_from_slice(&intro);
+    raw.resize(16 + body_len, 0);
+    reader
+        .read_exact(&mut raw[16..])
+        .map_err(|e| format!("truncated .rpm header body: {}", e))?;
+    if align_to_8 {
+        let pad = (8 - (body_len % 8)) % 8;
+        if pad > 0 {
+            let mut pad_buf = [0u8; 8];
+            reader
+                .read_exact(&mut pad_buf[..pad])
+                .map_err(|e| format!("truncated .rpm signature padding: {}", e))?;
+        }
+    }
+    Ok(raw)
+}
+
+fn run_gpgv_detached(
+    gpgv: &Path,
+    keyring: &Path,
+    sig_bytes: &[u8],
+    data_path: &Path,
+    tmp_dir: &Path,
+    tag: &str,
+) -> Result<bool, String> {
+    let sig_path = tmp_dir.join(format!(".tmp-rpmsig-{}.sig", tag));
+    let res = (|| {
+        fs::write(&sig_path, sig_bytes)
+            .map_err(|e| format!("write {}: {}", sig_path.display(), e))?;
+        let status = std::process::Command::new(gpgv)
+            .arg("--keyring")
+            .arg(keyring)
+            .arg(&sig_path)
+            .arg(data_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("failed running gpgv: {}", e))?;
+        Ok(status.success())
+    })();
+    let _ = fs::remove_file(&sig_path);
+    res
+}
+
+fn hash_reader_with_openpgp_algo<R: Read>(mut reader: R, algo: u32) -> Result<String, String> {
+    fn digest_stream<D: Digest + Write, R: Read>(
+        reader: &mut R,
+        mut hasher: D,
+    ) -> Result<String, String> {
+        std::io::copy(reader, &mut hasher)
+            .map_err(|e| format!("failed reading .rpm payload: {}", e))?;
+        Ok(hex::encode(hasher.finalize()))
+    }
+    match algo {
+        8 => digest_stream(&mut reader, Sha256::new()),
+        9 => digest_stream(&mut reader, Sha384::new()),
+        10 => digest_stream(&mut reader, Sha512::new()),
+        other => Err(format!(
+            "unsupported RPM PAYLOADDIGESTALGO {} (supported: 8=SHA256, 9=SHA384, 10=SHA512)",
+            other
+        )),
+    }
+}
+
+/// Verifies an `.rpm` file's embedded OpenPGP signature (`RSAHEADER`, `DSAHEADER`, `OPENPGP`, or
+/// legacy `PGP`/`GPG`) against `keyring` using `gpgv`, and for header-only signatures verifies the
+/// main header's `PAYLOADDIGEST` (tag 5092) against the compressed payload bytes so an attacker
+/// cannot swap the payload under a validly signed header.
+pub fn verify_rpm_file_with_keyring(
+    rpm_path: &Path,
+    keyring: &Path,
+    cache_dir: &Path,
+) -> Result<(), String> {
+    let gpgv = crate::runtime::find_host_binary("gpgv");
+    if !(gpgv.is_absolute() && gpgv.exists()) {
+        return Err("cannot verify RPM package signature: `gpgv` not found on host".to_string());
+    }
+    let cache_marker = cache_dir.join("rpm-pkg-keyring");
+    let keyring_bin = dearmor_keyring(keyring, &cache_marker)?;
+
+    let file =
+        fs::File::open(rpm_path).map_err(|e| format!("open {}: {}", rpm_path.display(), e))?;
+    let mut reader = BufReader::new(file);
+    let mut lead = [0u8; 96];
+    reader
+        .read_exact(&mut lead)
+        .map_err(|e| format!("invalid .rpm archive: truncated lead ({})", e))?;
+    if lead[0..4] != [0xed, 0xab, 0xee, 0xdb] {
+        return Err("invalid .rpm archive: missing RPM magic header".to_string());
+    }
+
+    let sig_raw = read_rpm_header_bytes(&mut reader, true)?;
+    let main_raw = read_rpm_header_bytes(&mut reader, false)?;
+
+    let sig_idx = RpmHeaderIndex::parse(&sig_raw)?;
+    let main_idx = RpmHeaderIndex::parse(&main_raw)?;
+
+    let mut header_sigs: Vec<Vec<u8>> = Vec::new();
+    if let Some(b) = sig_idx.get_bin(RPMSIGTAG_RSA) {
+        header_sigs.push(b.to_vec());
+    }
+    if let Some(b) = sig_idx.get_bin(RPMSIGTAG_DSA) {
+        header_sigs.push(b.to_vec());
+    }
+    for b64 in sig_idx.get_strings(RPMSIGTAG_OPENPGP) {
+        if let Some(decoded) = base64_decode_str(&b64) {
+            header_sigs.push(decoded);
+        }
+    }
+
+    let mut legacy_sigs: Vec<Vec<u8>> = Vec::new();
+    if let Some(b) = sig_idx.get_bin(RPMSIGTAG_PGP) {
+        legacy_sigs.push(b.to_vec());
+    }
+    if let Some(b) = sig_idx.get_bin(RPMSIGTAG_GPG) {
+        legacy_sigs.push(b.to_vec());
+    }
+
+    let tmp_dir = rpm_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"))
+        .to_path_buf();
+    let tag = format!(
+        "{}-{}",
+        std::process::id(),
+        &crate::store::sha256_hex(&main_raw)[..12]
+    );
+
+    if !header_sigs.is_empty() {
+        let hdr_path = tmp_dir.join(format!(".tmp-rpmhdr-{}.bin", tag));
+        let verified = (|| -> Result<bool, String> {
+            fs::write(&hdr_path, &main_raw)
+                .map_err(|e| format!("write {}: {}", hdr_path.display(), e))?;
+            for (i, sig) in header_sigs.iter().enumerate() {
+                if run_gpgv_detached(
+                    &gpgv,
+                    &keyring_bin,
+                    sig,
+                    &hdr_path,
+                    &tmp_dir,
+                    &format!("{}-h{}", tag, i),
+                )? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        let _ = fs::remove_file(&hdr_path);
+        if !verified? {
+            return Err(format!(
+                "RPM header OpenPGP signature verification FAILED (keyring: {})",
+                keyring.display()
+            ));
+        }
+
+        // A header-only signature authenticates the payload ONLY via PAYLOADDIGEST (tag 5092).
+        let digests = main_idx.get_strings(RPMTAG_PAYLOADDIGEST);
+        let expected_digest = digests
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "signed RPM main header is missing PAYLOADDIGEST (tag 5092); refusing unauthenticated payload"
+                    .to_string()
+            })?;
+        let algo = main_idx
+            .get_first_u32(RPMTAG_PAYLOADDIGESTALGO)
+            .unwrap_or(8);
+        let actual_digest = hash_reader_with_openpgp_algo(&mut reader, algo)?;
+        if !actual_digest.eq_ignore_ascii_case(expected_digest) {
+            return Err(format!(
+                "RPM PAYLOADDIGEST mismatch: signed header expects {}, compressed payload has {}",
+                expected_digest, actual_digest
+            ));
+        }
+        return Ok(());
+    }
+
+    if !legacy_sigs.is_empty() {
+        let combined_path = tmp_dir.join(format!(".tmp-rpmfull-{}.bin", tag));
+        let verified = (|| -> Result<bool, String> {
+            {
+                let mut f = fs::File::create(&combined_path)
+                    .map_err(|e| format!("create {}: {}", combined_path.display(), e))?;
+                f.write_all(&main_raw)
+                    .map_err(|e| format!("write {}: {}", combined_path.display(), e))?;
+                std::io::copy(&mut reader, &mut f)
+                    .map_err(|e| format!("copy payload {}: {}", combined_path.display(), e))?;
+            }
+            for (i, sig) in legacy_sigs.iter().enumerate() {
+                if run_gpgv_detached(
+                    &gpgv,
+                    &keyring_bin,
+                    sig,
+                    &combined_path,
+                    &tmp_dir,
+                    &format!("{}-p{}", tag, i),
+                )? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        let _ = fs::remove_file(&combined_path);
+        if !verified? {
+            return Err(format!(
+                "RPM legacy OpenPGP signature verification FAILED (keyring: {})",
+                keyring.display()
+            ));
+        }
+        return Ok(());
+    }
+
+    Err("RPM package has no OpenPGP signature in its signature header".to_string())
+}
+
+/// Verifies a downloaded `.rpm` package when a keyring is configured for its repository (Fedora
+/// primary verification; openSUSE defense-in-depth).
+pub fn verify_rpm_package_signature(
+    download_url: &str,
+    rpm_path: &Path,
+    cache_dir: &Path,
+) -> Result<(), String> {
+    let policy = lookup_rpm_pkg_policy(download_url).or_else(|| {
+        let fed_mirror = env_mirror("GRAFT_FEDORA_MIRROR", FEDORA_MIRROR);
+        let fed_archive = env_mirror("GRAFT_FEDORA_ARCHIVE_MIRROR", FEDORA_ARCHIVE_MIRROR);
+        if download_url.starts_with(&format!("{}/", fed_mirror))
+            || download_url.starts_with(&format!("{}/", fed_archive))
+        {
+            return Some(RpmPkgSigPolicy {
+                distro: "Fedora",
+                keyring: env_path("GRAFT_FEDORA_KEYRING"),
+                keyring_hint: "GRAFT_FEDORA_KEYRING",
+                required_when_strict: true,
+            });
+        }
+        let suse_mirror = env_mirror("GRAFT_OPENSUSE_MIRROR", OPENSUSE_MIRROR);
+        let suse_archive = env_mirror("GRAFT_OPENSUSE_ARCHIVE_MIRROR", OPENSUSE_ARCHIVE_MIRROR);
+        if download_url.starts_with(&format!("{}/", suse_mirror))
+            || download_url.starts_with(&format!("{}/", suse_archive))
+        {
+            return Some(RpmPkgSigPolicy {
+                distro: "openSUSE",
+                keyring: env_path("GRAFT_OPENSUSE_KEYRING"),
+                keyring_hint: "GRAFT_OPENSUSE_KEYRING",
+                required_when_strict: false,
+            });
+        }
+        None
+    });
+
+    let Some(policy) = policy else {
+        return Ok(());
+    };
+    let Some(keyring) = policy.keyring else {
+        if policy.required_when_strict && require_signatures() {
+            return Err(format!(
+                "{} RPM package signature NOT verified (set {}): refusing {} (GRAFT_REQUIRE_SIGNATURES=1)",
+                policy.distro, policy.keyring_hint, download_url
+            ));
+        }
+        return Ok(());
+    };
+    let gpgv = crate::runtime::find_host_binary("gpgv");
+    if !(gpgv.is_absolute() && gpgv.exists()) {
+        if policy.required_when_strict && require_signatures() {
+            return Err(format!(
+                "{} RPM package signature NOT verified (`gpgv` not found on host) for {} (GRAFT_REQUIRE_SIGNATURES=1)",
+                policy.distro, download_url
+            ));
+        }
+        warn_unverified_once(
+            "rpm-gpgv",
+            "RPM package signatures NOT verified (`gpgv` not found on host)",
+        );
+        return Ok(());
+    }
+    verify_rpm_file_with_keyring(rpm_path, &keyring, cache_dir)
+        .map_err(|e| format!("{} for {}", e, download_url))
 }
 
 /// Digest algorithms accepted for `repomd.xml` `<checksum type="...">` entries.
@@ -1679,5 +2256,295 @@ mod tests {
             assert!(fb.immutable, "archived releases are frozen");
             assert_ne!(fb.cache_file_tag, repo.cache_file_tag);
         }
+    }
+
+    #[test]
+    fn opensuse_tumbleweed_snapshots_and_leap_archive_fallback() {
+        let snap_x64 = AbiDomain {
+            provider: "opensuse".into(),
+            release: "tumbleweed@20261130".into(),
+            arch: "x86_64".into(),
+            repos: Default::default(),
+        };
+        let plan = rpm_repo_plan(&snap_x64).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert!(
+            plan[0]
+                .base_url
+                .ends_with("/history/20261130/tumbleweed/repo/oss"),
+            "{}",
+            plan[0].base_url
+        );
+        assert!(plan[0].immutable, "pinned snapshots must be immutable");
+
+        let snap_arm = AbiDomain {
+            provider: "opensuse".into(),
+            release: "tumbleweed@20261130".into(),
+            arch: "aarch64".into(),
+            repos: Default::default(),
+        };
+        let plan_arm = rpm_repo_plan(&snap_arm).unwrap();
+        assert!(plan_arm[0]
+            .base_url
+            .ends_with("/ports/aarch64/history/20261130/tumbleweed/repo/oss"));
+        assert!(plan_arm[0].immutable);
+
+        let bad_snap = AbiDomain {
+            provider: "opensuse".into(),
+            release: "tumbleweed@../etc".into(),
+            arch: "x86_64".into(),
+            repos: Default::default(),
+        };
+        assert!(rpm_repo_plan(&bad_snap).is_err());
+
+        let leap = AbiDomain {
+            provider: "opensuse".into(),
+            release: "15.5".into(),
+            arch: "x86_64".into(),
+            repos: Default::default(),
+        };
+        let leap_plan = rpm_repo_plan(&leap).unwrap();
+        assert!(!leap_plan.is_empty());
+        for repo in &leap_plan {
+            let fb = repo
+                .fallback
+                .as_deref()
+                .expect("Leap repos have a discontinued archive fallback");
+            assert!(
+                fb.base_url.starts_with(OPENSUSE_ARCHIVE_MIRROR)
+                    || std::env::var("GRAFT_OPENSUSE_ARCHIVE_MIRROR").is_ok()
+            );
+            assert!(fb.immutable);
+            assert_ne!(fb.cache_file_tag, repo.cache_file_tag);
+        }
+    }
+
+    fn build_rpm_header(entries: &[(u32, u32, &[u8], u32)]) -> Vec<u8> {
+        let mut store = Vec::new();
+        let mut idx = Vec::new();
+        for &(tag, dtype, bytes, count) in entries {
+            // Align INT32 entries to 4 bytes as RPM requires.
+            if dtype == RPM_INT32_TYPE {
+                while store.len() % 4 != 0 {
+                    store.push(0);
+                }
+            }
+            let offset = store.len() as u32;
+            store.extend_from_slice(bytes);
+            idx.extend_from_slice(&tag.to_be_bytes());
+            idx.extend_from_slice(&dtype.to_be_bytes());
+            idx.extend_from_slice(&offset.to_be_bytes());
+            idx.extend_from_slice(&count.to_be_bytes());
+        }
+        let mut hdr = Vec::with_capacity(16 + idx.len() + store.len());
+        hdr.extend_from_slice(&[0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0]);
+        hdr.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        hdr.extend_from_slice(&(store.len() as u32).to_be_bytes());
+        hdr.extend_from_slice(&idx);
+        hdr.extend_from_slice(&store);
+        hdr
+    }
+
+    fn assemble_rpm(sig_hdr: &[u8], main_hdr: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut rpm = vec![0u8; 96];
+        rpm[0..4].copy_from_slice(&[0xed, 0xab, 0xee, 0xdb]);
+        rpm.extend_from_slice(sig_hdr);
+        let sig_body_len = sig_hdr.len() - 16;
+        let pad = (8 - (sig_body_len % 8)) % 8;
+        rpm.extend(std::iter::repeat_n(0u8, pad));
+        rpm.extend_from_slice(main_hdr);
+        rpm.extend_from_slice(payload);
+        rpm
+    }
+
+    #[test]
+    fn rpm_package_openpgp_signature_and_payload_digest_verification() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let gpg = crate::runtime::find_host_binary("gpg");
+        let gpgv = crate::runtime::find_host_binary("gpgv");
+        if !(gpg.is_absolute() && gpg.exists() && gpgv.is_absolute() && gpgv.exists()) {
+            eprintln!("skipping: gpg/gpgv not installed");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "graft-rpm-sig-{}-{}",
+            std::process::id(),
+            &crate::store::sha256_hex(b"rpm-sig-test")[..8]
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let gnupg = dir.join("gnupg");
+        let cache = dir.join("cache");
+        let key_dir = dir.join("keydir");
+        fs::create_dir_all(&gnupg).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&key_dir).unwrap();
+        fs::set_permissions(&gnupg, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let status = std::process::Command::new(&gpg)
+            .env("GNUPGHOME", &gnupg)
+            .args([
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                "",
+                "--quick-generate-key",
+                "Graft Test <test@graft.invalid>",
+                "rsa2048",
+                "sign",
+                "never",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        if !status.success() {
+            eprintln!("skipping: gpg key generation unavailable in this environment");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let pub_asc = dir.join("pub.asc");
+        let exp = std::process::Command::new(&gpg)
+            .env("GNUPGHOME", &gnupg)
+            .args(["--batch", "--armor", "--export", "--output"])
+            .arg(&pub_asc)
+            .status()
+            .unwrap();
+        assert!(exp.success());
+        fs::copy(&pub_asc, key_dir.join("fedora.asc")).unwrap();
+
+        let sign_bytes = |data: &[u8], tag: &str| -> Vec<u8> {
+            let in_p = dir.join(format!("in-{}.bin", tag));
+            let sig_p = dir.join(format!("out-{}.sig", tag));
+            fs::write(&in_p, data).unwrap();
+            let st = std::process::Command::new(&gpg)
+                .env("GNUPGHOME", &gnupg)
+                .args([
+                    "--batch",
+                    "--yes",
+                    "--pinentry-mode",
+                    "loopback",
+                    "--passphrase",
+                    "",
+                    "--detach-sign",
+                    "--output",
+                ])
+                .arg(&sig_p)
+                .arg(&in_p)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            fs::read(&sig_p).unwrap()
+        };
+
+        let payload = b"synthetic compressed cpio payload bytes";
+        let payload_sha256 = format!("{}\0", hex::encode(Sha256::digest(payload)));
+        let payload_sha512 = format!("{}\0", hex::encode(Sha512::digest(payload)));
+
+        // 1. Valid RPM with RSAHEADER + SHA-256 PAYLOADDIGEST (both file keyring and directory keyring).
+        let main_sha256 = build_rpm_header(&[
+            (
+                RPMTAG_PAYLOADDIGEST,
+                RPM_STRING_ARRAY_TYPE,
+                payload_sha256.as_bytes(),
+                1,
+            ),
+            (
+                RPMTAG_PAYLOADDIGESTALGO,
+                RPM_INT32_TYPE,
+                &8u32.to_be_bytes(),
+                1,
+            ),
+        ]);
+        let sig_bytes = sign_bytes(&main_sha256, "sha256");
+        let sig_hdr = build_rpm_header(&[(
+            RPMSIGTAG_RSA,
+            RPM_BIN_TYPE,
+            &sig_bytes,
+            sig_bytes.len() as u32,
+        )]);
+        let rpm_ok = dir.join("ok-sha256.rpm");
+        fs::write(&rpm_ok, assemble_rpm(&sig_hdr, &main_sha256, payload)).unwrap();
+        verify_rpm_file_with_keyring(&rpm_ok, &pub_asc, &cache).expect("valid sha256 RPM");
+        verify_rpm_file_with_keyring(&rpm_ok, &key_dir, &cache)
+            .expect("valid sha256 RPM with directory keyring");
+
+        // 2. Valid RPM with RSAHEADER + SHA-512 PAYLOADDIGEST.
+        let main_sha512 = build_rpm_header(&[
+            (
+                RPMTAG_PAYLOADDIGEST,
+                RPM_STRING_ARRAY_TYPE,
+                payload_sha512.as_bytes(),
+                1,
+            ),
+            (
+                RPMTAG_PAYLOADDIGESTALGO,
+                RPM_INT32_TYPE,
+                &10u32.to_be_bytes(),
+                1,
+            ),
+        ]);
+        let sig_512 = sign_bytes(&main_sha512, "sha512");
+        let sig_hdr_512 =
+            build_rpm_header(&[(RPMSIGTAG_RSA, RPM_BIN_TYPE, &sig_512, sig_512.len() as u32)]);
+        let rpm_512 = dir.join("ok-sha512.rpm");
+        fs::write(&rpm_512, assemble_rpm(&sig_hdr_512, &main_sha512, payload)).unwrap();
+        verify_rpm_file_with_keyring(&rpm_512, &pub_asc, &cache).expect("valid sha512 RPM");
+
+        // 3. Swapped payload under validly signed header MUST fail PAYLOADDIGEST check!
+        let rpm_bad_payload = dir.join("bad-payload.rpm");
+        fs::write(
+            &rpm_bad_payload,
+            assemble_rpm(&sig_hdr, &main_sha256, b"attacker swapped payload"),
+        )
+        .unwrap();
+        let err = verify_rpm_file_with_keyring(&rpm_bad_payload, &pub_asc, &cache).unwrap_err();
+        assert!(err.contains("PAYLOADDIGEST mismatch"), "{}", err);
+
+        // 4. Tampered main header MUST fail OpenPGP signature verification!
+        let mut tampered_main = main_sha256.clone();
+        *tampered_main.last_mut().unwrap() ^= 0x01;
+        let rpm_bad_hdr = dir.join("bad-hdr.rpm");
+        fs::write(
+            &rpm_bad_hdr,
+            assemble_rpm(&sig_hdr, &tampered_main, payload),
+        )
+        .unwrap();
+        let err = verify_rpm_file_with_keyring(&rpm_bad_hdr, &pub_asc, &cache).unwrap_err();
+        assert!(err.contains("signature verification FAILED"), "{}", err);
+
+        // 5. Signed header without PAYLOADDIGEST MUST be rejected!
+        let main_no_digest = build_rpm_header(&[]);
+        let sig_no_digest = sign_bytes(&main_no_digest, "nodigest");
+        let sig_hdr_nd = build_rpm_header(&[(
+            RPMSIGTAG_RSA,
+            RPM_BIN_TYPE,
+            &sig_no_digest,
+            sig_no_digest.len() as u32,
+        )]);
+        let rpm_no_digest = dir.join("no-digest.rpm");
+        fs::write(
+            &rpm_no_digest,
+            assemble_rpm(&sig_hdr_nd, &main_no_digest, payload),
+        )
+        .unwrap();
+        let err = verify_rpm_file_with_keyring(&rpm_no_digest, &pub_asc, &cache).unwrap_err();
+        assert!(err.contains("missing PAYLOADDIGEST"), "{}", err);
+
+        // 6. Unsigned RPM MUST be rejected!
+        let empty_sig = build_rpm_header(&[]);
+        let rpm_unsigned = dir.join("unsigned.rpm");
+        fs::write(
+            &rpm_unsigned,
+            assemble_rpm(&empty_sig, &main_sha256, payload),
+        )
+        .unwrap();
+        let err = verify_rpm_file_with_keyring(&rpm_unsigned, &pub_asc, &cache).unwrap_err();
+        assert!(err.contains("no OpenPGP signature"), "{}", err);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

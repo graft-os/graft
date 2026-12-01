@@ -629,16 +629,49 @@ pub(crate) fn warn_unverified_once(hint: &'static str, msg: &str) {
 }
 
 /// `gpgv --keyring` needs binary OpenPGP packets; an ASCII-armored `.asc` key (what vendors
-/// usually publish) is converted into a cached binary copy next to the index cache.
-fn dearmor_keyring(key: &Path, cache_path: &Path) -> Result<std::path::PathBuf, String> {
-    let bytes =
-        fs::read(key).map_err(|e| format!("failed reading key {}: {}", key.display(), e))?;
-    let text = String::from_utf8_lossy(&bytes);
-    if !text.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
-        return Ok(key.to_path_buf());
-    }
-    let bin =
-        dearmor(&text).ok_or_else(|| format!("malformed ASCII-armored key {}", key.display()))?;
+/// usually publish) or a directory of keys (such as openSUSE's `/usr/lib/rpm/gnupg/keys/`) is
+/// converted into a cached binary keyring next to the index cache.
+pub(crate) fn dearmor_keyring(key: &Path, cache_path: &Path) -> Result<std::path::PathBuf, String> {
+    let bin = if key.is_dir() {
+        let mut files: Vec<std::path::PathBuf> = fs::read_dir(key)
+            .map_err(|e| format!("failed reading keyring dir {}: {}", key.display(), e))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        files.sort();
+        let mut combined = Vec::new();
+        for f in files {
+            let Ok(bytes) = fs::read(&f) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            if text.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
+                if let Some(decoded) = dearmor(&text) {
+                    combined.extend_from_slice(&decoded);
+                }
+            } else if f
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("gpg") || e.eq_ignore_ascii_case("pgp"))
+                .unwrap_or(false)
+            {
+                combined.extend_from_slice(&bytes);
+            }
+        }
+        if combined.is_empty() {
+            return Err(format!("no OpenPGP keys found in {}", key.display()));
+        }
+        combined
+    } else {
+        let bytes =
+            fs::read(key).map_err(|e| format!("failed reading key {}: {}", key.display(), e))?;
+        let text = String::from_utf8_lossy(&bytes);
+        if !text.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
+            return Ok(key.to_path_buf());
+        }
+        dearmor(&text).ok_or_else(|| format!("malformed ASCII-armored key {}", key.display()))?
+    };
     let dir = cache_path
         .parent()
         .map(|p| p.join("keys"))

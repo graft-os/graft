@@ -758,6 +758,13 @@ impl Store {
         if meta.download_url.ends_with(".xbps") {
             crate::registry::void::verify_package_signature(&meta.download_url, &dl_path)?;
         }
+        if meta.download_url.ends_with(".rpm") {
+            crate::registry::rpm::verify_rpm_package_signature(
+                &meta.download_url,
+                &dl_path,
+                &self.root.join("indices"),
+            )?;
+        }
 
         let pkg_dir = self.package_dir(&sha256);
         if !self.package_ready(&sha256) {
