@@ -1238,6 +1238,7 @@ pub fn parse_primary_xml_reader<R: BufRead>(
         Provides,
         Requires,
         Conflicts,
+        Obsoletes,
         Recommends,
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1274,6 +1275,7 @@ pub fn parse_primary_xml_reader<R: BufRead>(
     let mut provides: Vec<String> = Vec::new();
     let mut depends: Vec<String> = Vec::new();
     let mut conflicts: Vec<String> = Vec::new();
+    let mut obsoletes: Vec<String> = Vec::new();
     let mut recommends: Vec<String> = Vec::new();
 
     while let Some(ev) = scanner.next_event()? {
@@ -1304,6 +1306,7 @@ pub fn parse_primary_xml_reader<R: BufRead>(
                         provides.clear();
                         depends.clear();
                         conflicts.clear();
+                        obsoletes.clear();
                         recommends.clear();
                     }
                     continue;
@@ -1349,6 +1352,7 @@ pub fn parse_primary_xml_reader<R: BufRead>(
                     "provides" if !empty => section = Section::Provides,
                     "requires" if !empty => section = Section::Requires,
                     "conflicts" if !empty => section = Section::Conflicts,
+                    "obsoletes" if !empty => section = Section::Obsoletes,
                     "recommends" if !empty => section = Section::Recommends,
                     "entry" if section != Section::None => {
                         if let Some(ename) = attr_val(&attrs, "name") {
@@ -1367,10 +1371,24 @@ pub fn parse_primary_xml_reader<R: BufRead>(
                                     push_rpm_require(&mut depends, ename, flags, epoch, ver, rel);
                                 }
                                 Section::Conflicts => {
+                                    if ename.starts_with('(') && ename.ends_with(')') {
+                                        for c in translate_rpm_rich_conflict(ename) {
+                                            if !c.is_empty() && !conflicts.contains(&c) {
+                                                conflicts.push(c);
+                                            }
+                                        }
+                                    } else {
+                                        let spec = format_rpm_entry(ename, flags, epoch, ver, rel);
+                                        if !spec.is_empty() && !conflicts.contains(&spec) {
+                                            conflicts.push(spec);
+                                        }
+                                    }
+                                }
+                                Section::Obsoletes => {
                                     if !ename.starts_with('(') {
                                         let spec = format_rpm_entry(ename, flags, epoch, ver, rel);
-                                        if !spec.is_empty() {
-                                            conflicts.push(spec);
+                                        if !spec.is_empty() && !obsoletes.contains(&spec) {
+                                            obsoletes.push(spec);
                                         }
                                     }
                                 }
@@ -1436,7 +1454,7 @@ pub fn parse_primary_xml_reader<R: BufRead>(
                             }
                         }
                     }
-                    "provides" | "requires" | "conflicts" | "recommends" => {
+                    "provides" | "requires" | "conflicts" | "obsoletes" | "recommends" => {
                         section = Section::None;
                     }
                     "package" => {
@@ -1453,6 +1471,13 @@ pub fn parse_primary_xml_reader<R: BufRead>(
                             let (source, source_version) = parse_sourcerpm(sourcerpm.trim());
                             let download_url =
                                 format!("{}/{}", base_trimmed, location.trim_start_matches('/'));
+                            let mut pkg_conflicts = std::mem::take(&mut conflicts);
+                            for obs in std::mem::take(&mut obsoletes) {
+                                let target = crate::registry::strip_version_constraint(&obs);
+                                if target != pkg_name && !pkg_conflicts.contains(&obs) {
+                                    pkg_conflicts.push(obs);
+                                }
+                            }
                             index.insert(PackageMeta {
                                 name: pkg_name,
                                 version: std::mem::take(&mut version),
@@ -1467,7 +1492,7 @@ pub fn parse_primary_xml_reader<R: BufRead>(
                                 recommends: std::mem::take(&mut recommends),
                                 provides: std::mem::take(&mut provides),
                                 provider_priority,
-                                conflicts: std::mem::take(&mut conflicts),
+                                conflicts: pkg_conflicts,
                                 essential: false,
                                 source,
                                 source_version,
@@ -1579,9 +1604,62 @@ fn push_rpm_require(
 }
 
 /// Translates an RPM rich/boolean dependency like `(coreutils or coreutils-single)`,
-/// `(foo >= 1.0 and bar)`, `(a if b)`, `(a if b else c)`, `(a unless b)`, `(a with b)`
-/// into Graft solver dependency specs (each entry is a conjunction term; alternatives are `|`).
+/// `(foo >= 1.0 and bar)`, `(a or (b and c))`, `(a if b)`, `(a if b else c)`, `(a unless b)`,
+/// `(a with b)` into Graft solver dependency specs in CNF (each returned entry is a conjunction
+/// term; alternatives inside a term are joined by `|`).
 pub fn translate_rpm_rich_dep(raw: &str) -> Vec<String> {
+    let clauses = translate_rpm_rich_dep_cnf(raw);
+    let mut out = Vec::new();
+    for clause in clauses {
+        if !clause.is_empty() {
+            let joined = clause.join("|");
+            if !out.contains(&joined) {
+                out.push(joined);
+            }
+        }
+    }
+    out
+}
+
+/// Max CNF clauses emitted when distributing `or` over `and`/`with` so pathological nested
+/// expressions cannot cause exponential blowup.
+const MAX_RICH_CNF_CLAUSES: usize = 64;
+
+fn distribute_or_cnf(left: Vec<Vec<String>>, right: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    if left.is_empty() {
+        return right;
+    }
+    if right.is_empty() {
+        return left;
+    }
+    if left.len().saturating_mul(right.len()) > MAX_RICH_CNF_CLAUSES {
+        // Fallback: combine first clause of each side to stay bounded.
+        let mut combined = left[0].clone();
+        for lit in &right[0] {
+            if !combined.contains(lit) {
+                combined.push(lit.clone());
+            }
+        }
+        return vec![combined];
+    }
+    let mut out = Vec::with_capacity(left.len() * right.len());
+    for ca in &left {
+        for cb in &right {
+            let mut merged = ca.clone();
+            for lit in cb {
+                if !merged.contains(lit) {
+                    merged.push(lit.clone());
+                }
+            }
+            if !merged.is_empty() && !out.contains(&merged) {
+                out.push(merged);
+            }
+        }
+    }
+    out
+}
+
+fn translate_rpm_rich_dep_cnf(raw: &str) -> Vec<Vec<String>> {
     let s = strip_outer_parens(raw.trim());
     if s.is_empty() {
         return Vec::new();
@@ -1589,21 +1667,11 @@ pub fn translate_rpm_rich_dep(raw: &str) -> Vec<String> {
 
     // Handle top-level `if` / `unless` first (lowest precedence in RPM rich deps).
     if let Some((lhs, rhs)) = split_top_level_kw(s, "if") {
-        // `(A if B else C)`: if B isn't selected, C is required; emit `C|A` so either satisfies.
+        // `(A if B else C)`: if B isn't selected, C is required; distribute `C or A` in CNF.
         if let Some((_cond, else_branch)) = split_top_level_kw(rhs, "else") {
-            let left_alts = flatten_or_branch(lhs);
-            let else_alts = flatten_or_branch(else_branch);
-            let mut combined = else_alts;
-            for a in left_alts {
-                if !combined.contains(&a) {
-                    combined.push(a);
-                }
-            }
-            return if combined.is_empty() {
-                Vec::new()
-            } else {
-                vec![combined.join("|")]
-            };
+            let else_cnf = translate_rpm_rich_dep_cnf(else_branch);
+            let left_cnf = translate_rpm_rich_dep_cnf(lhs);
+            return distribute_or_cnf(else_cnf, left_cnf);
         }
         // `(A if B)` without `else` is a conditional enhancement (only triggered when B is present).
         return Vec::new();
@@ -1614,40 +1682,33 @@ pub fn translate_rpm_rich_dep(raw: &str) -> Vec<String> {
         let rhs_clean = split_top_level_kw(rhs, "else")
             .map(|(cond, _)| cond)
             .unwrap_or(rhs);
-        let mut alts = flatten_or_branch(lhs);
-        for b in flatten_or_branch(rhs_clean) {
-            if !alts.contains(&b) {
-                alts.push(b);
-            }
-        }
-        return if alts.is_empty() {
-            Vec::new()
-        } else {
-            vec![alts.join("|")]
-        };
+        let left_cnf = translate_rpm_rich_dep_cnf(lhs);
+        let right_cnf = translate_rpm_rich_dep_cnf(rhs_clean);
+        return distribute_or_cnf(left_cnf, right_cnf);
     }
 
-    // Top-level `and` / `with` splits into separate conjunctive requirements.
+    // Top-level `and` / `with` splits into separate conjunctive clauses.
     if let Some((lhs, rhs)) = split_top_level_kw(s, "and").or_else(|| split_top_level_kw(s, "with"))
     {
-        let mut out = translate_rpm_rich_dep(lhs);
-        out.extend(translate_rpm_rich_dep(rhs));
+        let mut out = translate_rpm_rich_dep_cnf(lhs);
+        for clause in translate_rpm_rich_dep_cnf(rhs) {
+            if !out.contains(&clause) {
+                out.push(clause);
+            }
+        }
         return out;
     }
 
     // Top-level `without`: require LHS (cannot express negative rich dep directly as a requirement).
     if let Some((lhs, _rhs)) = split_top_level_kw(s, "without") {
-        return translate_rpm_rich_dep(lhs);
+        return translate_rpm_rich_dep_cnf(lhs);
     }
 
-    // Top-level `or`: join alternatives with `|`.
-    if split_top_level_kw(s, "or").is_some() {
-        let alts = flatten_or_branch(s);
-        return if alts.is_empty() {
-            Vec::new()
-        } else {
-            vec![alts.join("|")]
-        };
+    // Top-level `or`: distribute over any inner `and`/`with` clauses in CNF.
+    if let Some((lhs, rhs)) = split_top_level_kw(s, "or") {
+        let left_cnf = translate_rpm_rich_dep_cnf(lhs);
+        let right_cnf = translate_rpm_rich_dep_cnf(rhs);
+        return distribute_or_cnf(left_cnf, right_cnf);
     }
 
     // Single atomic spec inside parens (e.g. `bash >= 5.0`).
@@ -1655,26 +1716,37 @@ pub fn translate_rpm_rich_dep(raw: &str) -> Vec<String> {
     if atom.is_empty() || is_ignored_rpm_require(&atom) {
         Vec::new()
     } else {
-        vec![atom]
+        vec![vec![atom]]
     }
 }
 
-fn flatten_or_branch(expr: &str) -> Vec<String> {
-    let s = strip_outer_parens(expr.trim());
+/// Translates a parenthesized RPM `<rpm:conflicts>` entry into individual conflict specs.
+///
+/// In RPM, `Conflicts: (A or B)` means the package cannot co-exist with `A` and cannot co-exist
+/// with `B`; a parenthesized single atom `(foo >= 1.0)` normalizes to `foo>=1.0`. Conjunctive
+/// conflicts (`(A and B)` / `(A with B)`) only forbid having both together and are skipped to
+/// avoid false single-package conflicts.
+pub fn translate_rpm_rich_conflict(raw: &str) -> Vec<String> {
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty() {
+        return Vec::new();
+    }
     if let Some((lhs, rhs)) = split_top_level_kw(s, "or") {
-        let mut out = flatten_or_branch(lhs);
-        for item in flatten_or_branch(rhs) {
+        let mut out = translate_rpm_rich_conflict(lhs);
+        for item in translate_rpm_rich_conflict(rhs) {
             if !out.contains(&item) {
                 out.push(item);
             }
         }
         return out;
     }
-    if let Some((lhs, _rhs)) =
-        split_top_level_kw(s, "and").or_else(|| split_top_level_kw(s, "with"))
+    if split_top_level_kw(s, "and").is_some()
+        || split_top_level_kw(s, "with").is_some()
+        || split_top_level_kw(s, "without").is_some()
+        || split_top_level_kw(s, "if").is_some()
+        || split_top_level_kw(s, "unless").is_some()
     {
-        // Best-effort approximation inside an OR branch: take the primary LHS term.
-        return flatten_or_branch(lhs);
+        return Vec::new();
     }
     let atom = normalize_rpm_rich_atom(s);
     if atom.is_empty() || is_ignored_rpm_require(&atom) {
@@ -1808,58 +1880,24 @@ impl<R: BufRead> XmlScanner<R> {
                 }
             }
 
-            // Read tag body up to `>`.
+            // Read tag body up to the matching unquoted `>` (handling quoted `>` inside
+            // attributes, `<!-- ... -->`, `<![CDATA[...]]>`, and `<!DOCTYPE ... [ ... ]>`).
             self.pending_tag = false;
             self.buf.clear();
-            let n = self
-                .reader
-                .read_until(b'>', &mut self.buf)
-                .map_err(|e| format!("xml tag read error: {}", e))?;
-            if n == 0 {
+            if !self.read_tag_body()? {
                 return Ok(None);
             }
-            if self.buf.last() == Some(&b'>') {
-                self.buf.pop();
-            }
 
-            // Handle comments `<!-- ... -->` spanning `>` characters.
             if self.buf.starts_with(b"!--") {
-                while !self.buf.ends_with(b"--") {
-                    self.buf.push(b'>');
-                    let more = self
-                        .reader
-                        .read_until(b'>', &mut self.buf)
-                        .map_err(|e| format!("xml comment read error: {}", e))?;
-                    if more == 0 {
-                        return Ok(None);
-                    }
-                    if self.buf.last() == Some(&b'>') {
-                        self.buf.pop();
-                    }
-                }
                 continue;
             }
-            // Handle CDATA `<![CDATA[...]]>`
             if self.buf.starts_with(b"![CDATA[") {
-                while !self.buf.ends_with(b"]]") {
-                    self.buf.push(b'>');
-                    let more = self
-                        .reader
-                        .read_until(b'>', &mut self.buf)
-                        .map_err(|e| format!("xml cdata read error: {}", e))?;
-                    if more == 0 {
-                        return Ok(None);
-                    }
-                    if self.buf.last() == Some(&b'>') {
-                        self.buf.pop();
-                    }
-                }
                 let inner = &self.buf[8..self.buf.len().saturating_sub(2)];
                 return Ok(Some(XmlEvent::Text(
                     String::from_utf8_lossy(inner).into_owned(),
                 )));
             }
-            // Skip XML declarations `<?...?>` and DOCTYPE `<!...>`
+            // Skip XML declarations `<?...?>` and DOCTYPE/entity declarations `<!...>`
             if self.buf.starts_with(b"?") || self.buf.starts_with(b"!") {
                 continue;
             }
@@ -1881,6 +1919,86 @@ impl<R: BufRead> XmlScanner<R> {
                 continue;
             }
             return Ok(Some(XmlEvent::Start { name, attrs, empty }));
+        }
+    }
+
+    /// Reads bytes after `<` into `self.buf` (excluding the closing `>`), respecting quoted
+    /// attribute values (`"` / `'`), comments (`-->`), CDATA (`]]>`), processing instructions
+    /// (`?>`), and DOCTYPE internal subsets (`[...]`). Returns `Ok(false)` on EOF.
+    fn read_tag_body(&mut self) -> Result<bool, String> {
+        let mut quote: Option<u8> = None;
+        let mut bracket_depth: usize = 0;
+        let mut saw_any = false;
+
+        loop {
+            let chunk = self
+                .reader
+                .fill_buf()
+                .map_err(|e| format!("xml tag read error: {}", e))?;
+            if chunk.is_empty() {
+                return Ok(saw_any);
+            }
+            saw_any = true;
+
+            let mut consumed = 0usize;
+            let mut done = false;
+            for &b in chunk {
+                consumed += 1;
+                if self.buf.starts_with(b"!--") {
+                    if b == b'>' && self.buf.ends_with(b"--") {
+                        done = true;
+                        break;
+                    }
+                    self.buf.push(b);
+                    continue;
+                }
+                if self.buf.starts_with(b"![CDATA[") {
+                    if b == b'>' && self.buf.ends_with(b"]]") {
+                        done = true;
+                        break;
+                    }
+                    self.buf.push(b);
+                    continue;
+                }
+                if self.buf.starts_with(b"?") {
+                    if b == b'>' && self.buf.ends_with(b"?") {
+                        done = true;
+                        break;
+                    }
+                    self.buf.push(b);
+                    continue;
+                }
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                    self.buf.push(b);
+                    continue;
+                }
+                match b {
+                    b'"' | b'\'' => {
+                        quote = Some(b);
+                        self.buf.push(b);
+                    }
+                    b'[' if self.buf.starts_with(b"!") => {
+                        bracket_depth += 1;
+                        self.buf.push(b);
+                    }
+                    b']' if self.buf.starts_with(b"!") => {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                        self.buf.push(b);
+                    }
+                    b'>' if bracket_depth == 0 => {
+                        done = true;
+                        break;
+                    }
+                    _ => self.buf.push(b),
+                }
+            }
+            self.reader.consume(consumed);
+            if done {
+                return Ok(true);
+            }
         }
     }
 }
@@ -2190,12 +2308,101 @@ mod tests {
             translate_rpm_rich_dep("(foo >= 1.2 and bar)"),
             vec!["foo>=1.2", "bar"]
         );
+        // Exact CNF distribution: `A or (B and C)` == `(A or B) and (A or C)`.
+        assert_eq!(
+            translate_rpm_rich_dep("(glibc-minimal or (glibc-langpack and tzdata))"),
+            vec!["glibc-minimal|glibc-langpack", "glibc-minimal|tzdata"]
+        );
+        assert_eq!(
+            translate_rpm_rich_dep("((a and b) or (c with d))"),
+            vec!["a|c", "a|d", "b|c", "b|d"]
+        );
         assert!(translate_rpm_rich_dep("(langpack-ko if glibc-all-langpacks)").is_empty());
         assert_eq!(
             translate_rpm_rich_dep("(foo if bar else baz)"),
             vec!["baz|foo"]
         );
         assert_eq!(translate_rpm_rich_dep("(foo unless bar)"), vec!["foo|bar"]);
+        assert_eq!(
+            translate_rpm_rich_conflict("(old-a or old-b < 2.0)"),
+            vec!["old-a", "old-b<2.0"]
+        );
+        assert_eq!(
+            translate_rpm_rich_conflict("(legacy >= 1.0)"),
+            vec!["legacy>=1.0"]
+        );
+        assert!(translate_rpm_rich_conflict("(a and b)").is_empty());
+    }
+
+    #[test]
+    fn xml_scanner_handles_quoted_gt_doctype_subset_rich_conflicts_and_obsoletes() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE metadata [
+  <!ENTITY unused "ignored">
+]>
+<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm">
+  <package type="rpm">
+    <name>app</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="2.0" rel="1.fc44"/>
+    <summary note="a > b">Test > summary</summary>
+    <location href="Packages/a/app-2.0-1.fc44.x86_64.rpm"/>
+    <format>
+      <rpm:requires>
+        <rpm:entry name="(opt-a or (need-b >= 1.0 and need-c))"/>
+      </rpm:requires>
+      <rpm:conflicts>
+        <rpm:entry name="(bad-x or bad-y < 2.0)"/>
+      </rpm:conflicts>
+      <rpm:obsoletes>
+        <rpm:entry name="legacy-app" flags="LT" epoch="0" ver="2.0" rel="0"/>
+        <rpm:entry name="app" flags="LT" epoch="0" ver="2.0" rel="0"/>
+      </rpm:obsoletes>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>need-b</name><arch>x86_64</arch><version epoch="0" ver="1.5" rel="1"/>
+    <location href="Packages/n/need-b.rpm"/>
+  </package>
+  <package type="rpm">
+    <name>need-c</name><arch>x86_64</arch><version epoch="0" ver="1.0" rel="1"/>
+    <location href="Packages/n/need-c.rpm"/>
+  </package>
+  <package type="rpm">
+    <name>legacy-app</name><arch>x86_64</arch><version epoch="0" ver="1.0" rel="1"/>
+    <location href="Packages/l/legacy-app.rpm"/>
+  </package>
+</metadata>"#;
+        let domain = AbiDomain {
+            provider: "fedora".into(),
+            release: "44".into(),
+            arch: "x86_64".into(),
+            repos: Default::default(),
+        };
+        let mut idx = RegistryIndex::new(domain);
+        parse_primary_xml_reader(
+            Cursor::new(xml.as_bytes()),
+            "https://example.invalid/os",
+            "x86_64",
+            10,
+            &mut idx,
+        )
+        .unwrap();
+
+        let app = idx
+            .get_latest("app")
+            .expect("app parsed despite raw > in attr");
+        assert_eq!(app.depends, vec!["opt-a|need-b>=1.0", "opt-a|need-c"]);
+        assert_eq!(
+            app.conflicts,
+            vec!["bad-x", "bad-y<2.0", "legacy-app<2.0-0"]
+        );
+        // Because `opt-a` is absent, CNF distribution pulls BOTH `need-b` and `need-c`.
+        let g = solver::resolve(&idx, &["app".into()]).unwrap();
+        let names: Vec<&str> = g.packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["app", "need-b", "need-c"]);
+        // Obsoleted `legacy-app` cannot be co-installed with `app`.
+        assert!(solver::resolve(&idx, &["app".into(), "legacy-app".into()]).is_err());
     }
 
     #[test]
