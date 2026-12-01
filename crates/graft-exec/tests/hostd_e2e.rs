@@ -13,13 +13,27 @@ fn hostd_transfers_fds_translates_env_and_propagates_exit_code() {
     fs::create_dir_all(sandbox_root.join("usr/share/ghostty")).unwrap();
     let sock = base.join("hostd.sock");
 
-    let mut daemon = Command::new(exe)
+    let mut daemon_cmd = Command::new(exe);
+    daemon_cmd
         .args(["--hostd", "--socket", sock.to_str().unwrap()])
         .env_remove("GTK_PATH")
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn graft-exec --hostd");
+        .stderr(Stdio::piped());
+    // Simulate a daemon started under nohup/autostart with SIGHUP ignored; host shells spawned by
+    // hostd must still reset SIGHUP to SIG_DFL so client disconnect tears them down.
+    {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn signal(sig: std::ffi::c_int, handler: usize) -> usize;
+        }
+        unsafe {
+            daemon_cmd.pre_exec(|| {
+                signal(1, 1); // SIGHUP -> SIG_IGN
+                Ok(())
+            });
+        }
+    }
+    let mut daemon = daemon_cmd.spawn().expect("spawn graft-exec --hostd");
 
     // Wait for socket to appear
     for _ in 0..40 {
@@ -98,8 +112,19 @@ fn hostd_transfers_fds_translates_env_and_propagates_exit_code() {
         .spawn()
         .expect("spawn long-running host client");
 
-    // Wait briefly for child to install trap
-    thread::sleep(Duration::from_millis(200));
+    // Wait until the child shell has installed its trap and emitted READY.
+    {
+        use std::io::{BufRead, BufReader};
+        let stdout = client.stdout.take().expect("piped stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        assert!(
+            line.contains("READY"),
+            "host child did not signal READY (got {:?})",
+            line
+        );
+    }
     let _ = client.kill();
     let _ = client.wait();
 

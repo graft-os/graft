@@ -29,6 +29,13 @@ const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
 const SIGHUP: c_int = 1;
+const SIGINT: c_int = 2;
+const SIGQUIT: c_int = 3;
+const SIGPIPE: c_int = 13;
+const SIGTERM: c_int = 15;
+const SIGTSTP: c_int = 20;
+const SIGTTIN: c_int = 21;
+const SIGTTOU: c_int = 22;
 const WNOHANG: c_int = 1;
 const POLLIN: c_short = 0x0001;
 const POLLERR: c_short = 0x0008;
@@ -521,6 +528,14 @@ fn handle_client(mut stream: UnixStream) -> Result<(), String> {
         // Host child process (outside bwrap, no PR_SET_NO_NEW_PRIVS -> sudo works natively!)
         unsafe {
             let _ = close(sock_fd);
+            // Reset inherited signal dispositions so a daemon started with SIG_IGN (e.g. under
+            // nohup, autostart, or a non-interactive supervisor) does not pass ignored SIGHUP or
+            // job-control signals into the fresh host shell session.
+            for sig in [
+                SIGHUP, SIGINT, SIGQUIT, SIGPIPE, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU,
+            ] {
+                signal(sig, SIG_DFL);
+            }
             let _ = setsid();
             if isatty(fds[0]) == 1 {
                 let _ = ioctl(fds[0], TIOCSCTTY, 0 as c_int);
