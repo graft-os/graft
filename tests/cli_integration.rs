@@ -1653,6 +1653,796 @@ let dev = shell {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn cli_mock_http_failure_paths_and_signatures() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use sha2::{Digest, Sha256, Sha512};
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let make_targz = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            for (path, data) in entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, path, *data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&tar_buf).unwrap();
+        gz.finish().unwrap()
+    };
+    let gzip_bytes = |data: &[u8]| -> Vec<u8> {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(data).unwrap();
+        gz.finish().unwrap()
+    };
+    let sha256_hex = |data: &[u8]| -> String { hex::encode(Sha256::digest(data)) };
+    let sha512_hex = |data: &[u8]| -> String { hex::encode(Sha512::digest(data)) };
+
+    let make_cpio_entry = |name: &str, mode: u32, ino: u32, data: &[u8]| -> Vec<u8> {
+        let name_bytes = name.as_bytes();
+        let namesize = name_bytes.len() + 1;
+        let hdr = format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            ino,
+            mode,
+            0u32,
+            0u32,
+            1u32,
+            0u32,
+            data.len() as u32,
+            1u32,
+            1u32,
+            0u32,
+            0u32,
+            namesize as u32,
+            0u32
+        );
+        let mut out = hdr.into_bytes();
+        out.extend_from_slice(name_bytes);
+        out.push(0);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    };
+    let build_rpm_header = |entries: &[(u32, u32, &[u8], u32)]| -> Vec<u8> {
+        let mut store = Vec::new();
+        let mut idx = Vec::new();
+        for &(tag, dtype, bytes, count) in entries {
+            if dtype == 4 {
+                while store.len() % 4 != 0 {
+                    store.push(0);
+                }
+            }
+            let offset = store.len() as u32;
+            store.extend_from_slice(bytes);
+            idx.extend_from_slice(&tag.to_be_bytes());
+            idx.extend_from_slice(&dtype.to_be_bytes());
+            idx.extend_from_slice(&offset.to_be_bytes());
+            idx.extend_from_slice(&count.to_be_bytes());
+        }
+        let mut hdr = Vec::with_capacity(16 + idx.len() + store.len());
+        hdr.extend_from_slice(&[0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0]);
+        hdr.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        hdr.extend_from_slice(&(store.len() as u32).to_be_bytes());
+        hdr.extend_from_slice(&idx);
+        hdr.extend_from_slice(&store);
+        hdr
+    };
+    let assemble_rpm = |sig_hdr: &[u8], main_hdr: &[u8], payload: &[u8]| -> Vec<u8> {
+        let mut rpm = vec![0u8; 96];
+        rpm[0..4].copy_from_slice(&[0xed, 0xab, 0xee, 0xdb]);
+        rpm.extend_from_slice(sig_hdr);
+        let pad = (8 - ((sig_hdr.len() - 16) % 8)) % 8;
+        rpm.extend(std::iter::repeat_n(0u8, pad));
+        rpm.extend_from_slice(main_hdr);
+        rpm.extend_from_slice(payload);
+        rpm
+    };
+
+    let tmp = temp_dir("mock-failure-paths");
+    fs::create_dir_all(&tmp).unwrap();
+
+    // Generate RSA keypair for Void `.sig2` tests (when openssl is available).
+    let openssl = which("openssl");
+    let void_keys = openssl.as_ref().and_then(|ossl| {
+        let key = tmp.join("void.key");
+        let pubkey = tmp.join("void.pub.pem");
+        let ok = |args: &[&std::ffi::OsStr]| {
+            Command::new(ossl)
+                .args(args)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        let generated = ok(&[
+            "genpkey".as_ref(),
+            "-algorithm".as_ref(),
+            "RSA".as_ref(),
+            "-pkeyopt".as_ref(),
+            "rsa_keygen_bits:2048".as_ref(),
+            "-out".as_ref(),
+            key.as_os_str(),
+        ]) && ok(&[
+            "pkey".as_ref(),
+            "-in".as_ref(),
+            key.as_os_str(),
+            "-pubout".as_ref(),
+            "-out".as_ref(),
+            pubkey.as_os_str(),
+        ]);
+        generated.then_some((ossl.clone(), key, pubkey))
+    });
+    let sign_void = |bytes: &[u8], name: &str| -> Option<Vec<u8>> {
+        let (ossl, key, _) = void_keys.as_ref()?;
+        let p = tmp.join(format!("{}.xbps", name));
+        let s = tmp.join(format!("{}.sig2", name));
+        fs::write(&p, bytes).ok()?;
+        let ok = Command::new(ossl)
+            .args(["dgst", "-sha256", "-sign"])
+            .arg(key)
+            .arg("-out")
+            .arg(&s)
+            .arg(&p)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false);
+        ok.then(|| fs::read(&s).unwrap())
+    };
+
+    // Generate GPG keypair for RPM + repomd.xml.asc tests (when gpg & gpgv are available).
+    let gpg_tools = which("gpg").zip(which("gpgv")).and_then(|(gpg, _gpgv)| {
+        let gnupg = tmp.join("gnupg");
+        fs::create_dir_all(&gnupg).ok()?;
+        fs::set_permissions(&gnupg, fs::Permissions::from_mode(0o700)).ok()?;
+        let ok = Command::new(&gpg)
+            .env("GNUPGHOME", &gnupg)
+            .args([
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                "",
+                "--quick-generate-key",
+                "Graft Integration <it@graft.invalid>",
+                "rsa2048",
+                "sign",
+                "never",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return None;
+        }
+        let pub_asc = tmp.join("rpm-pub.asc");
+        let exp = Command::new(&gpg)
+            .env("GNUPGHOME", &gnupg)
+            .args(["--batch", "--armor", "--export", "--output"])
+            .arg(&pub_asc)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        exp.then_some((gpg, gnupg, pub_asc))
+    });
+    let sign_gpg = |data: &[u8], tag: &str| -> Option<Vec<u8>> {
+        let (gpg, gnupg, _) = gpg_tools.as_ref()?;
+        let inp = tmp.join(format!("gpg-in-{}.bin", tag));
+        let outp = tmp.join(format!("gpg-out-{}.sig", tag));
+        fs::write(&inp, data).ok()?;
+        let ok = Command::new(gpg)
+            .env("GNUPGHOME", gnupg)
+            .args([
+                "--batch",
+                "--yes",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                "",
+                "--detach-sign",
+                "--output",
+            ])
+            .arg(&outp)
+            .arg(&inp)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        ok.then(|| fs::read(&outp).unwrap())
+    };
+
+    let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
+
+    // --- Void fixtures: missing .sig2, wrong .sig2, and valid signed pkg with `alternatives` ---
+    let void_pkg = make_targz(&[("usr/bin/my-dash", b"#!/bin/sh\necho dash\n")]);
+    let void_pkg_sha = sha256_hex(&void_pkg);
+    let void_plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>missing-sig</key><dict>
+    <key>architecture</key><string>x86_64</string>
+    <key>filename-sha256</key><string>{sha}</string>
+    <key>pkgver</key><string>missing-sig-1.0_1</string>
+  </dict>
+  <key>bad-sig</key><dict>
+    <key>architecture</key><string>x86_64</string>
+    <key>filename-sha256</key><string>{sha}</string>
+    <key>pkgver</key><string>bad-sig-1.0_1</string>
+  </dict>
+  <key>good-dash</key><dict>
+    <key>architecture</key><string>x86_64</string>
+    <key>filename-sha256</key><string>{sha}</string>
+    <key>pkgver</key><string>good-dash-1.0_1</string>
+    <key>sourcepkg</key><string>dash</string>
+    <key>alternatives</key><dict>
+      <key>sh</key><array><string>sh:/usr/bin/my-dash</string></array>
+    </dict>
+  </dict>
+</dict></plist>"#,
+        sha = void_pkg_sha
+    );
+    routes.insert(
+        "/void/current/x86_64-repodata".into(),
+        make_targz(&[("index.plist", void_plist.as_bytes())]),
+    );
+    routes.insert(
+        "/void/current/missing-sig-1.0_1.x86_64.xbps".into(),
+        void_pkg.clone(),
+    );
+    routes.insert(
+        "/void/current/bad-sig-1.0_1.x86_64.xbps".into(),
+        void_pkg.clone(),
+    );
+    routes.insert(
+        "/void/current/bad-sig-1.0_1.x86_64.xbps.sig2".into(),
+        b"definitely-not-a-valid-rsa-signature".to_vec(),
+    );
+    routes.insert(
+        "/void/current/good-dash-1.0_1.x86_64.xbps".into(),
+        void_pkg.clone(),
+    );
+    if let Some(sig) = sign_void(&void_pkg, "good-dash") {
+        routes.insert(
+            "/void/current/good-dash-1.0_1.x86_64.xbps.sig2".into(),
+            sig.clone(),
+        );
+        // Overlay Void repo with same package (signed and bad-sig variants).
+        let overlay_plist = format!(
+            r#"<plist version="1.0"><dict>
+  <key>overlay-good</key><dict>
+    <key>architecture</key><string>x86_64</string>
+    <key>filename-sha256</key><string>{sha}</string>
+    <key>pkgver</key><string>overlay-good-1.0_1</string>
+  </dict>
+  <key>overlay-bad</key><dict>
+    <key>architecture</key><string>x86_64</string>
+    <key>filename-sha256</key><string>{sha}</string>
+    <key>pkgver</key><string>overlay-bad-1.0_1</string>
+  </dict>
+</dict></plist>"#,
+            sha = void_pkg_sha
+        );
+        routes.insert(
+            "/void-overlay/x86_64-repodata".into(),
+            make_targz(&[("index.plist", overlay_plist.as_bytes())]),
+        );
+        routes.insert(
+            "/void-overlay/overlay-good-1.0_1.x86_64.xbps".into(),
+            void_pkg.clone(),
+        );
+        routes.insert(
+            "/void-overlay/overlay-good-1.0_1.x86_64.xbps.sig2".into(),
+            sig,
+        );
+        routes.insert(
+            "/void-overlay/overlay-bad-1.0_1.x86_64.xbps".into(),
+            void_pkg.clone(),
+        );
+        routes.insert(
+            "/void-overlay/overlay-bad-1.0_1.x86_64.xbps.sig2".into(),
+            b"corrupt-overlay-sig".to_vec(),
+        );
+    }
+
+    // --- RPM digest mismatch fixtures (sha256 and sha512) ---
+    let dummy_primary_gz = gzip_bytes(b"<metadata></metadata>");
+    let bad_sha256_repomd = format!(
+        r#"<repomd><data type="primary">
+  <checksum type="sha256">{}</checksum>
+  <location href="repodata/primary.xml.gz"/>
+</data></repomd>"#,
+        "0".repeat(64)
+    );
+    routes.insert(
+        "/bad-sha256/tumbleweed/repo/oss/repodata/repomd.xml".into(),
+        bad_sha256_repomd.into_bytes(),
+    );
+    routes.insert(
+        "/bad-sha256/tumbleweed/repo/oss/repodata/primary.xml.gz".into(),
+        dummy_primary_gz.clone(),
+    );
+
+    let bad_sha512_repomd = format!(
+        r#"<repomd><data type="primary">
+  <checksum type="sha512">{}</checksum>
+  <location href="repodata/primary.xml.gz"/>
+</data></repomd>"#,
+        "0".repeat(128)
+    );
+    routes.insert(
+        "/bad-sha512/tumbleweed/repo/oss/repodata/repomd.xml".into(),
+        bad_sha512_repomd.into_bytes(),
+    );
+    routes.insert(
+        "/bad-sha512/tumbleweed/repo/oss/repodata/primary.xml.gz".into(),
+        dummy_primary_gz.clone(),
+    );
+
+    // --- openSUSE bad repomd.xml.asc fixture ---
+    let good_primary_sha512 = sha512_hex(&dummy_primary_gz);
+    let bad_asc_repomd = format!(
+        r#"<repomd><data type="primary">
+  <checksum type="sha512">{}</checksum>
+  <location href="repodata/primary.xml.gz"/>
+</data></repomd>"#,
+        good_primary_sha512
+    );
+    routes.insert(
+        "/bad-asc/tumbleweed/repo/oss/repodata/repomd.xml".into(),
+        bad_asc_repomd.into_bytes(),
+    );
+    routes.insert(
+        "/bad-asc/tumbleweed/repo/oss/repodata/repomd.xml.asc".into(),
+        b"-----BEGIN PGP SIGNATURE-----\nBADSIG\n-----END PGP SIGNATURE-----\n".to_vec(),
+    );
+    routes.insert(
+        "/bad-asc/tumbleweed/repo/oss/repodata/primary.xml.gz".into(),
+        dummy_primary_gz,
+    );
+
+    // --- Signed Fedora RPM fixture (valid + tampered payload) ---
+    let mut cpio = Vec::new();
+    cpio.extend(make_cpio_entry("./usr/bin", 0o040755, 1, &[]));
+    cpio.extend(make_cpio_entry(
+        "./usr/bin/fed-signed",
+        0o100755,
+        2,
+        b"#!/bin/sh\necho signed\n",
+    ));
+    cpio.extend(make_cpio_entry("TRAILER!!!", 0, 0, &[]));
+    let cpio_gz = gzip_bytes(&cpio);
+    let payload_digest_z = format!("{}\0", sha256_hex(&cpio_gz));
+    let main_hdr = build_rpm_header(&[
+        (5092, 8, payload_digest_z.as_bytes(), 1),
+        (5093, 4, &8u32.to_be_bytes(), 1),
+    ]);
+    let fed_sig_hdr = sign_gpg(&main_hdr, "fed-rpm")
+        .map(|s| build_rpm_header(&[(268, 7, &s, s.len() as u32)]))
+        .unwrap_or_else(|| build_rpm_header(&[]));
+    let fed_signed_rpm = assemble_rpm(&fed_sig_hdr, &main_hdr, &cpio_gz);
+    let fed_tampered_rpm = assemble_rpm(&fed_sig_hdr, &main_hdr, &gzip_bytes(b"swapped payload"));
+    let fed_primary_xml = format!(
+        r#"<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm">
+  <package type="rpm">
+    <name>fed-signed</name><arch>x86_64</arch>
+    <version epoch="0" ver="1.0" rel="1.fc44"/>
+    <checksum type="sha256">{good_sha}</checksum>
+    <size package="{good_sz}" installed="{good_sz}"/>
+    <location href="Packages/f/fed-signed-1.0-1.fc44.x86_64.rpm"/>
+  </package>
+  <package type="rpm">
+    <name>fed-tampered</name><arch>x86_64</arch>
+    <version epoch="0" ver="1.0" rel="1.fc44"/>
+    <checksum type="sha256">{bad_sha}</checksum>
+    <size package="{bad_sz}" installed="{bad_sz}"/>
+    <location href="Packages/f/fed-tampered-1.0-1.fc44.x86_64.rpm"/>
+  </package>
+</metadata>"#,
+        good_sha = sha256_hex(&fed_signed_rpm),
+        good_sz = fed_signed_rpm.len(),
+        bad_sha = sha256_hex(&fed_tampered_rpm),
+        bad_sz = fed_tampered_rpm.len()
+    );
+    let fed_primary_gz = gzip_bytes(fed_primary_xml.as_bytes());
+    let fed_repomd = format!(
+        r#"<repomd><data type="primary">
+  <checksum type="sha256">{}</checksum>
+  <location href="repodata/primary.xml.gz"/>
+</data></repomd>"#,
+        sha256_hex(&fed_primary_gz)
+    );
+    routes.insert(
+        "/fedora/releases/44/Everything/x86_64/os/repodata/repomd.xml".into(),
+        fed_repomd.into_bytes(),
+    );
+    routes.insert(
+        "/fedora/releases/44/Everything/x86_64/os/repodata/primary.xml.gz".into(),
+        fed_primary_gz,
+    );
+    routes.insert(
+        "/fedora/releases/44/Everything/x86_64/os/Packages/f/fed-signed-1.0-1.fc44.x86_64.rpm"
+            .into(),
+        fed_signed_rpm,
+    );
+    routes.insert(
+        "/fedora/releases/44/Everything/x86_64/os/Packages/f/fed-tampered-1.0-1.fc44.x86_64.rpm"
+            .into(),
+        fed_tampered_rpm,
+    );
+
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("skipping mock-http test (cannot bind loopback: {})", e);
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        }
+    };
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let routes = Arc::new(routes);
+    let routes_srv = Arc::clone(&routes);
+
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let routes = Arc::clone(&routes_srv);
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let Ok(mut writer) = stream.try_clone() else {
+                            return;
+                        };
+                        let mut reader = BufReader::new(stream);
+                        loop {
+                            let mut req_line = String::new();
+                            match reader.read_line(&mut req_line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                            let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                            loop {
+                                let mut hdr = String::new();
+                                match reader.read_line(&mut hdr) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                            if let Some(body) = routes.get(&path) {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                    body.len()
+                                );
+                                if writer.write_all(head.as_bytes()).is_err()
+                                    || writer.write_all(body).is_err()
+                                    || writer.flush().is_err()
+                                {
+                                    break;
+                                }
+                            } else {
+                                let head = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                let _ = writer.write_all(head.as_bytes());
+                                let _ = writer.flush();
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let base_url = format!("http://{}", addr);
+
+    // 1. Primary digest mismatch (SHA-256 and SHA-512) must fail `graft lock`.
+    for (tag, algo) in [("bad-sha256", "sha256"), ("bad-sha512", "sha512")] {
+        let proj = tmp.join(tag);
+        let store = tmp.join(format!("store-{}", tag));
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(
+            proj.join("graft.graft"),
+            "import suse from registry.opensuse { release = \"tumbleweed\", arch = \"x86_64\" }\nlet default = compose [ suse.any ]\n",
+        )
+        .unwrap();
+        let out = Command::new(graft_bin())
+            .args(["lock", "graft.graft", "-o", "graft.lock"])
+            .current_dir(&proj)
+            .env("GRAFT_STORE", &store)
+            .env("GRAFT_OPENSUSE_MIRROR", format!("{}/{}", base_url, tag))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{} mismatch must fail", algo);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("{} mismatch", algo)),
+            "expected {} mismatch, got:\n{}",
+            algo,
+            stderr
+        );
+    }
+
+    // 2. Void missing .sig2, wrong .sig2, overlay key verification, and end-to-end alternatives.
+    if let Some((_, _, ref void_pub)) = void_keys {
+        for (pkg, expected_err) in [
+            ("missing-sig", "missing Void package signature"),
+            ("bad-sig", "signature verification FAILED"),
+        ] {
+            let proj = tmp.join(format!("void-{}", pkg));
+            let store = tmp.join(format!("store-void-{}", pkg));
+            fs::create_dir_all(&proj).unwrap();
+            fs::write(
+                proj.join("graft.graft"),
+                format!(
+                    "import v from registry.void {{ release = \"glibc\", arch = \"x86_64\" }}\nlet default = compose [ v.{} ]\n",
+                    pkg
+                ),
+            )
+            .unwrap();
+            let out = Command::new(graft_bin())
+                .args(["lock", "graft.graft", "-o", "graft.lock"])
+                .current_dir(&proj)
+                .env("GRAFT_STORE", &store)
+                .env("GRAFT_VOID_MIRROR", format!("{}/void", base_url))
+                .env("GRAFT_VOID_PUBKEY", void_pub)
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "void {} must fail", pkg);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(expected_err),
+                "expected '{}', got:\n{}",
+                expected_err,
+                stderr
+            );
+        }
+
+        // Valid Void package with `alternatives`: locks and materializes `/usr/bin/sh -> /usr/bin/my-dash`.
+        let proj = tmp.join("void-alts");
+        let store = tmp.join("store-void-alts");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(
+            proj.join("graft.graft"),
+            "import v from registry.void { release = \"glibc\", arch = \"x86_64\" }\nlet default = v.good-dash\n",
+        )
+        .unwrap();
+        let lock_out = Command::new(graft_bin())
+            .args(["lock", "graft.graft", "-o", "graft.lock"])
+            .current_dir(&proj)
+            .env("GRAFT_STORE", &store)
+            .env("GRAFT_VOID_MIRROR", format!("{}/void", base_url))
+            .env("GRAFT_VOID_PUBKEY", void_pub)
+            .output()
+            .unwrap();
+        assert!(
+            lock_out.status.success(),
+            "void good-dash lock failed: {}",
+            String::from_utf8_lossy(&lock_out.stderr)
+        );
+        let lock_text = fs::read_to_string(proj.join("graft.lock")).unwrap();
+        assert!(
+            lock_text.contains("sh:/usr/bin/my-dash"),
+            "expected alternatives in graft.lock:\n{}",
+            lock_text
+        );
+        // Install offline and confirm `/usr/bin/sh` symlink exists in materialized env rootfs!
+        let inst_out = Command::new(graft_bin())
+            .args(["install", "graft.graft", "--locked"])
+            .current_dir(&proj)
+            .env("GRAFT_STORE", &store)
+            .env("GRAFT_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            inst_out.status.success(),
+            "void install --locked failed: {}",
+            String::from_utf8_lossy(&inst_out.stderr)
+        );
+        let env_dir = fs::read_dir(store.join("envs"))
+            .unwrap()
+            .flatten()
+            .find(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .expect("materialized env dir");
+        assert_eq!(
+            fs::read_link(env_dir.path().join("rootfs/usr/bin/sh")).unwrap(),
+            std::path::Path::new("/usr/bin/my-dash")
+        );
+
+        // Void overlay repo with explicit `key`: accepts valid `.sig2` and rejects corrupt `.sig2`.
+        let proj_ov = tmp.join("void-ov-ok");
+        let store_ov = tmp.join("store-void-ov-ok");
+        fs::create_dir_all(&proj_ov).unwrap();
+        fs::write(
+            proj_ov.join("graft.graft"),
+            format!(
+                "import v from registry.void {{\n  release = \"glibc\",\n  arch = \"x86_64\",\n  repos = [{{ name = \"extra\", url = \"{}/void-overlay\", key = \"{}\" }}],\n}}\nlet default = compose [ v.overlay-good ]\n",
+                base_url,
+                void_pub.display()
+            ),
+        )
+        .unwrap();
+        let ov_ok = Command::new(graft_bin())
+            .args(["lock", "graft.graft", "-o", "graft.lock"])
+            .current_dir(&proj_ov)
+            .env("GRAFT_STORE", &store_ov)
+            .env("GRAFT_VOID_MIRROR", format!("{}/void", base_url))
+            .env("GRAFT_VOID_PUBKEY", void_pub)
+            .output()
+            .unwrap();
+        assert!(
+            ov_ok.status.success(),
+            "signed Void overlay repo should succeed: {}",
+            String::from_utf8_lossy(&ov_ok.stderr)
+        );
+
+        let proj_ov_bad = tmp.join("void-ov-bad");
+        let store_ov_bad = tmp.join("store-void-ov-bad");
+        fs::create_dir_all(&proj_ov_bad).unwrap();
+        fs::write(
+            proj_ov_bad.join("graft.graft"),
+            format!(
+                "import v from registry.void {{\n  release = \"glibc\",\n  arch = \"x86_64\",\n  repos = [{{ name = \"extra\", url = \"{}/void-overlay\", key = \"{}\" }}],\n}}\nlet default = compose [ v.overlay-bad ]\n",
+                base_url,
+                void_pub.display()
+            ),
+        )
+        .unwrap();
+        let ov_bad = Command::new(graft_bin())
+            .args(["lock", "graft.graft", "-o", "graft.lock"])
+            .current_dir(&proj_ov_bad)
+            .env("GRAFT_STORE", &store_ov_bad)
+            .env("GRAFT_VOID_MIRROR", format!("{}/void", base_url))
+            .env("GRAFT_VOID_PUBKEY", void_pub)
+            .output()
+            .unwrap();
+        assert!(
+            !ov_bad.status.success(),
+            "corrupt Void overlay sig2 must fail"
+        );
+        assert!(
+            String::from_utf8_lossy(&ov_bad.stderr).contains("signature verification FAILED"),
+            "{}",
+            String::from_utf8_lossy(&ov_bad.stderr)
+        );
+    }
+
+    // 3. Fedora under GRAFT_REQUIRE_SIGNATURES=1 + openSUSE bad repomd.xml.asc.
+    let proj_fed_nosig = tmp.join("fed-require-nosig");
+    let store_fed_nosig = tmp.join("store-fed-nosig");
+    fs::create_dir_all(&proj_fed_nosig).unwrap();
+    fs::write(
+        proj_fed_nosig.join("graft.graft"),
+        "import f from registry.fedora { release = \"44\", arch = \"x86_64\" }\nlet default = compose [ f.fed-signed ]\n",
+    )
+    .unwrap();
+    let fed_nosig = Command::new(graft_bin())
+        .args(["lock", "graft.graft", "-o", "graft.lock"])
+        .current_dir(&proj_fed_nosig)
+        .env("GRAFT_STORE", &store_fed_nosig)
+        .env("GRAFT_FEDORA_MIRROR", format!("{}/fedora", base_url))
+        .env("GRAFT_REQUIRE_SIGNATURES", "1")
+        .env_remove("GRAFT_FEDORA_KEYRING")
+        .output()
+        .unwrap();
+    assert!(
+        !fed_nosig.status.success(),
+        "Fedora with GRAFT_REQUIRE_SIGNATURES=1 and no keyring must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&fed_nosig.stderr).contains("GRAFT_REQUIRE_SIGNATURES=1"),
+        "{}",
+        String::from_utf8_lossy(&fed_nosig.stderr)
+    );
+
+    if let Some((_, _, ref rpm_pub)) = gpg_tools {
+        // Bad repomd.xml.asc with configured openSUSE keyring must fail.
+        let proj_asc = tmp.join("suse-bad-asc");
+        let store_asc = tmp.join("store-suse-bad-asc");
+        fs::create_dir_all(&proj_asc).unwrap();
+        fs::write(
+            proj_asc.join("graft.graft"),
+            "import s from registry.opensuse { release = \"tumbleweed\", arch = \"x86_64\" }\nlet default = compose [ s.any ]\n",
+        )
+        .unwrap();
+        let asc_out = Command::new(graft_bin())
+            .args(["lock", "graft.graft", "-o", "graft.lock"])
+            .current_dir(&proj_asc)
+            .env("GRAFT_STORE", &store_asc)
+            .env("GRAFT_OPENSUSE_MIRROR", format!("{}/bad-asc", base_url))
+            .env("GRAFT_OPENSUSE_KEYRING", rpm_pub)
+            .output()
+            .unwrap();
+        assert!(!asc_out.status.success(), "bad repomd.xml.asc must fail");
+        assert!(
+            String::from_utf8_lossy(&asc_out.stderr).contains("signature verification FAILED"),
+            "{}",
+            String::from_utf8_lossy(&asc_out.stderr)
+        );
+
+        // Fedora with GRAFT_REQUIRE_SIGNATURES=1 + GRAFT_FEDORA_KEYRING + validly signed RPM succeeds!
+        let proj_fed_ok = tmp.join("fed-signed-ok");
+        let store_fed_ok = tmp.join("store-fed-signed-ok");
+        fs::create_dir_all(&proj_fed_ok).unwrap();
+        fs::write(
+            proj_fed_ok.join("graft.graft"),
+            "import f from registry.fedora { release = \"44\", arch = \"x86_64\" }\nlet default = compose [ f.fed-signed ]\n",
+        )
+        .unwrap();
+        let fed_ok = Command::new(graft_bin())
+            .args(["lock", "graft.graft", "-o", "graft.lock"])
+            .current_dir(&proj_fed_ok)
+            .env("GRAFT_STORE", &store_fed_ok)
+            .env("GRAFT_FEDORA_MIRROR", format!("{}/fedora", base_url))
+            .env("GRAFT_REQUIRE_SIGNATURES", "1")
+            .env("GRAFT_FEDORA_KEYRING", rpm_pub)
+            .output()
+            .unwrap();
+        assert!(
+            fed_ok.status.success(),
+            "Fedora with GRAFT_REQUIRE_SIGNATURES=1 and signed RPM must succeed:\n{}",
+            String::from_utf8_lossy(&fed_ok.stderr)
+        );
+
+        // Fedora with GRAFT_FEDORA_KEYRING + swapped payload under valid header signature MUST fail!
+        let proj_fed_bad = tmp.join("fed-tampered");
+        let store_fed_bad = tmp.join("store-fed-tampered");
+        fs::create_dir_all(&proj_fed_bad).unwrap();
+        fs::write(
+            proj_fed_bad.join("graft.graft"),
+            "import f from registry.fedora { release = \"44\", arch = \"x86_64\" }\nlet default = compose [ f.fed-tampered ]\n",
+        )
+        .unwrap();
+        let fed_bad = Command::new(graft_bin())
+            .args(["lock", "graft.graft", "-o", "graft.lock"])
+            .current_dir(&proj_fed_bad)
+            .env("GRAFT_STORE", &store_fed_bad)
+            .env("GRAFT_FEDORA_MIRROR", format!("{}/fedora", base_url))
+            .env("GRAFT_REQUIRE_SIGNATURES", "1")
+            .env("GRAFT_FEDORA_KEYRING", rpm_pub)
+            .output()
+            .unwrap();
+        assert!(
+            !fed_bad.status.success(),
+            "tampered RPM payload under signed header must fail PAYLOADDIGEST check"
+        );
+        assert!(
+            String::from_utf8_lossy(&fed_bad.stderr).contains("PAYLOADDIGEST mismatch"),
+            "{}",
+            String::from_utf8_lossy(&fed_bad.stderr)
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 /// Absolute path of `bin` on `PATH`, if installed.
 fn which(bin: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| {
