@@ -314,19 +314,60 @@ pub fn load_or_resolve_lockfile(
     strict_locked: bool,
     refresh: bool,
 ) -> Result<Lockfile, String> {
-    if strict_locked {
-        return Lockfile::load(lock_path);
+    load_or_resolve_lockfile_opts(lock_path, name, val, store, strict_locked, refresh, false)
+}
+
+pub fn load_or_resolve_lockfile_opts(
+    lock_path: &Path,
+    name: &str,
+    val: &Value,
+    store: &Store,
+    strict_locked: bool,
+    refresh: bool,
+    quiet: bool,
+) -> Result<Lockfile, String> {
+    // Host-overlay shells with no `env` and no `tools` have zero packages to lock.
+    if matches!(val, Value::Shell(sh) if sh.env.is_none() && sh.tools.is_empty()) {
+        return Ok(Lockfile::new());
     }
-    if !refresh && lock_path.exists() {
-        if let Ok(existing) = Lockfile::load(lock_path) {
-            if lockfile_matches_value(&existing, val) {
-                eprintln!("==> Using matching lockfile {}", lock_path.display());
-                return Ok(existing);
+    if strict_locked {
+        let existing = Lockfile::load(lock_path)?;
+        if !lockfile_matches_value(&existing, val) {
+            return Err(format!(
+                "lockfile {} does not match target '{}' (run `graft lock --target {}` to update it)",
+                lock_path.display(),
+                name,
+                name
+            ));
+        }
+        return Ok(existing);
+    }
+    let existing = if lock_path.exists() {
+        Lockfile::load(lock_path).ok()
+    } else {
+        None
+    };
+    if !refresh {
+        if let Some(ref ex) = existing {
+            if lockfile_matches_value(ex, val) {
+                if !quiet {
+                    eprintln!("==> Using matching lockfile {}", lock_path.display());
+                }
+                return Ok(ex.clone());
             }
         }
     }
     let lf = resolve_and_lock_value_opts(name, val, store, refresh, false)?;
-    let _ = lf.save(lock_path);
+    // Avoid clobbering an existing Build lockfile (written by `graft lock` for `let default = build`)
+    // when resolving a separate `let dev = shell` target without explicit `--refresh`.
+    let preserves_build_lock = !refresh
+        && existing
+            .as_ref()
+            .is_some_and(|ex| ex.environments.contains_key("toolchain"))
+        && matches!(val, Value::Shell(_));
+    if !preserves_build_lock {
+        let _ = lf.save(lock_path);
+    }
     Ok(lf)
 }
 

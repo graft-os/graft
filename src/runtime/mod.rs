@@ -36,6 +36,27 @@ pub const HOST_ENV_SKIP_PACKAGES: &[&str] = &[
     "coreutils-full",
 ];
 
+fn next_runtime_tmp_tag() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{}", std::process::id(), seq)
+}
+
+fn list_ready_dir_entries(dir: &Path) -> Vec<String> {
+    let mut entries = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if !n.starts_with('.') {
+                entries.push(n);
+            }
+        }
+    }
+    entries.sort();
+    entries
+}
+
 /// Materializes `shell.scripts` as executable `/bin/sh` wrappers in a content-addressed
 /// directory under `<store_root>/envs/.scripts/<hash>/`.
 pub fn materialize_shell_scripts(
@@ -46,7 +67,7 @@ pub fn materialize_shell_scripts(
         return Ok(None);
     }
     let mut hasher = Sha256::new();
-    hasher.update(b"graft-shell-scripts-v1\0");
+    hasher.update(b"graft-shell-scripts-v2\0");
     for (name, script) in scripts {
         hasher.update(name.as_bytes());
         hasher.update(b"\0");
@@ -55,13 +76,14 @@ pub fn materialize_shell_scripts(
     }
     let digest = hex::encode(hasher.finalize());
     let dir = store_root.join("envs").join(".scripts").join(&digest[..16]);
-    if dir.join(".ready-v1").is_file() {
+    let sentinel = dir.join(".ready-v1");
+    if sentinel.is_file() {
         return Ok(Some(dir));
     }
 
     let parent = dir.parent().unwrap_or(store_root);
     fs::create_dir_all(parent).map_err(|e| format!("mkdir scripts parent: {}", e))?;
-    let tmp_dir = parent.join(format!(".tmp-scripts-{}", std::process::id()));
+    let tmp_dir = parent.join(format!(".tmp-scripts-{}", next_runtime_tmp_tag()));
     if tmp_dir.exists() {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
@@ -76,7 +98,7 @@ pub fn materialize_shell_scripts(
     fs::write(tmp_dir.join(".ready-v1"), b"ok")
         .map_err(|e| format!("write scripts sentinel: {}", e))?;
 
-    if dir.exists() {
+    if sentinel.is_file() {
         let _ = fs::remove_dir_all(&tmp_dir);
         return Ok(Some(dir));
     }
@@ -84,7 +106,7 @@ pub fn materialize_shell_scripts(
         Ok(()) => Ok(Some(dir)),
         Err(e) => {
             let _ = fs::remove_dir_all(&tmp_dir);
-            if dir.join(".ready-v1").is_file() {
+            if sentinel.is_file() {
                 Ok(Some(dir))
             } else {
                 Err(format!("commit scripts dir {}: {}", dir.display(), e))
@@ -93,12 +115,85 @@ pub fn materialize_shell_scripts(
     }
 }
 
+/// Checks whether `name` is a valid POSIX shell variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn is_valid_shell_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Splits a shell command line into leading whitespace-separated tokens while respecting
+/// single quotes, double quotes, and backslash escapes. Returns `(tokens, has_comment)`.
+fn split_shell_words_basic(cmd: &str) -> (Vec<String>, bool) {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_comment = false;
+
+    for ch in cmd.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => cur.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '#' if cur.is_empty() => {
+                has_comment = true;
+                break;
+            }
+            c if c.is_ascii_whitespace() => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    (words, has_comment)
+}
+
+fn is_env_assignment_word(word: &str) -> bool {
+    word.split_once('=')
+        .map(|(k, _)| is_valid_shell_ident(k))
+        .unwrap_or(false)
+}
+
 /// Renders a POSIX `/bin/sh` wrapper for a `shell.scripts` command.
-/// Simple single-command scripts forward extra CLI args (`"$@"`), while compound or
-/// multiline scripts run verbatim under `set -e` with `"$@"` available to the body.
+/// - Plain single external commands use `exec <cmd> "$@"` for clean signal forwarding.
+/// - Commands with leading `VAR=val` assignments or argument-taking builtins (`echo`, `printf`,
+///   etc.) run `<cmd> "$@"` under `set -e` (since POSIX `exec VAR=val cmd` is invalid).
+/// - Compound, multiline, commented, or positional-arg-referencing scripts run verbatim under `set -e`.
 pub fn render_shell_script_wrapper(exec_cmd: &str) -> String {
     let trimmed = exec_cmd.trim();
-    let is_compound = trimmed.contains('\n')
+    let is_compound = trimmed.is_empty()
+        || trimmed.contains('\n')
         || trimmed.contains("&&")
         || trimmed.contains("||")
         || trimmed.contains(';')
@@ -107,9 +202,44 @@ pub fn render_shell_script_wrapper(exec_cmd: &str) -> String {
         || trimmed.contains('<')
         || trimmed.contains("$@")
         || trimmed.contains("$*")
-        || trimmed.contains("$1");
+        || trimmed.contains("$1")
+        || trimmed.ends_with('&')
+        || trimmed.starts_with('(')
+        || trimmed.starts_with('{');
     if is_compound {
-        format!("#!/bin/sh\nset -e\n{}\n", trimmed)
+        return format!("#!/bin/sh\nset -e\n{}\n", trimmed);
+    }
+
+    let (words, has_comment) = split_shell_words_basic(trimmed);
+    if has_comment || words.is_empty() {
+        return format!("#!/bin/sh\nset -e\n{}\n", trimmed);
+    }
+
+    // Count leading `VAR=val` assignments (e.g. `RUSTDOCFLAGS='-D warnings' cargo doc`).
+    let first_cmd_idx = words.iter().position(|w| !is_env_assignment_word(w));
+    let Some(cmd_idx) = first_cmd_idx else {
+        // Assignment-only statement
+        return format!("#!/bin/sh\nset -e\n{}\n", trimmed);
+    };
+    let cmd_word = words[cmd_idx].as_str();
+
+    // Shell control/state keywords and builtins that must not have `exec` or `"$@"` forced onto them.
+    const VERBATIM_SHELL_HEADS: &[&str] = &[
+        "!", ".", ":", "cd", "eval", "exit", "export", "for", "if", "local", "read", "readonly",
+        "return", "set", "shift", "source", "trap", "ulimit", "umask", "unset", "until", "wait",
+        "while", "case",
+    ];
+    if VERBATIM_SHELL_HEADS.contains(&cmd_word) {
+        return format!("#!/bin/sh\nset -e\n{}\n", trimmed);
+    }
+
+    // Builtins that accept arguments (or already-present `exec` / leading `VAR=val` assignments)
+    // cannot be prefixed with `exec ` in POSIX `/bin/sh`, but can still forward `"$@"`.
+    const FORWARD_NO_EXEC_HEADS: &[&str] = &[
+        "exec", "echo", "printf", "test", "[", "true", "false", "pwd", "command", "type",
+    ];
+    if cmd_idx > 0 || FORWARD_NO_EXEC_HEADS.contains(&cmd_word) {
+        format!("#!/bin/sh\nset -e\n{} \"$@\"\n", trimmed)
     } else {
         format!("#!/bin/sh\nset -e\nexec {} \"$@\"\n", trimmed)
     }
@@ -129,7 +259,9 @@ pub fn materialize_host_dev_bins(
     sorted.dedup();
 
     let mut hasher = Sha256::new();
-    hasher.update(b"graft-host-dev-bins-v1\0");
+    hasher.update(b"graft-host-dev-bins-v2\0");
+    hasher.update(rootfs.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
     hasher.update(if all_bins { b"all\0" } else { b"flt\0" });
     for b in &sorted {
         hasher.update(b.as_bytes());
@@ -144,20 +276,10 @@ pub fn materialize_host_dev_bins(
     let out_dir = env_dir.join(dir_name);
     let sentinel = out_dir.join(".ready-v1");
     if sentinel.is_file() {
-        let mut exposed = Vec::new();
-        if let Ok(rd) = fs::read_dir(&out_dir) {
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().to_string();
-                if !n.starts_with('.') {
-                    exposed.push(n);
-                }
-            }
-        }
-        exposed.sort();
-        return Ok((out_dir, exposed));
+        return Ok((out_dir.clone(), list_ready_dir_entries(&out_dir)));
     }
 
-    let tmp_dir = env_dir.join(format!(".tmp-host-dev-bin-{}", std::process::id()));
+    let tmp_dir = env_dir.join(format!(".tmp-host-dev-bin-{}", next_runtime_tmp_tag()));
     if tmp_dir.exists() {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
@@ -170,7 +292,7 @@ pub fn materialize_host_dev_bins(
         Some(sorted.as_slice())
     };
     let mut exposed = Vec::new();
-    for (name, spec) in launch::build_app_launch_specs(rootfs, &candidates, allow_opt, false) {
+    for (name, spec) in launch::build_app_launch_specs(rootfs, &candidates, allow_opt, !all_bins) {
         let script = launch::render_sh_shim(&spec);
         let p = tmp_dir.join(&name);
         fs::write(&p, script).map_err(|e| format!("write host dev shim {}: {}", name, e))?;
@@ -180,15 +302,24 @@ pub fn materialize_host_dev_bins(
     fs::write(tmp_dir.join(".ready-v1"), b"ok")
         .map_err(|e| format!("write host-dev-bin sentinel: {}", e))?;
 
-    if out_dir.exists() {
-        let _ = fs::remove_dir_all(&out_dir);
-    }
-    fs::rename(&tmp_dir, &out_dir).map_err(|e| {
+    if sentinel.is_file() {
         let _ = fs::remove_dir_all(&tmp_dir);
-        format!("commit host-dev-bin {}: {}", out_dir.display(), e)
-    })?;
-    exposed.sort();
-    Ok((out_dir, exposed))
+        return Ok((out_dir.clone(), list_ready_dir_entries(&out_dir)));
+    }
+    match fs::rename(&tmp_dir, &out_dir) {
+        Ok(()) => {
+            exposed.sort();
+            Ok((out_dir, exposed))
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            if sentinel.is_file() {
+                Ok((out_dir.clone(), list_ready_dir_entries(&out_dir)))
+            } else {
+                Err(format!("commit host-dev-bin {}: {}", out_dir.display(), e))
+            }
+        }
+    }
 }
 
 /// Discovers existing `pkgconfig` directories inside a materialized FHS rootfs so
@@ -1068,16 +1199,6 @@ const ERGONOMIC_HOST_ENV_PASSTHROUGH: &[&str] = &[
     "no_proxy",
 ];
 
-fn first_abs_component(p: &Path) -> Option<String> {
-    let mut comps = p.components();
-    if matches!(comps.next(), Some(Component::RootDir)) {
-        if let Some(Component::Normal(s)) = comps.next() {
-            return Some(s.to_string_lossy().to_string());
-        }
-    }
-    None
-}
-
 fn mirror_dir_avoiding(
     src_dir: &Path,
     dst_prefix: &str,
@@ -1098,6 +1219,10 @@ fn mirror_dir_avoiding(
             format!("{}/{}", dst_prefix, name)
         };
         let dst_as_path = Path::new(&dst_path);
+        // Never emit a file, dir, or symlink at an exact target path that will be overlaid.
+        if avoid_prefixes.contains(&dst_as_path) {
+            continue;
+        }
         let Ok(meta) = src_path.symlink_metadata() else {
             continue;
         };
@@ -1109,11 +1234,9 @@ fn mirror_dir_avoiding(
             }
             continue;
         }
-        let collides = avoid_prefixes
-            .iter()
-            .any(|ap| *ap == dst_as_path || ap.starts_with(dst_as_path));
+        let collides = avoid_prefixes.iter().any(|ap| ap.starts_with(dst_as_path));
         if collides {
-            if meta.is_dir() && !avoid_prefixes.contains(&dst_as_path) {
+            if meta.is_dir() {
                 args.push("--dir".into());
                 args.push(dst_path.clone().into());
                 mirror_dir_avoiding(&src_path, &dst_path, avoid_prefixes, args);
@@ -1152,7 +1275,12 @@ pub fn build_ergonomic_bwrap_args(
     ]);
 
     let valid_home = home.filter(|h| *h != Path::new("/") && h.is_dir());
-    let valid_sock = ssh_auth_sock.filter(|s| s.exists());
+    let valid_sock =
+        ssh_auth_sock.filter(|s| s.is_absolute() && *s != Path::new("/") && s.exists());
+    let canonical_sock = valid_sock
+        .and_then(|s| fs::canonicalize(s).ok())
+        .filter(|cs| valid_sock.is_none_or(|s| cs.as_path() != s));
+    let has_nix_manifest = shim_dir.is_some_and(|d| d.join(NIX_STORE_MANIFEST).is_file());
 
     let mut avoid: Vec<&Path> = vec![cwd];
     if let Some(h) = valid_home {
@@ -1160,6 +1288,12 @@ pub fn build_ergonomic_bwrap_args(
     }
     if let Some(s) = valid_sock {
         avoid.push(s);
+    }
+    if let Some(ref cs) = canonical_sock {
+        avoid.push(cs.as_path());
+    }
+    if has_nix_manifest {
+        avoid.push(Path::new("/nix/store"));
     }
 
     // Mirror top-level rootfs entries onto bwrap's writable tmpfs root, skipping special
@@ -1188,6 +1322,9 @@ pub fn build_ergonomic_bwrap_args(
             let src_path = entry.path();
             let dst_path = format!("/{}", name);
             let dst_as_path = Path::new(&dst_path);
+            if avoid.contains(&dst_as_path) {
+                continue;
+            }
             let Ok(meta) = src_path.symlink_metadata() else {
                 continue;
             };
@@ -1199,11 +1336,9 @@ pub fn build_ergonomic_bwrap_args(
                 }
                 continue;
             }
-            let collides = avoid
-                .iter()
-                .any(|ap| *ap == dst_as_path || ap.starts_with(dst_as_path));
+            let collides = avoid.iter().any(|ap| ap.starts_with(dst_as_path));
             if collides {
-                if meta.is_dir() && !avoid.contains(&dst_as_path) {
+                if meta.is_dir() {
                     args.push("--dir".into());
                     args.push(dst_path.clone().into());
                     mirror_dir_avoiding(&src_path, &dst_path, &avoid, &mut args);
@@ -1217,36 +1352,25 @@ pub fn build_ergonomic_bwrap_args(
     }
 
     // Mirror rootfs `/etc` and overlay safe host identity/network files (never wholesale `/etc`).
+    // Use `mirror_dir_avoiding` so directories along `/etc/ssl/certs/ca-certificates.crt` become
+    // writable tmpfs `--dir`s if we need to overlay the host CA bundle onto a rootfs that has `/etc/ssl`.
+    let rootfs_has_ca = rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file();
+    let host_ca = Path::new("/etc/ssl/certs/ca-certificates.crt");
+    let need_host_ca = !rootfs_has_ca && host_ca.is_file();
+
+    let mut etc_avoid_owned: Vec<PathBuf> = ERGONOMIC_ETC_HOST_FILES
+        .iter()
+        .filter(|rel| Path::new("/etc").join(rel).exists())
+        .map(|rel| PathBuf::from(format!("/etc/{}", rel)))
+        .collect();
+    if need_host_ca {
+        etc_avoid_owned.push(PathBuf::from("/etc/ssl/certs/ca-certificates.crt"));
+    }
+    let etc_avoid_refs: Vec<&Path> = etc_avoid_owned.iter().map(PathBuf::as_path).collect();
+
     args.extend(["--dir".into(), "/etc".into()]);
     let rootfs_etc = rootfs.join("etc");
-    if let Ok(rd) = fs::read_dir(&rootfs_etc) {
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if ERGONOMIC_ETC_HOST_FILES.contains(&name.as_str())
-                && Path::new("/etc").join(&name).exists()
-            {
-                continue;
-            }
-            let src_path = entry.path();
-            let dst_path = format!("/etc/{}", name);
-            let Ok(meta) = src_path.symlink_metadata() else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                if let Ok(target) = fs::read_link(&src_path) {
-                    args.push("--symlink".into());
-                    args.push(target.into_os_string());
-                    args.push(dst_path.into());
-                }
-            } else {
-                args.push("--ro-bind".into());
-                args.push(src_path.into_os_string());
-                args.push(dst_path.into());
-            }
-        }
-    }
+    mirror_dir_avoiding(&rootfs_etc, "/etc", &etc_avoid_refs, &mut args);
     for rel in ERGONOMIC_ETC_HOST_FILES {
         let host_etc = Path::new("/etc").join(rel);
         if host_etc.exists() {
@@ -1255,11 +1379,9 @@ pub fn build_ergonomic_bwrap_args(
             args.push(format!("/etc/{}", rel).into());
         }
     }
-    let rootfs_has_ca = rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file();
-    let host_ca = Path::new("/etc/ssl/certs/ca-certificates.crt");
     let has_ca = if rootfs_has_ca {
         true
-    } else if host_ca.is_file() {
+    } else if need_host_ca {
         args.push("--ro-bind".into());
         args.push(host_ca.as_os_str().to_os_string());
         args.push("/etc/ssl/certs/ca-certificates.crt".into());
@@ -1299,17 +1421,37 @@ pub fn build_ergonomic_bwrap_args(
         "/bin".to_string(),
     ]);
 
-    // Bind real $HOME and $PWD at their exact host paths (avoid redundant nested bind when $PWD is under $HOME).
-    if let Some(h) = valid_home {
-        args.push("--bind".into());
-        args.push(h.as_os_str().to_os_string());
-        args.push(h.as_os_str().to_os_string());
-    }
-    let cwd_covered_by_home = valid_home.is_some_and(|h| cwd.starts_with(h));
-    if !cwd_covered_by_home {
-        args.push("--bind".into());
-        args.push(cwd.as_os_str().to_os_string());
-        args.push(cwd.as_os_str().to_os_string());
+    // Bind real $HOME and $PWD at their exact host paths.
+    // Bind outer path first when one is nested under the other, and always bind $PWD even when
+    // under $HOME so separate submounts (e.g. ZFS/btrfs subvolumes, NFS) are never hidden by
+    // bwrap's non-recursive `--bind`.
+    match valid_home {
+        Some(h) if h == cwd => {
+            args.push("--bind".into());
+            args.push(h.as_os_str().to_os_string());
+            args.push(h.as_os_str().to_os_string());
+        }
+        Some(h) if h.starts_with(cwd) => {
+            args.push("--bind".into());
+            args.push(cwd.as_os_str().to_os_string());
+            args.push(cwd.as_os_str().to_os_string());
+            args.push("--bind".into());
+            args.push(h.as_os_str().to_os_string());
+            args.push(h.as_os_str().to_os_string());
+        }
+        Some(h) => {
+            args.push("--bind".into());
+            args.push(h.as_os_str().to_os_string());
+            args.push(h.as_os_str().to_os_string());
+            args.push("--bind".into());
+            args.push(cwd.as_os_str().to_os_string());
+            args.push(cwd.as_os_str().to_os_string());
+        }
+        None => {
+            args.push("--bind".into());
+            args.push(cwd.as_os_str().to_os_string());
+            args.push(cwd.as_os_str().to_os_string());
+        }
     }
     args.push("--chdir".into());
     args.push(cwd.as_os_str().to_os_string());
@@ -1319,18 +1461,11 @@ pub fn build_ergonomic_bwrap_args(
     if let Some(sock) = valid_sock {
         let covered = valid_home.is_some_and(|h| sock.starts_with(h)) || sock.starts_with(cwd);
         if !covered {
-            // Ensure first top-level component isn't blocked if it was bound read-only.
-            let top = first_abs_component(sock);
-            let safe_to_bind = top.is_some();
-            if safe_to_bind {
-                args.push("--bind".into());
-                args.push(sock.as_os_str().to_os_string());
-                args.push(sock.as_os_str().to_os_string());
-                ssh_sock_bound = true;
-            }
-        } else {
-            ssh_sock_bound = true;
+            args.push("--bind".into());
+            args.push(sock.as_os_str().to_os_string());
+            args.push(sock.as_os_str().to_os_string());
         }
+        ssh_sock_bound = true;
     }
 
     let home_val = valid_home
@@ -1529,6 +1664,11 @@ fn exec_in_rootfs_internal(
                 .map_err(|e| format!("failed spawning bwrap: {}", e))
         }
         IsolationBackend::UnshareChroot => {
+            if !opts.pure {
+                eprintln!(
+                    "  [note] unshare+chroot backend runs in isolated /work mode (install `bwrap` for ergonomic $HOME/$PWD mode)"
+                );
+            }
             let chroot_bin = if let Some(scdir) = scripts_dir {
                 if !program.contains('/') && scdir.join(program).is_file() {
                     format!("/graft-scripts/{}", program)
@@ -1562,15 +1702,22 @@ fn exec_in_rootfs_internal(
                 &cwd,
             )
         }
-        IsolationBackend::DirectLoader => exec_via_direct_loader(
-            rootfs,
-            program,
-            args,
-            extra_vars,
-            shim_dir,
-            scripts_dir,
-            mounted_inputs,
-        ),
+        IsolationBackend::DirectLoader => {
+            if opts.pure {
+                eprintln!(
+                    "  [warn] --pure isolation is not enforced on the direct-loader fallback backend (install `bwrap` or enable unprivileged user namespaces)"
+                );
+            }
+            exec_via_direct_loader(
+                rootfs,
+                program,
+                args,
+                extra_vars,
+                shim_dir,
+                scripts_dir,
+                mounted_inputs,
+            )
+        }
     }
 }
 
@@ -2278,6 +2425,170 @@ mod tests {
         let pcs = collect_pkg_config_dirs(&rootfs);
         assert_eq!(pcs.len(), 1);
         assert!(pcs[0].ends_with("usr/lib/x86_64-linux-gnu/pkgconfig"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn render_shell_script_wrapper_handles_env_assignments_builtins_and_comments() {
+        // Leading `VAR=val` assignment must NOT be prefixed with `exec ` (breaks POSIX `/bin/sh`)
+        let doc = render_shell_script_wrapper(
+            "RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps",
+        );
+        assert!(!doc.contains("exec "), "{}", doc);
+        assert!(
+            doc.contains("RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps \"$@\""),
+            "{}",
+            doc
+        );
+
+        // Actually execute a leading-assignment wrapper in `/bin/sh` with extra args
+        let env_wrap =
+            render_shell_script_wrapper("MY_FLAG='hello world' printf '%s:%s' \"$MY_FLAG\"");
+        let base = std::env::temp_dir().join(format!("graft-wrap-exec-{}", next_runtime_tmp_tag()));
+        fs::create_dir_all(&base).unwrap();
+        let script = base.join("run");
+        fs::write(&script, &env_wrap).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(&script).arg("ok").output().unwrap();
+        assert!(
+            out.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Note: in `MY_FLAG='hello world' printf '%s:%s' "$MY_FLAG" "$@"`, "$MY_FLAG" expands
+        // before MY_FLAG is assigned in POSIX sh, so verify via `env` instead:
+        let env_wrap2 = render_shell_script_wrapper("MY_FLAG='hello world' /usr/bin/env");
+        fs::write(&script, &env_wrap2).unwrap();
+        let out2 = Command::new(&script)
+            .args(["sh", "-c", "printf '%s' \"$MY_FLAG\""])
+            .output()
+            .unwrap();
+        assert!(
+            out2.status.success(),
+            "env assignment wrapper failed: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out2.stdout), "hello world");
+
+        // Builtins and comments
+        let builtin = render_shell_script_wrapper("printf 'arg=%s'");
+        assert!(!builtin.contains("exec "), "{}", builtin);
+        assert!(builtin.contains("printf 'arg=%s' \"$@\""), "{}", builtin);
+
+        let commented = render_shell_script_wrapper("cargo test # run tests");
+        assert!(!commented.contains("exec "), "{}", commented);
+        assert!(!commented.contains("\"$@\""), "{}", commented);
+
+        let verbatim = render_shell_script_wrapper("export FOO=1");
+        assert!(!verbatim.contains("exec "), "{}", verbatim);
+        assert!(!verbatim.contains("\"$@\""), "{}", verbatim);
+
+        // `#` inside an argument (like `debian#jq`) is NOT a comment
+        let ref_arg = render_shell_script_wrapper("graft run debian#jq");
+        assert!(
+            ref_arg.contains("exec graft run debian#jq \"$@\""),
+            "{}",
+            ref_arg
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ergonomic_bwrap_args_splits_etc_ssl_nix_and_binds_nested_cwd() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("graft-ergo-edge-{}", next_runtime_tmp_tag()));
+        let _ = fs::remove_dir_all(&base);
+        let rootfs = base.join("rootfs");
+        let home = base.join("fakehome");
+        let proj = home.join("submount-proj");
+        let shims = base.join("shims");
+        fs::create_dir_all(rootfs.join("etc/ssl")).unwrap();
+        fs::write(rootfs.join("etc/ssl/openssl.cnf"), b"# openssl").unwrap();
+        // Rootfs has `/etc/localtime` symlink and `/nix` without `/nix/store`
+        let _ = symlink("/usr/share/zoneinfo/UTC", rootfs.join("etc/localtime"));
+        fs::create_dir_all(rootfs.join("nix")).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&shims).unwrap();
+        fs::write(shims.join(NIX_STORE_MANIFEST), b"/nix/store/fake-pkg\n").unwrap();
+
+        let args = build_ergonomic_bwrap_args(
+            &rootfs,
+            &proj,
+            Some(&home),
+            None,
+            &BTreeMap::new(),
+            Some(&shims),
+            None,
+            &[],
+            None,
+        );
+        let strs: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        // Both $HOME and nested $PWD must be bound, with $HOME before $PWD
+        let home_pos = strs
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind"
+                    && w[1] == home.display().to_string()
+                    && w[2] == home.display().to_string()
+            })
+            .expect("home bind missing");
+        let proj_pos = strs
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind"
+                    && w[1] == proj.display().to_string()
+                    && w[2] == proj.display().to_string()
+            })
+            .expect("nested cwd bind missing");
+        assert!(home_pos < proj_pos, "outer $HOME must be bound before $PWD");
+
+        // When host CA bundle exists and rootfs lacks it, `/etc/ssl` must be split as `--dir`
+        // (not `--ro-bind <rootfs>/etc/ssl /etc/ssl`) so host CA can mount inside it.
+        if Path::new("/etc/ssl/certs/ca-certificates.crt").is_file() {
+            assert!(
+                !strs
+                    .windows(3)
+                    .any(|w| w[0] == "--ro-bind" && w[2] == "/etc/ssl"),
+                "/etc/ssl must be split into --dir when host CA fallback is active: {:?}",
+                strs
+            );
+            assert!(strs
+                .windows(2)
+                .any(|w| w[0] == "--dir" && w[1] == "/etc/ssl"));
+            assert!(strs
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[2] == "/etc/ssl/openssl.cnf"));
+            assert!(strs
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[2] == "/etc/ssl/certs/ca-certificates.crt"));
+        }
+
+        // Host `/etc/localtime` overlay must not collide with a rootfs `--symlink ... /etc/localtime`
+        if Path::new("/etc/localtime").exists() {
+            assert!(
+                !strs
+                    .windows(3)
+                    .any(|w| w[0] == "--symlink" && w[2] == "/etc/localtime"),
+                "must not emit --symlink for overlaid /etc/localtime"
+            );
+        }
+
+        // With NIX_STORE_MANIFEST, `/nix` must be split as `--dir /nix` (not `--ro-bind`),
+        // so `--tmpfs /nix/store` succeeds even when rootfs lacks `nix/store`.
+        assert!(!strs
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[2] == "/nix"));
+        assert!(strs.windows(2).any(|w| w[0] == "--dir" && w[1] == "/nix"));
+        assert!(strs
+            .windows(2)
+            .any(|w| w[0] == "--tmpfs" && w[1] == "/nix/store"));
 
         let _ = fs::remove_dir_all(&base);
     }

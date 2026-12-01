@@ -1461,7 +1461,7 @@ fn cli_task_and_env_host_overlay_work_offline() {
         .unwrap()
         .contains("cargo test"));
 
-    // 2. Verify `graft env --direnv`
+    // 2. Verify `graft env --direnv` (default + custom file & flags)
     let direnv_out = Command::new(graft_bin())
         .args(["env", "--direnv"])
         .output()
@@ -1469,7 +1469,36 @@ fn cli_task_and_env_host_overlay_work_offline() {
     assert!(direnv_out.status.success());
     let direnv_str = String::from_utf8_lossy(&direnv_out.stdout);
     assert!(direnv_str.contains("watch_file graft.graft"));
+    assert!(direnv_str.contains("watch_file graft.lock"));
     assert!(direnv_str.contains("graft env --shell bash"));
+
+    let direnv_custom = Command::new(graft_bin())
+        .args([
+            "env",
+            "--direnv",
+            "examples/devshell.graft",
+            "--all-bins",
+            "--locked",
+            "-e",
+            "FOO=bar",
+        ])
+        .output()
+        .unwrap();
+    assert!(direnv_custom.status.success());
+    let direnv_custom_str = String::from_utf8_lossy(&direnv_custom.stdout);
+    assert!(
+        direnv_custom_str.contains("watch_file examples/devshell.graft"),
+        "{}",
+        direnv_custom_str
+    );
+    assert!(
+        direnv_custom_str.contains("watch_file examples/graft.lock"),
+        "{}",
+        direnv_custom_str
+    );
+    assert!(direnv_custom_str.contains("--all-bins"));
+    assert!(direnv_custom_str.contains("--locked"));
+    assert!(direnv_custom_str.contains("-e 'FOO=bar'"));
 
     // 3. Host-overlay shell (no primary `env`, pure vars + scripts + hook) works 100% offline
     fs::write(
@@ -1485,6 +1514,7 @@ let dev = shell {
       desc = "Print project tag and arguments",
     },
     echo-simple = "printf 'arg=%s'",
+    with-env = "INLINE_VAR='two words' /usr/bin/env printenv",
   },
   hook = "export HOOK_ACTIVE=yes",
 }
@@ -1518,6 +1548,23 @@ let dev = shell {
         .unwrap();
     assert!(simple_out.status.success());
     assert_eq!(String::from_utf8_lossy(&simple_out.stdout), "arg=42");
+
+    // Script with leading `VAR=val` assignment runs cleanly in POSIX `/bin/sh` and forwards args
+    let env_task_out = Command::new(graft_bin())
+        .args(["task", "with-env", "--", "INLINE_VAR"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        env_task_out.status.success(),
+        "graft task with-env failed: {}",
+        String::from_utf8_lossy(&env_task_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&env_task_out.stdout).trim_end(),
+        "two words"
+    );
 
     // `eval "$(graft env)"` activates scripts, vars, and hook in a real host `/bin/sh`
     let eval_cmd = format!(
@@ -1566,10 +1613,16 @@ let dev = shell {
     let fish_str = String::from_utf8_lossy(&fish_out.stdout);
     assert!(fish_str.contains("fish_add_path --prepend --move"));
     assert!(fish_str.contains("set -gx PROJECT_TAG 'graft-demo'"));
+    assert!(
+        fish_str.contains("set -gx HOOK_ACTIVE 'yes'"),
+        "simple POSIX export in hook should convert to fish `set -gx`: {}",
+        fish_str
+    );
 
-    // `graft develop -c greet hi` works on a host-overlay shell too
+    // `graft develop -c greet hi` works on a host-overlay shell too, even with `--locked`,
+    // and never creates a stray empty `graft.lock`.
     let dev_out = Command::new(graft_bin())
-        .args(["develop", "-q", "-c", "greet", "hi"])
+        .args(["develop", "-q", "--locked", "-c", "greet", "hi"])
         .current_dir(&proj)
         .env("GRAFT_STORE", &store)
         .output()
@@ -1580,6 +1633,22 @@ let dev = shell {
         String::from_utf8_lossy(&dev_out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&dev_out.stdout), "graft-demo:hi");
+    assert!(
+        !proj.join("graft.lock").exists(),
+        "host-overlay shell without env/tools must not create a stray graft.lock"
+    );
+
+    // Invalid env variable names in `graft env` are rejected safely
+    let bad_env = Command::new(graft_bin())
+        .args(["env", "-e", "BAD-NAME=1"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        !bad_env.status.success(),
+        "invalid shell var name must be rejected"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

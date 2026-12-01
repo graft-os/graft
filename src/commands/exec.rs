@@ -2,7 +2,8 @@ use crate::cli::{
     default_shell_pkg_for, parse_backend, parse_installable, EnvShellFormat, InstallableRef,
 };
 use crate::commands::resolve::{
-    load_or_resolve_lockfile, resolve_and_fetch_app_opts, resolve_and_fetch_env,
+    load_or_resolve_lockfile, load_or_resolve_lockfile_opts, resolve_and_fetch_app_opts,
+    resolve_and_fetch_env,
 };
 use crate::commands::{create_out_link, eval_target, eval_target_with_priority, TargetMode};
 use graft::builder;
@@ -202,8 +203,9 @@ pub fn run_develop(
                 .unwrap_or_else(|| Path::new("."))
                 .join("graft.lock");
 
-            let lockfile =
-                load_or_resolve_lockfile(&lock_path, &name, &val, &store, locked, refresh)?;
+            let lockfile = load_or_resolve_lockfile_opts(
+                &lock_path, &name, &val, &store, locked, refresh, quiet,
+            )?;
 
             let mut vars = BTreeMap::new();
             let mut hook: Option<String> = None;
@@ -291,8 +293,6 @@ pub fn run_develop(
                 vars.insert(k.clone(), v.clone());
             }
 
-            let scripts_dir = runtime::materialize_shell_scripts(&store.root, &scripts)?;
-
             // Host-overlay shell (e.g. `shell { tools = [...], vars = {...}, scripts = {...} }` with no `env`)
             if !has_primary_env {
                 if pure {
@@ -325,6 +325,8 @@ pub fn run_develop(
                 return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
             }
 
+            let scripts_dir = runtime::materialize_shell_scripts(&store.root, &scripts)?;
+
             let primary_domain = lockfile
                 .environments
                 .get("primary")
@@ -338,7 +340,7 @@ pub fn run_develop(
                 .count();
 
             let (primary_rootfs, shim_dir) =
-                materialize_env_and_shims(&lockfile, &store, active_backend)?;
+                materialize_env_and_shims_opts(&lockfile, &store, active_backend, quiet)?;
 
             if command.is_empty() && !quiet {
                 print_develop_banner(
@@ -455,33 +457,24 @@ fn collect_host_allow_bins(
     if all_bins || env.roots.is_empty() {
         return store.collect_root_bins(env, rootfs);
     }
-    let non_base_roots: Vec<&String> = env
+    let non_base_roots: Vec<String> = env
         .roots
         .iter()
         .filter(|r| !runtime::HOST_ENV_SKIP_PACKAGES.contains(&r.as_str()))
+        .cloned()
         .collect();
     if non_base_roots.is_empty() {
         // User explicitly asked only for base shell/coreutils packages (e.g. `graft env debian#bash`)
         return store.collect_root_bins(env, rootfs);
     }
-    let mut bins = Vec::new();
-    for lp in &env.packages {
-        if non_base_roots.iter().any(|r| **r == lp.name) {
-            for b in store.list_package_bins(&lp.sha256) {
-                if !bins.contains(&b) {
-                    bins.push(b);
-                }
-            }
-        }
-    }
-    if bins.is_empty() {
-        // Fallback when package bins are symlinks/alternatives not recorded under the root package directly
-        let mut fallback = store.collect_root_bins(env, rootfs)?;
-        fallback.retain(|b| !runtime::HOST_ENV_SKIP_PACKAGES.contains(&b.as_str()));
-        return Some(fallback);
-    }
-    bins.sort();
-    Some(bins)
+    // Reuse `Store::collect_root_bins` on the filtered roots so Debian metapackages
+    // (e.g. `python3`, `gcc`) and `<prefix>-*` symlinks are discovered without pulling in
+    // `coreutils` or base shell binaries.
+    let filtered = LockedEnv {
+        roots: non_base_roots,
+        ..env.clone()
+    };
+    store.collect_root_bins(&filtered, rootfs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -577,8 +570,12 @@ fn prepare_host_dev_env(
             store.materialize_fhs_env(&primary_env.domain, &primary_env.packages)?;
         let env_dir = store.root.join("envs").join(&phash);
         let allow_bins = collect_host_allow_bins(store, primary_env, &rootfs, all_bins);
-        let allow_slice = allow_bins.as_deref().unwrap_or(&[]);
-        if allow_bins.is_none() || !allow_slice.is_empty() {
+        let should_expose_bins = match &allow_bins {
+            Some(bins) => !bins.is_empty(),
+            None => all_bins || primary_env.roots.is_empty(),
+        };
+        if should_expose_bins {
+            let allow_slice = allow_bins.as_deref().unwrap_or(&[]);
             let (dev_bin_dir, bins) =
                 runtime::materialize_host_dev_bins(&env_dir, &rootfs, allow_slice, all_bins)?;
             if !bins.is_empty() {
@@ -733,6 +730,60 @@ fn fish_quote(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
+fn parse_simple_posix_export(line: &str) -> Option<(&str, String)> {
+    let rest = line.strip_prefix("export ")?.trim();
+    let (key, raw_val) = rest.split_once('=')?;
+    if !runtime::is_valid_shell_ident(key) {
+        return None;
+    }
+    let val = if raw_val.len() >= 2 && raw_val.starts_with('\'') && raw_val.ends_with('\'') {
+        let inner = &raw_val[1..raw_val.len() - 1];
+        if inner.contains('\'') {
+            return None;
+        }
+        inner.to_string()
+    } else if raw_val.len() >= 2 && raw_val.starts_with('"') && raw_val.ends_with('"') {
+        let inner = &raw_val[1..raw_val.len() - 1];
+        if inner.contains(['$', '`', '\\', '"']) {
+            return None;
+        }
+        inner.to_string()
+    } else {
+        if raw_val.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '$' | '`' | ';' | '&' | '|' | '>' | '<' | '\'' | '"' | '\\'
+                )
+        }) {
+            return None;
+        }
+        raw_val.to_string()
+    };
+    Some((key, val))
+}
+
+fn render_fish_hook(hook: &str) -> (String, bool) {
+    let mut out = String::new();
+    let mut skipped_any = false;
+    for raw_line in hook.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out.push_str(raw_line);
+            out.push('\n');
+        } else if let Some((k, v)) = parse_simple_posix_export(trimmed) {
+            out.push_str(&format!("set -gx {} {}\n", k, fish_quote(&v)));
+        } else {
+            skipped_any = true;
+            out.push_str(&format!(
+                "# [graft] skipped POSIX hook line (not valid fish syntax): {}\n",
+                trimmed
+            ));
+        }
+    }
+    (out, skipped_any)
+}
+
 /// Renders shell export statements (or JSON) for `graft env`.
 pub fn render_env_exports(env: &HostDevEnv, format: EnvShellFormat) -> Result<String, String> {
     match format {
@@ -762,11 +813,9 @@ pub fn render_env_exports(env: &HostDevEnv, format: EnvShellFormat) -> Result<St
                     .collect::<Vec<_>>()
                     .join(":");
                 out.push_str(&format!(
-                    "export PATH={}:${{PATH:+:\"$PATH\"}}\n",
+                    "export PATH={}${{PATH:+:\"$PATH\"}}\n",
                     sh_single_quote(&joined)
                 ));
-                // Clean up accidental double colon when PATH is non-empty:
-                out = out.replace(":${PATH:+:\"$PATH\"}", "${PATH:+:\"$PATH\"}");
             }
             if !env.pkg_config_dirs.is_empty() {
                 let joined = env
@@ -781,6 +830,12 @@ pub fn render_env_exports(env: &HostDevEnv, format: EnvShellFormat) -> Result<St
                 ));
             }
             for (k, v) in &env.vars {
+                if !runtime::is_valid_shell_ident(k) {
+                    return Err(format!(
+                        "invalid environment variable name '{}' for shell export (expected ASCII identifier [A-Za-z_][A-Za-z0-9_]*)",
+                        k
+                    ));
+                }
                 out.push_str(&format!("export {}={}\n", k, sh_single_quote(v)));
             }
             if let Some(h) = env.hook.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -816,18 +871,48 @@ pub fn render_env_exports(env: &HostDevEnv, format: EnvShellFormat) -> Result<St
                 ));
             }
             for (k, v) in &env.vars {
+                if !runtime::is_valid_shell_ident(k) {
+                    return Err(format!(
+                        "invalid environment variable name '{}' for shell export (expected ASCII identifier [A-Za-z_][A-Za-z0-9_]*)",
+                        k
+                    ));
+                }
                 out.push_str(&format!("set -gx {} {}\n", k, fish_quote(v)));
             }
             if let Some(h) = env.hook.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                out.push_str(&format!("# hook:\n{}\n", h));
+                let (rendered, skipped) = render_fish_hook(h);
+                if skipped {
+                    eprintln!(
+                        "  [warn] shell.hook contains POSIX shell syntax that cannot be safely emitted for fish; skipped in fish output"
+                    );
+                }
+                out.push_str("# hook:\n");
+                out.push_str(&rendered);
             }
             Ok(out)
         }
     }
 }
 
+fn sh_quote_if_needed(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '+'))
+    {
+        s.to_string()
+    } else {
+        sh_single_quote(s)
+    }
+}
+
 /// Renders a ready-to-paste `.envrc` snippet for `direnv`.
-pub fn render_direnv_snippet(installable: Option<&str>, target: Option<&str>) -> String {
+pub fn render_direnv_snippet(
+    installable: Option<&str>,
+    target: Option<&str>,
+    all_bins: bool,
+    locked: bool,
+    cli_env: &[(String, String)],
+) -> String {
     let mut cmd = String::from("graft env --shell bash");
     if let Some(inst) = installable {
         cmd.push(' ');
@@ -837,12 +922,39 @@ pub fn render_direnv_snippet(installable: Option<&str>, target: Option<&str>) ->
         cmd.push_str(" --target ");
         cmd.push_str(&sh_single_quote(t));
     }
+    if all_bins {
+        cmd.push_str(" --all-bins");
+    }
+    if locked {
+        cmd.push_str(" --locked");
+    }
+    for (k, v) in cli_env {
+        cmd.push_str(" -e ");
+        cmd.push_str(&sh_single_quote(&format!("{}={}", k, v)));
+    }
+
+    let watch_lines = match parse_installable(installable, target) {
+        Ok(InstallableRef::File { path, .. }) => {
+            let clean_path = path.strip_prefix(".").unwrap_or(&path);
+            let lock = clean_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join("graft.lock"))
+                .unwrap_or_else(|| PathBuf::from("graft.lock"));
+            format!(
+                "watch_file {}\nwatch_file {}\n",
+                sh_quote_if_needed(&clean_path.display().to_string()),
+                sh_quote_if_needed(&lock.display().to_string())
+            )
+        }
+        Ok(InstallableRef::Registry { .. }) => String::new(),
+        Err(_) => "watch_file graft.graft\nwatch_file graft.lock\n".to_string(),
+    };
+
     format!(
         "# Add this to `.envrc` and run `direnv allow`:\n\
-         watch_file graft.graft\n\
-         watch_file graft.lock\n\
-         eval \"$({})\"\n",
-        cmd
+         {}eval \"$({})\"\n",
+        watch_lines, cmd
     )
 }
 
@@ -859,7 +971,10 @@ pub fn run_env(
     cli_env: &[(String, String)],
 ) -> Result<ExitCode, String> {
     if direnv {
-        print!("{}", render_direnv_snippet(installable, target));
+        print!(
+            "{}",
+            render_direnv_snippet(installable, target, all_bins, locked, cli_env)
+        );
         return Ok(ExitCode::SUCCESS);
     }
     let parsed = parse_installable(installable, target)?;
@@ -895,8 +1010,9 @@ pub fn run_env(
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .join("graft.lock");
-            let lockfile =
-                load_or_resolve_lockfile(&lock_path, &name, &val, &store, locked, refresh)?;
+            let lockfile = load_or_resolve_lockfile_opts(
+                &lock_path, &name, &val, &store, locked, refresh, false,
+            )?;
             prepare_host_dev_env(
                 &name,
                 &val,
@@ -1006,6 +1122,13 @@ pub fn run_task(
         });
     }
 
+    let store = Store::open(Store::default_root())?;
+    let lock_path = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("graft.lock");
+    let force_backend = parse_backend(backend)?;
+
     // Run on host when `--host` is passed or when the shell has no primary `env` (host-overlay shell).
     if host || sh.env.is_none() {
         if pure {
@@ -1013,16 +1136,15 @@ pub fn run_task(
                 "`--pure` cannot be combined with `--host` or a shell without `env`".to_string(),
             );
         }
-        let store = Store::open(Store::default_root())?;
-        let lock_path = path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("graft.lock");
-        let lockfile = if sh.env.is_none() && sh.tools.is_empty() {
-            Lockfile::new()
-        } else {
-            load_or_resolve_lockfile(&lock_path, &binding_name, &val, &store, locked, refresh)?
-        };
+        let lockfile = load_or_resolve_lockfile_opts(
+            &lock_path,
+            &binding_name,
+            &val,
+            &store,
+            locked,
+            refresh,
+            true,
+        )?;
         let host_env = prepare_host_dev_env(
             &binding_name,
             &val,
@@ -1031,7 +1153,7 @@ pub fn run_task(
             &store,
             false,
             &[],
-            parse_backend(backend)?,
+            force_backend,
         )?;
         let script_path = host_env
             .scripts_dir
@@ -1045,21 +1167,53 @@ pub fn run_task(
         return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
     }
 
-    let mut cmd_vec = Vec::with_capacity(args.len() + 1);
-    cmd_vec.push(name.to_string());
-    cmd_vec.extend(args.iter().cloned());
-    run_develop(
-        Some(&path.display().to_string()),
-        Some(&binding_name),
-        backend,
+    let active_backend = force_backend.unwrap_or_else(runtime::detect_backend);
+    let lockfile = load_or_resolve_lockfile_opts(
+        &lock_path,
+        &binding_name,
+        &val,
+        &store,
         locked,
         refresh,
-        pure,
         true,
-        None,
+    )?;
+    let scripts_dir = runtime::materialize_shell_scripts(&store.root, &sh.scripts)?
+        .ok_or("scripts directory was not materialized")?;
+    let (primary_rootfs, shim_dir) =
+        materialize_env_and_shims_opts(&lockfile, &store, active_backend, true)?;
+
+    let mut vars = sh.vars.clone();
+    vars.entry("GRAFT_DEV_SHELL".to_string())
+        .or_insert_with(|| binding_name.clone());
+
+    // Invoke the materialized task wrapper by its exact path inside the active backend so a
+    // `shell.hook` modifying `PATH` or a system utility like `/usr/bin/test` can never shadow it.
+    let task_program = match active_backend {
+        IsolationBackend::DirectLoader => scripts_dir.join(name).display().to_string(),
+        IsolationBackend::Bubblewrap if pure && !primary_rootfs.join("graft-scripts").is_dir() => {
+            format!("/tmp/.graft-scripts/{}", name)
+        }
+        IsolationBackend::Bubblewrap | IsolationBackend::UnshareChroot => {
+            format!("/graft-scripts/{}", name)
+        }
+    };
+
+    let opts = DevShellOptions {
+        pure,
+        scripts_dir: Some(scripts_dir),
+    };
+    let status = runtime::exec_dev_shell(
+        &primary_rootfs,
+        &task_program,
+        args,
+        &vars,
+        shim_dir.as_deref(),
         &[],
-        &cmd_vec,
-    )
+        sh.hook.as_deref(),
+        &opts,
+        force_backend,
+    )?;
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
 /// `graft run`: Nix-style direct execution of a `Build`, `App` (`isolate(...)`), `Pkg`,
@@ -1348,10 +1502,21 @@ pub fn materialize_env_and_shims(
     store: &Store,
     active_backend: IsolationBackend,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
-    eprintln!(
-        "==> Materializing zero-patch FHS environment (backend: {})",
-        active_backend.label()
-    );
+    materialize_env_and_shims_opts(lockfile, store, active_backend, false)
+}
+
+pub fn materialize_env_and_shims_opts(
+    lockfile: &Lockfile,
+    store: &Store,
+    active_backend: IsolationBackend,
+    quiet: bool,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    if !quiet {
+        eprintln!(
+            "==> Materializing zero-patch FHS environment (backend: {})",
+            active_backend.label()
+        );
+    }
 
     let primary_key = if lockfile.environments.contains_key("primary") {
         "primary"
@@ -1400,10 +1565,12 @@ pub fn materialize_env_and_shims(
     let shim_dir = if !isolated_apps.is_empty() {
         let sdir = store.root.join("envs").join(&primary_hash).join("shims");
         let exposed = runtime::materialize_shims_filtered(&sdir, &isolated_apps)?;
-        eprintln!(
-            "==> Exposed {} isolated cross-domain shim(s)",
-            exposed.len()
-        );
+        if !quiet {
+            eprintln!(
+                "==> Exposed {} isolated cross-domain shim(s)",
+                exposed.len()
+            );
+        }
         Some(sdir)
     } else {
         None
@@ -1532,4 +1699,123 @@ pub fn resolve_build_binary(
         "build '{}' produced multiple binaries in $OUT/bin: {:?}. Set `main = \"...\"` in `build {{ ... }}` or pass `--program <name>`.",
         build_name, bins
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use graft::store::lockfile::LockedPackage;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn make_pkg(store: &Store, name: &str, sha: &str, bins: &[&str]) -> LockedPackage {
+        let pkg_dir = store.root.join("packages").join(sha);
+        fs::create_dir_all(pkg_dir.join("usr/bin")).unwrap();
+        for b in bins {
+            let p = pkg_dir.join("usr/bin").join(b);
+            fs::write(&p, b"#!/bin/sh\n").unwrap();
+            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
+        }
+        LockedPackage {
+            name: name.to_string(),
+            version: "1.0".to_string(),
+            arch: "x86_64".to_string(),
+            url: String::new(),
+            sha256: sha.to_string(),
+            upstream_checksum: String::new(),
+            size: 0,
+            depends: Vec::new(),
+            source: None,
+            source_version: None,
+        }
+    }
+
+    #[test]
+    fn collect_host_allow_bins_preserves_metapackages_and_skips_coreutils() {
+        let base = std::env::temp_dir().join(format!("graft-host-bins-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let store = Store::open(base.join("store")).unwrap();
+        let rootfs = base.join("rootfs");
+        fs::create_dir_all(rootfs.join("usr/bin")).unwrap();
+        fs::write(rootfs.join("usr/bin/python3"), b"#!/bin/sh\n").unwrap();
+        fs::write(rootfs.join("usr/bin/git"), b"#!/bin/sh\n").unwrap();
+        fs::write(rootfs.join("usr/bin/ls"), b"#!/bin/sh\n").unwrap();
+
+        // `python3` is a metapackage whose own pkg dir has no bins, while `python3-minimal`
+        // provides `/usr/bin/python3` in rootfs. `coreutils` provides `ls`. `git` provides `git`.
+        let env = LockedEnv {
+            domain: "debian:trixie:x86_64".into(),
+            provider: "debian".into(),
+            release: "trixie".into(),
+            arch: "x86_64".into(),
+            roots: vec!["coreutils".into(), "python3".into(), "git".into()],
+            packages: vec![
+                make_pkg(&store, "coreutils", "sha_coreutils", &["ls", "cp"]),
+                make_pkg(&store, "python3", "sha_py3_meta", &[]),
+                make_pkg(&store, "python3-minimal", "sha_py3_min", &["python3"]),
+                make_pkg(&store, "git", "sha_git", &["git"]),
+            ],
+            variant: None,
+        };
+
+        let bins = collect_host_allow_bins(&store, &env, &rootfs, false).unwrap();
+        assert_eq!(bins, vec!["git".to_string(), "python3".to_string()]);
+        assert!(!bins.iter().any(|b| b == "ls" || b == "cp"));
+
+        // Library-only env (only coreutils + libc6-dev with no bins) returns None rather than
+        // leaking `coreutils` binaries via fallback.
+        let lib_env = LockedEnv {
+            domain: "debian:trixie:x86_64".into(),
+            provider: "debian".into(),
+            release: "trixie".into(),
+            arch: "x86_64".into(),
+            roots: vec!["coreutils".into(), "libc6-dev".into()],
+            packages: vec![
+                make_pkg(&store, "coreutils", "sha_coreutils", &["ls", "cp"]),
+                make_pkg(&store, "libc6-dev", "sha_libc_dev", &[]),
+            ],
+            variant: None,
+        };
+        assert_eq!(
+            collect_host_allow_bins(&store, &lib_env, &rootfs, false),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn render_env_exports_validates_var_names_and_handles_fish_hooks() {
+        let mut vars = BTreeMap::new();
+        vars.insert("GOOD_VAR".into(), "1".into());
+        let env = HostDevEnv {
+            label: "dev".into(),
+            path_dirs: vec![PathBuf::from("/opt/graft/bin")],
+            pkg_config_dirs: Vec::new(),
+            vars,
+            hook: Some("export SIMPLE_OK='hi'\nif [ -f .env ]; then echo x; fi".into()),
+            scripts: BTreeMap::new(),
+            scripts_dir: None,
+            exposed_bins: Vec::new(),
+            primary_rootfs: None,
+            lockfile_path: None,
+            tool_count: 0,
+        };
+
+        let bash = render_env_exports(&env, EnvShellFormat::Bash).unwrap();
+        assert!(bash.contains("export PATH='/opt/graft/bin'${PATH:+:\"$PATH\"}\n"));
+        assert!(bash.contains("export GOOD_VAR='1'\n"));
+
+        let fish = render_env_exports(&env, EnvShellFormat::Fish).unwrap();
+        assert!(fish.contains("set -gx SIMPLE_OK 'hi'\n"), "{}", fish);
+        assert!(
+            fish.contains("# [graft] skipped POSIX hook line"),
+            "non-fish POSIX syntax should be commented out safely: {}",
+            fish
+        );
+
+        let mut bad = env;
+        bad.vars.insert("BAD;rm -rf /".into(), "x".into());
+        assert!(render_env_exports(&bad, EnvShellFormat::Bash).is_err());
+        assert!(render_env_exports(&bad, EnvShellFormat::Fish).is_err());
+    }
 }

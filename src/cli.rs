@@ -1,4 +1,7 @@
 use clap::{Parser as ClapParser, Subcommand, ValueEnum};
+use graft::lang::types::{default_arch, default_release_for_provider, AbiDomain};
+use graft::runtime::IsolationBackend;
+use std::path::{Path, PathBuf};
 
 /// Output style of `graft check`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -25,9 +28,6 @@ pub enum EnvShellFormat {
     /// Machine-readable JSON (`path`, `vars`, `scripts`, `hook`, `rootfs`, `lockfile`)
     Json,
 }
-use graft::lang::types::{default_arch, default_release_for_provider, AbiDomain};
-use graft::runtime::IsolationBackend;
-use std::path::{Path, PathBuf};
 
 #[derive(ClapParser)]
 #[command(
