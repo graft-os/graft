@@ -4,7 +4,7 @@
 //! - [`Scheme::Dpkg`]: the dpkg `verrevcmp` algorithm (epoch, upstream version, revision), also
 //!   a good approximation for Arch (`pkgver-pkgrel`) and Alpine (`ver-rN`) versions.
 //! - [`Scheme::Rpm`]: RPM `epoch:version-release` with `rpmvercmp` (Fedora, openSUSE).
-//! - [`Scheme::Xbps`]: Void Linux `<version>_<revision>`.
+//! - [`Scheme::Xbps`]: Void Linux `<version>_<revision>` using the XBPS/NetBSD dewey comparator.
 
 use std::cmp::Ordering;
 
@@ -16,7 +16,7 @@ pub enum Scheme {
     Dpkg,
     /// `[epoch:]version[-release]` compared with `rpmvercmp`.
     Rpm,
-    /// `[epoch:]version[_revision]` (XBPS), compared with dpkg `verrevcmp`.
+    /// `[epoch:]version[_revision]` (XBPS), compared with XBPS/NetBSD dewey ordering.
     Xbps,
 }
 
@@ -34,13 +34,20 @@ impl Scheme {
     pub fn compare(self, a: &str, b: &str) -> Ordering {
         let (ea, ua, ra) = self.split(a);
         let (eb, ub, rb) = self.split(b);
-        let cmp = match self {
-            Scheme::Rpm => rpmvercmp,
-            Scheme::Dpkg | Scheme::Xbps => verrevcmp,
-        };
-        ea.cmp(&eb)
-            .then_with(|| cmp(ua, ub))
-            .then_with(|| cmp(ra, rb))
+        match self {
+            Scheme::Rpm => ea
+                .cmp(&eb)
+                .then_with(|| rpmvercmp(ua, ub))
+                .then_with(|| rpmvercmp(ra, rb)),
+            Scheme::Dpkg => ea
+                .cmp(&eb)
+                .then_with(|| verrevcmp(ua, ub))
+                .then_with(|| verrevcmp(ra, rb)),
+            Scheme::Xbps => ea
+                .cmp(&eb)
+                .then_with(|| xbps_dewey_cmp(ua, ub))
+                .then_with(|| cmp_decimal_str(ra, rb)),
+        }
     }
 
     /// Splits `v` into `(epoch, version, revision)`.
@@ -242,6 +249,130 @@ fn verrevcmp(a: &str, b: &str) -> Ordering {
     Ordering::Equal
 }
 
+/// Token in an XBPS/NetBSD dewey version vector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeweyTok<'a> {
+    /// Pre-release modifier: `~` (-4), `alpha` (-3), `beta` (-2), `pre`/`rc` (-1).
+    Mod(i8),
+    /// Non-negative arbitrary-precision decimal integer (represented as ASCII digit slice).
+    Num(&'a str),
+    /// Single alphabetic suffix byte (`1..=26`, preceded by an implicit `0` component).
+    Small(u8),
+}
+
+fn cmp_decimal_str(a: &str, b: &str) -> Ordering {
+    let a = a.trim_start_matches('0');
+    let b = b.trim_start_matches('0');
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn cmp_dewey_tok(a: &DeweyTok<'_>, b: &DeweyTok<'_>) -> Ordering {
+    match (a, b) {
+        (DeweyTok::Mod(x), DeweyTok::Mod(y)) => x.cmp(y),
+        (DeweyTok::Mod(_), _) => Ordering::Less,
+        (_, DeweyTok::Mod(_)) => Ordering::Greater,
+        (DeweyTok::Num(x), DeweyTok::Num(y)) => cmp_decimal_str(x, y),
+        (DeweyTok::Small(x), DeweyTok::Small(y)) => x.cmp(y),
+        (DeweyTok::Num(x), DeweyTok::Small(y)) => {
+            let mut buf = [0u8; 3];
+            let ys = format_u8(*y, &mut buf);
+            cmp_decimal_str(x, ys)
+        }
+        (DeweyTok::Small(x), DeweyTok::Num(y)) => {
+            let mut buf = [0u8; 3];
+            let xs = format_u8(*x, &mut buf);
+            cmp_decimal_str(xs, y)
+        }
+    }
+}
+
+fn format_u8(v: u8, buf: &mut [u8; 3]) -> &str {
+    if v >= 100 {
+        buf[0] = b'0' + (v / 100);
+        buf[1] = b'0' + ((v / 10) % 10);
+        buf[2] = b'0' + (v % 10);
+        std::str::from_utf8(&buf[..3]).unwrap_or("0")
+    } else if v >= 10 {
+        buf[0] = b'0' + (v / 10);
+        buf[1] = b'0' + (v % 10);
+        std::str::from_utf8(&buf[..2]).unwrap_or("0")
+    } else {
+        buf[0] = b'0' + v;
+        std::str::from_utf8(&buf[..1]).unwrap_or("0")
+    }
+}
+
+fn tokenize_dewey(s: &str) -> Vec<DeweyTok<'_>> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push(DeweyTok::Num(&s[start..i]));
+            continue;
+        }
+        if b == b'~' {
+            out.push(DeweyTok::Mod(-4));
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() {
+            let rest = &bytes[i..];
+            if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"alpha") {
+                out.push(DeweyTok::Mod(-3));
+                i += 5;
+            } else if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"beta") {
+                out.push(DeweyTok::Mod(-2));
+                i += 4;
+            } else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"pre") {
+                out.push(DeweyTok::Mod(-1));
+                i += 3;
+            } else if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case(b"rc") {
+                out.push(DeweyTok::Mod(-1));
+                i += 2;
+            } else if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case(b"pl") {
+                // `pl` (patchlevel) acts like a `.` separator in NetBSD/XBPS dewey.
+                i += 2;
+            } else {
+                // Non-modifier ASCII letter: implicit `0` component followed by 1..=26, matching
+                // `xbps/lib/vercmp.c` (`1.0 < 1.0a < 1.0b < 1.0.1`).
+                out.push(DeweyTok::Small(0));
+                out.push(DeweyTok::Small(b.to_ascii_lowercase() - b'a' + 1));
+                i += 1;
+            }
+            continue;
+        }
+        // `.`, `_`, `-`, `+`, etc. act as component separators.
+        i += 1;
+    }
+    out
+}
+
+/// XBPS/NetBSD dewey version comparator (`xbps_cmpver` / `dewey_cmp`).
+fn xbps_dewey_cmp(a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let ta = tokenize_dewey(a);
+    let tb = tokenize_dewey(b);
+    let zero = DeweyTok::Small(0);
+    let len = ta.len().max(tb.len());
+    for idx in 0..len {
+        let xa = ta.get(idx).unwrap_or(&zero);
+        let xb = tb.get(idx).unwrap_or(&zero);
+        let ord = cmp_dewey_tok(xa, xb);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
 /// A parsed dependency spec such as `libc6>=2.36`, `foo<<1.0` or plain `bar`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Constraint {
@@ -359,6 +490,22 @@ mod tests {
         assert_eq!(c("1.0_1", "1.0.1_1"), Ordering::Less);
         assert_eq!(c("1.7.1_2", "1.7.1_10"), Ordering::Less);
         assert_eq!(c("0_1", "0"), Ordering::Greater);
+        // Real XBPS dewey pre-release and patchlevel semantics (where dpkg verrevcmp diverges!).
+        assert_eq!(c("1.0alpha1_1", "1.0beta1_1"), Ordering::Less);
+        assert_eq!(c("1.0beta1_1", "1.0pre1_1"), Ordering::Less);
+        assert_eq!(c("1.0pre1_1", "1.0rc1_1"), Ordering::Equal);
+        assert_eq!(c("1.0rc1_1", "1.0rc2_1"), Ordering::Less);
+        assert_eq!(c("1.0rc1_1", "1.0_1"), Ordering::Less);
+        assert_eq!(c("1.0pre1_1", "1.0_1"), Ordering::Less);
+        assert_eq!(c("1.0_1", "1.0a_1"), Ordering::Less);
+        assert_eq!(c("1.0a_1", "1.0b_1"), Ordering::Less);
+        assert_eq!(c("1.0b_1", "1.0.1_1"), Ordering::Less);
+        assert_eq!(c("1.0pl1_1", "1.0.1_1"), Ordering::Equal);
+        assert_eq!(c("1.0.0_1", "1.0_1"), Ordering::Equal);
+        assert_eq!(
+            c("20261130123456789012_1", "20261130123456789013_1"),
+            Ordering::Less
+        );
         assert_eq!(Scheme::for_provider("void"), Scheme::Xbps);
         assert_eq!(Scheme::for_provider("fedora"), Scheme::Rpm);
         assert_eq!(Scheme::for_provider("arch"), Scheme::Dpkg);

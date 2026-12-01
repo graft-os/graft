@@ -581,6 +581,7 @@ pub fn parse_xbps_index_plist(
         depends: Vec<String>,
         provides: Vec<String>,
         conflicts: Vec<String>,
+        replaces: Vec<String>,
         alternatives: BTreeMap<String, Vec<String>>,
     }
 
@@ -648,6 +649,19 @@ pub fn parse_xbps_index_plist(
                                 let source = (!cur_pkg.sourcepkg.is_empty())
                                     .then(|| cur_pkg.sourcepkg.clone());
                                 let source_version = source.as_ref().map(|_| version.clone());
+                                // In XBPS, `replaces` implies an implicit conflict against the
+                                // superseded package (excluding self-replaces on older versions of
+                                // the same package name).
+                                let mut conflicts = std::mem::take(&mut cur_pkg.conflicts);
+                                for rep in std::mem::take(&mut cur_pkg.replaces) {
+                                    let target = crate::registry::strip_version_constraint(&rep);
+                                    if !rep.is_empty()
+                                        && target != name
+                                        && !conflicts.contains(&rep)
+                                    {
+                                        conflicts.push(rep);
+                                    }
+                                }
                                 index.insert(PackageMeta {
                                     name,
                                     version,
@@ -662,7 +676,7 @@ pub fn parse_xbps_index_plist(
                                     recommends: Vec::new(),
                                     provides: std::mem::take(&mut cur_pkg.provides),
                                     provider_priority,
-                                    conflicts: std::mem::take(&mut cur_pkg.conflicts),
+                                    conflicts,
                                     essential: false,
                                     source,
                                     source_version,
@@ -738,8 +752,14 @@ pub fn parse_xbps_index_plist(
                                         cur_pkg.depends.push(norm);
                                     }
                                 }
-                                // XBPS `replaces` only marks packages this one may supersede on
-                                // install; like xbps itself, it never satisfies a dependency.
+                                // XBPS `replaces` never satisfies a dependency (unlike `provides`),
+                                // but acts as an implicit conflict against the replaced package.
+                                "replaces" => {
+                                    let norm = normalize_xbps_spec(&val);
+                                    if !norm.is_empty() && !cur_pkg.replaces.contains(&norm) {
+                                        cur_pkg.replaces.push(norm);
+                                    }
+                                }
                                 "provides" => {
                                     let norm = normalize_xbps_provide(&val);
                                     if !norm.is_empty() && !cur_pkg.provides.contains(&norm) {
@@ -1054,14 +1074,22 @@ mod tests {
     }
 
     #[test]
-    fn xbps_replaces_does_not_satisfy_dependencies() {
+    fn xbps_replaces_is_implicit_conflict_and_not_provides() {
         let plist = r#"<plist version="1.0"><dict>
   <key>newtool</key>
   <dict>
     <key>architecture</key><string>x86_64</string>
     <key>pkgver</key><string>newtool-2.0_1</string>
-    <key>replaces</key><array><string>oldtool&gt;=0</string></array>
+    <key>replaces</key><array>
+      <string>oldtool&gt;=0</string>
+      <string>newtool&lt;2.0_1</string>
+    </array>
     <key>provides</key><array><string>tool-0_1</string></array>
+  </dict>
+  <key>oldtool</key>
+  <dict>
+    <key>architecture</key><string>x86_64</string>
+    <key>pkgver</key><string>oldtool-1.0_1</string>
   </dict>
 </dict></plist>"#;
         let domain = AbiDomain {
@@ -1074,6 +1102,11 @@ mod tests {
         parse_xbps_index_plist(plist, "https://example.org/current", 10, &mut idx).unwrap();
         let pkg = idx.get_latest("newtool").unwrap();
         assert_eq!(pkg.provides, vec!["tool=0_1".to_string()]);
+        // Non-self `replaces` becomes a conflict; self-replaces (`newtool<2.0_1`) is skipped.
+        assert_eq!(pkg.conflicts, vec!["oldtool>=0".to_string()]);
+        // Co-installing `newtool` and `oldtool` must fail due to the implicit conflict.
+        assert!(solver::resolve(&idx, &["newtool".into(), "oldtool".into()]).is_err());
+        assert!(solver::resolve(&idx, &["newtool".into()]).is_ok());
     }
 
     #[test]
