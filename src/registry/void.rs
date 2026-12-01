@@ -5,10 +5,11 @@ use crate::registry::rpm::unescape_xml;
 use crate::registry::{cache_is_fresh, http_get_bytes, PackageMeta, RegistryIndex};
 use flate2::read::GzDecoder;
 use ruzstd::StreamingDecoder;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tar::Archive;
 
 const VOID_MIRROR: &str = "https://repo-default.voidlinux.org";
@@ -41,37 +42,186 @@ G96ACyPS+DVKPFXRYwj/AkbHpaQ2f1FMAoSpBquDqHh3ukk71KX6j19t0iF8DQLr\n\
 vtFSSdIjDA02lweV9NaQpWsCAwEAAQ==\n\
 -----END PUBLIC KEY-----\n";
 
-/// Verifies an official Void package against its detached `<file>.sig2` (RSA PKCS#1 v1.5 over
-/// the SHA-256 of the `.xbps`, as xbps-install checks it) using the host's `openssl`.
+/// Per-repository verification policy registered when loading Void indices so package downloads
+/// know whether an overlay repository pins a PEM key, is explicitly unsigned, or is an official
+/// mirror (possibly advertising a rotated signing key in `index-meta.plist`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VoidRepoPolicy {
+    Official {
+        advertised_key_sha256: Option<String>,
+    },
+    OverlayKey {
+        repo: String,
+        key: PathBuf,
+    },
+    OverlayUnsigned {
+        repo: String,
+    },
+}
+
+static VOID_REPO_POLICIES: Mutex<BTreeMap<String, VoidRepoPolicy>> = Mutex::new(BTreeMap::new());
+static WARNED_UNSIGNED_VOID_REPOS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn register_repo_policy(base_url: &str, policy: VoidRepoPolicy) {
+    let key = base_url.trim_end_matches('/').to_string();
+    VOID_REPO_POLICIES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, policy);
+}
+
+fn lookup_repo_policy(download_url: &str) -> Option<VoidRepoPolicy> {
+    let map = VOID_REPO_POLICIES.lock().unwrap_or_else(|p| p.into_inner());
+    // Longest base_url prefix wins (e.g. `/current/nonfree` over `/current`).
+    map.iter()
+        .filter(|(base, _)| {
+            download_url.starts_with(base.as_str())
+                && download_url.as_bytes().get(base.len()) == Some(&b'/')
+        })
+        .max_by_key(|(base, _)| base.len())
+        .map(|(_, p)| p.clone())
+}
+
+fn warn_unsigned_overlay_once(repo_name: &str) {
+    let mut warned = WARNED_UNSIGNED_VOID_REPOS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if warned.insert(repo_name.to_string()) {
+        eprintln!(
+            "  [warn] Void overlay repo '{}' has no `key` configured; packages are verified by repodata SHA-256 over TLS only",
+            repo_name
+        );
+    }
+}
+
+fn pinned_void_key_sha256() -> String {
+    crate::store::sha256_hex(VOID_SIGNING_KEY_PEM.as_bytes())
+}
+
+fn format_void_sig_error(
+    base_err: &str,
+    download_url: &str,
+    using_pinned_key: bool,
+    advertised_key_sha256: Option<&str>,
+) -> String {
+    if using_pinned_key {
+        let pinned = pinned_void_key_sha256();
+        if let Some(adv) = advertised_key_sha256 {
+            if !adv.eq_ignore_ascii_case(&pinned) {
+                return format!(
+                    "Void signing key changed (repo advertises sha256 {}, graft pins {}); \
+                     update graft or set GRAFT_VOID_PUBKEY (while verifying {})",
+                    &adv[..12.min(adv.len())],
+                    &pinned[..12],
+                    download_url
+                );
+            }
+        }
+    }
+    format!("{} for {}", base_err, download_url)
+}
+
+/// Verifies a Void `.xbps` package against its detached `<file>.sig2` (RSA PKCS#1 v1.5 over
+/// SHA-256, as `xbps-install` checks it) using the host's `openssl`.
 ///
-/// Only packages served from the configured Void mirror are checked; overlay `repos` are
-/// signed with their own keys and stay TLS-only. Without `openssl` this degrades to a warning
-/// unless `GRAFT_REQUIRE_SIGNATURES=1`.
+/// - Packages from the configured Void mirror are verified against `GRAFT_VOID_PUBKEY` or the
+///   pinned Void signing key (degrading to a warning if `openssl` is missing unless
+///   `GRAFT_REQUIRE_SIGNATURES=1`).
+/// - Packages from an overlay repo with `key` MUST verify against that PEM public key (erroring if
+///   `openssl`, `.sig2`, or a valid signature is missing).
+/// - Packages from an overlay repo without `key` warn once (TLS-only), or error under
+///   `GRAFT_REQUIRE_SIGNATURES=1`.
 pub fn verify_package_signature(download_url: &str, pkg_path: &Path) -> Result<(), String> {
     let mirror = default_void_mirror();
-    if !download_url.starts_with(&format!("{}/", mirror)) {
-        return Ok(());
-    }
-    let openssl = crate::runtime::find_host_binary("openssl");
-    if !(openssl.is_absolute() && openssl.exists()) {
-        let msg = "Void package signatures NOT verified (`openssl` not found on the host); \
-                   packages are checked against repodata SHA-256 over TLS only";
-        if crate::registry::debian::require_signatures() {
-            return Err(format!("{} (GRAFT_REQUIRE_SIGNATURES=1)", msg));
+    let policy = match lookup_repo_policy(download_url) {
+        Some(p) => p,
+        None if download_url.starts_with(&format!("{}/", mirror)) => VoidRepoPolicy::Official {
+            advertised_key_sha256: None,
+        },
+        None => {
+            if crate::registry::debian::require_signatures() {
+                return Err(format!(
+                    "Void package {} comes from an unsigned overlay repo (GRAFT_REQUIRE_SIGNATURES=1)",
+                    download_url
+                ));
+            }
+            return Ok(());
         }
-        crate::registry::debian::warn_unverified_once("void-openssl", msg);
-        return Ok(());
-    }
-    let sig_url = format!("{}.sig2", download_url);
-    let sig = http_get_bytes(&sig_url)
-        .map_err(|e| format!("missing Void package signature {}: {}", sig_url, e))?;
-    let key_pem = match std::env::var("GRAFT_VOID_PUBKEY") {
-        Ok(path) if !path.trim().is_empty() => fs::read(path.trim())
-            .map_err(|e| format!("failed reading GRAFT_VOID_PUBKEY {}: {}", path.trim(), e))?,
-        _ => VOID_SIGNING_KEY_PEM.as_bytes().to_vec(),
     };
-    verify_rsa_sha256_signature(&openssl, &key_pem, &sig, pkg_path)
-        .map_err(|e| format!("{} for {}", e, download_url))
+
+    match policy {
+        VoidRepoPolicy::OverlayUnsigned { repo } => {
+            if crate::registry::debian::require_signatures() {
+                return Err(format!(
+                    "Void overlay repo '{}' has no `key` configured (GRAFT_REQUIRE_SIGNATURES=1)",
+                    repo
+                ));
+            }
+            warn_unsigned_overlay_once(&repo);
+            Ok(())
+        }
+        VoidRepoPolicy::OverlayKey { repo, key } => {
+            let openssl = crate::runtime::find_host_binary("openssl");
+            if !(openssl.is_absolute() && openssl.exists()) {
+                return Err(format!(
+                    "Void overlay repo '{}' sets `key` but `openssl` was not found on the host",
+                    repo
+                ));
+            }
+            let sig_url = format!("{}.sig2", download_url);
+            let sig = http_get_bytes(&sig_url).map_err(|e| {
+                format!(
+                    "Void overlay repo '{}' sets `key` but package signature {} is missing ({})",
+                    repo, sig_url, e
+                )
+            })?;
+            let key_pem = fs::read(&key).map_err(|e| {
+                format!(
+                    "failed reading Void overlay repo '{}' key {}: {}",
+                    repo,
+                    key.display(),
+                    e
+                )
+            })?;
+            verify_rsa_sha256_signature(&openssl, &key_pem, &sig, pkg_path)
+                .map_err(|e| format!("{} for overlay repo '{}' ({})", e, repo, download_url))
+        }
+        VoidRepoPolicy::Official {
+            advertised_key_sha256,
+        } => {
+            let openssl = crate::runtime::find_host_binary("openssl");
+            if !(openssl.is_absolute() && openssl.exists()) {
+                let msg =
+                    "Void package signatures NOT verified (`openssl` not found on the host); \
+                           packages are checked against repodata SHA-256 over TLS only";
+                if crate::registry::debian::require_signatures() {
+                    return Err(format!("{} (GRAFT_REQUIRE_SIGNATURES=1)", msg));
+                }
+                crate::registry::debian::warn_unverified_once("void-openssl", msg);
+                return Ok(());
+            }
+            let sig_url = format!("{}.sig2", download_url);
+            let sig = http_get_bytes(&sig_url)
+                .map_err(|e| format!("missing Void package signature {}: {}", sig_url, e))?;
+            let (key_pem, using_pinned) = match std::env::var("GRAFT_VOID_PUBKEY") {
+                Ok(path) if !path.trim().is_empty() => (
+                    fs::read(path.trim()).map_err(|e| {
+                        format!("failed reading GRAFT_VOID_PUBKEY {}: {}", path.trim(), e)
+                    })?,
+                    false,
+                ),
+                _ => (VOID_SIGNING_KEY_PEM.as_bytes().to_vec(), true),
+            };
+            verify_rsa_sha256_signature(&openssl, &key_pem, &sig, pkg_path).map_err(|e| {
+                format_void_sig_error(
+                    &e,
+                    download_url,
+                    using_pinned,
+                    advertised_key_sha256.as_deref(),
+                )
+            })
+        }
+    }
 }
 
 /// `openssl dgst -sha256 -verify <key> -signature <sig> <file>`.
@@ -123,6 +273,10 @@ pub struct VoidRepo {
     pub cache_file_tag: String,
     pub priority: u32,
     pub optional: bool,
+    /// Optional PEM public key path for overlay `repos` (verified against `<pkg>.xbps.sig2`).
+    pub key: Option<PathBuf>,
+    /// True for official Void mirror repositories (`current` / `nonfree`).
+    pub is_official: bool,
 }
 
 /// Returns the XBPS architecture identifier for a `(release, arch)` pair
@@ -162,6 +316,8 @@ pub fn void_repo_plan(domain: &AbiDomain) -> Result<Vec<VoidRepo>, String> {
             cache_file_tag: format!("void-{}-{}-{}", r.name, url_tag, xbps_arch),
             priority: 20,
             optional: false,
+            key: r.key.as_ref().map(PathBuf::from),
+            is_official: false,
         });
     }
 
@@ -194,6 +350,8 @@ pub fn void_repo_plan(domain: &AbiDomain) -> Result<Vec<VoidRepo>, String> {
         cache_file_tag: format!("void-current-{}", xbps_arch),
         priority: 10,
         optional: false,
+        key: None,
+        is_official: true,
     });
     plan.push(VoidRepo {
         name: "nonfree".to_string(),
@@ -209,6 +367,8 @@ pub fn void_repo_plan(domain: &AbiDomain) -> Result<Vec<VoidRepo>, String> {
         ),
         priority: 5,
         optional: true,
+        key: None,
+        is_official: true,
     });
 
     Ok(plan)
@@ -223,39 +383,41 @@ pub fn load_void_index(
     let plan = void_repo_plan(domain)?;
     let mut index = RegistryIndex::new(domain.clone());
 
-    let fetched: Vec<Option<(VoidRepo, String)>> = std::thread::scope(|s| {
+    let fetched: Vec<Option<(VoidRepo, String, Option<String>)>> = std::thread::scope(|s| {
         let handles: Vec<_> = plan
             .iter()
             .map(|repo| {
-                s.spawn(move || -> Result<Option<(VoidRepo, String)>, String> {
-                    let repodata_url = format!("{}/{}-repodata", repo.base_url, repo.xbps_arch);
-                    let cache_file = cache_dir
-                        .join("indices")
-                        .join(format!("{}-repodata", repo.cache_file_tag));
+                s.spawn(
+                    move || -> Result<Option<(VoidRepo, String, Option<String>)>, String> {
+                        let repodata_url = format!("{}/{}-repodata", repo.base_url, repo.xbps_arch);
+                        let cache_file = cache_dir
+                            .join("indices")
+                            .join(format!("{}-repodata", repo.cache_file_tag));
 
-                    let bytes = if cache_is_fresh(&cache_file, false, refresh) {
-                        fs::read(&cache_file).map_err(|e| {
-                            format!("failed reading cached {}: {}", cache_file.display(), e)
-                        })?
-                    } else {
-                        eprintln!("  [fetch] {}", repodata_url);
-                        match http_get_bytes(&repodata_url) {
-                            Ok(buf) => {
-                                // Best effort: a failed cache write only costs a re-fetch next time.
-                                let _ = crate::registry::write_cache_atomic(&cache_file, &buf);
-                                buf
+                        let bytes = if cache_is_fresh(&cache_file, false, refresh) {
+                            fs::read(&cache_file).map_err(|e| {
+                                format!("failed reading cached {}: {}", cache_file.display(), e)
+                            })?
+                        } else {
+                            eprintln!("  [fetch] {}", repodata_url);
+                            match http_get_bytes(&repodata_url) {
+                                Ok(buf) => {
+                                    // Best effort: a failed cache write only costs a re-fetch next time.
+                                    let _ = crate::registry::write_cache_atomic(&cache_file, &buf);
+                                    buf
+                                }
+                                Err(e) if repo.optional => {
+                                    eprintln!("  [skip] optional void repo {} ({})", repo.name, e);
+                                    return Ok(None);
+                                }
+                                Err(e) => return Err(format!("void repo '{}': {}", repo.name, e)),
                             }
-                            Err(e) if repo.optional => {
-                                eprintln!("  [skip] optional void repo {} ({})", repo.name, e);
-                                return Ok(None);
-                            }
-                            Err(e) => return Err(format!("void repo '{}': {}", repo.name, e)),
-                        }
-                    };
+                        };
 
-                    let plist_xml = extract_repodata_index_plist(&bytes)?;
-                    Ok(Some((repo.clone(), plist_xml)))
-                })
+                        let (plist_xml, meta_xml) = extract_repodata_plists(&bytes)?;
+                        Ok(Some((repo.clone(), plist_xml, meta_xml)))
+                    },
+                )
             })
             .collect();
 
@@ -269,7 +431,45 @@ pub fn load_void_index(
         Ok::<_, String>(out)
     })?;
 
-    for (repo, plist_xml) in fetched.into_iter().flatten() {
+    let pinned_sha = pinned_void_key_sha256();
+    let pubkey_overridden = std::env::var("GRAFT_VOID_PUBKEY")
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    for (repo, plist_xml, meta_xml) in fetched.into_iter().flatten() {
+        let policy = if repo.is_official {
+            let advertised_key_sha256 = meta_xml
+                .as_deref()
+                .and_then(parse_index_meta_pubkey)
+                .map(|pem| crate::store::sha256_hex(&pem));
+            if !pubkey_overridden {
+                if let Some(ref adv) = advertised_key_sha256 {
+                    if !adv.eq_ignore_ascii_case(&pinned_sha) {
+                        eprintln!(
+                            "  [warn] Void repo '{}' advertises signing key sha256 {} (graft pins {}); \
+                             if verification fails, update graft or set GRAFT_VOID_PUBKEY",
+                            repo.name,
+                            &adv[..12],
+                            &pinned_sha[..12]
+                        );
+                    }
+                }
+            }
+            VoidRepoPolicy::Official {
+                advertised_key_sha256,
+            }
+        } else if let Some(key) = repo.key.clone() {
+            VoidRepoPolicy::OverlayKey {
+                repo: repo.name.clone(),
+                key,
+            }
+        } else {
+            VoidRepoPolicy::OverlayUnsigned {
+                repo: repo.name.clone(),
+            }
+        };
+        register_repo_policy(&repo.base_url, policy);
         parse_xbps_index_plist(&plist_xml, &repo.base_url, repo.priority, &mut index)?;
     }
 
@@ -279,25 +479,33 @@ pub fn load_void_index(
 /// Streams an XBPS `<arch>-repodata` archive (zstd, gzip, xz, or raw tar) and extracts the
 /// UTF-8 contents of `index.plist` without materializing the decompressed tar.
 pub fn extract_repodata_index_plist(repodata_bytes: &[u8]) -> Result<String, String> {
+    extract_repodata_plists(repodata_bytes).map(|(index, _)| index)
+}
+
+/// Extracts `index.plist` (required) and `index-meta.plist` (optional) from an XBPS repodata
+/// archive in a single pass.
+pub fn extract_repodata_plists(repodata_bytes: &[u8]) -> Result<(String, Option<String>), String> {
     let data = repodata_bytes;
     if data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         let dec = StreamingDecoder::new(Cursor::new(data))
             .map_err(|e| format!("zstd init error in XBPS repodata: {}", e))?;
-        find_index_plist(dec)
+        find_repodata_plists(dec)
     } else if data.starts_with(&[0x1f, 0x8b]) {
-        find_index_plist(GzDecoder::new(Cursor::new(data)))
+        find_repodata_plists(GzDecoder::new(Cursor::new(data)))
     } else if data.starts_with(b"\xfd7zXZ\x00") {
-        crate::store::with_xz_stream(Cursor::new(data), |pipe| find_index_plist(pipe))
+        crate::store::with_xz_stream(Cursor::new(data), |pipe| find_repodata_plists(pipe))
     } else {
-        find_index_plist(Cursor::new(data))
+        find_repodata_plists(Cursor::new(data))
     }
 }
 
-fn find_index_plist<R: Read>(reader: R) -> Result<String, String> {
+fn find_repodata_plists<R: Read>(reader: R) -> Result<(String, Option<String>), String> {
     let mut archive = Archive::new(reader);
     let entries = archive
         .entries()
         .map_err(|e| format!("tar read error in XBPS repodata: {}", e))?;
+    let mut index_plist: Option<String> = None;
+    let mut meta_plist: Option<String> = None;
     for entry_res in entries {
         let mut entry =
             entry_res.map_err(|e| format!("tar entry error in XBPS repodata: {}", e))?;
@@ -311,10 +519,43 @@ fn find_index_plist<R: Read>(reader: R) -> Result<String, String> {
             entry
                 .read_to_string(&mut text)
                 .map_err(|e| format!("error reading index.plist: {}", e))?;
-            return Ok(text);
+            index_plist = Some(text);
+        } else if path == "index-meta.plist" || path == "./index-meta.plist" {
+            let mut text = String::new();
+            if entry.read_to_string(&mut text).is_ok() {
+                meta_plist = Some(text);
+            }
+        }
+        if index_plist.is_some() && meta_plist.is_some() {
+            break;
         }
     }
-    Err("index.plist not found inside XBPS repodata archive".to_string())
+    let idx = index_plist
+        .ok_or_else(|| "index.plist not found inside XBPS repodata archive".to_string())?;
+    Ok((idx, meta_plist))
+}
+
+/// Extracts and base64-decodes `<key>public-key</key><data>...</data>` from Void's
+/// `index-meta.plist`. The decoded bytes are the repository's PEM public key.
+pub fn parse_index_meta_pubkey(meta_xml: &str) -> Option<Vec<u8>> {
+    let key_idx = meta_xml.find("<key>public-key</key>")?;
+    let rest = &meta_xml[key_idx + "<key>public-key</key>".len()..];
+    let data_start = rest.find("<data>")?;
+    let after_open = &rest[data_start + "<data>".len()..];
+    let data_end = after_open.find("</data>")?;
+    let b64 = after_open[..data_end].trim();
+    if b64.is_empty() {
+        return None;
+    }
+    let mut bytes = crate::registry::debian::base64_decode_str(b64)?;
+    // Normalize CRLF to LF for stable comparison with the pinned PEM.
+    if bytes.contains(&b'\r') {
+        bytes.retain(|&b| b != b'\r');
+    }
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    Some(bytes)
 }
 
 /// Parses an XBPS Apple XML `index.plist` into `index`.
@@ -944,5 +1185,73 @@ mod tests {
         let mid = bad.len() / 2;
         bad[mid] ^= 0xff;
         assert!(extract_repodata_index_plist(&bad).is_err());
+    }
+
+    #[test]
+    fn parse_index_meta_pubkey_and_key_rotation_diagnostic() {
+        // Base64 of "-----BEGIN PUBLIC KEY-----\nROTATED\n-----END PUBLIC KEY-----\n"
+        let meta = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>public-key</key>
+  <data>LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KUk9UQVRFRAotLS0tLUVORCBQVUJMSUMgS0VZLS0tLS0K</data>
+  <key>signature-by</key>
+  <string>Void Linux</string>
+</dict>
+</plist>"#;
+        let pem = parse_index_meta_pubkey(meta).expect("decoded pubkey");
+        assert_eq!(
+            String::from_utf8(pem.clone()).unwrap(),
+            "-----BEGIN PUBLIC KEY-----\nROTATED\n-----END PUBLIC KEY-----\n"
+        );
+
+        let adv_sha = crate::store::sha256_hex(&pem);
+        let msg = format_void_sig_error(
+            "Void package RSA signature verification FAILED",
+            "https://repo-default.voidlinux.org/current/foo-1.0_1.x86_64.xbps",
+            true,
+            Some(&adv_sha),
+        );
+        assert!(msg.contains("Void signing key changed"), "{}", msg);
+        assert!(msg.contains("GRAFT_VOID_PUBKEY"), "{}", msg);
+
+        // When using an overridden key or when the advertised key matches the pinned key, report
+        // the normal verification failure instead of claiming rotation.
+        let same_msg = format_void_sig_error(
+            "Void package RSA signature verification FAILED",
+            "https://repo-default.voidlinux.org/current/foo-1.0_1.x86_64.xbps",
+            true,
+            Some(&pinned_void_key_sha256()),
+        );
+        assert!(
+            same_msg.contains("Void package RSA signature verification FAILED"),
+            "{}",
+            same_msg
+        );
+        assert!(!same_msg.contains("key changed"), "{}", same_msg);
+    }
+
+    #[test]
+    fn void_repo_plan_preserves_overlay_key_and_marks_official_repos() {
+        let domain = AbiDomain {
+            provider: "void".into(),
+            release: "glibc".into(),
+            arch: "x86_64".into(),
+            repos: std::sync::Arc::new(vec![crate::lang::types::RepoSource {
+                name: "custom".into(),
+                url: "https://void.example.org/$xbps_arch".into(),
+                suite: String::new(),
+                components: Vec::new(),
+                key: Some("/tmp/custom.pub.pem".into()),
+            }]),
+        };
+        let plan = void_repo_plan(&domain).unwrap();
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0].name, "custom");
+        assert_eq!(plan[0].base_url, "https://void.example.org/x86_64");
+        assert_eq!(plan[0].key, Some(PathBuf::from("/tmp/custom.pub.pem")));
+        assert!(!plan[0].is_official);
+        assert!(plan[1].is_official);
+        assert!(plan[2].is_official);
     }
 }

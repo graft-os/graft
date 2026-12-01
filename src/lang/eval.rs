@@ -1025,8 +1025,9 @@ impl Evaluator {
             for k in fields.keys() {
                 let allowed: &[&str] = if apt {
                     &["name", "url", "suite", "components", "key"]
-                } else if matches!(provider, "fedora" | "opensuse") {
-                    // RPM-MD repos verify `repodata/repomd.xml.asc` against `key`.
+                } else if matches!(provider, "fedora" | "opensuse" | "void") {
+                    // RPM-MD repos verify `repodata/repomd.xml.asc` against `key`;
+                    // Void repos verify `.xbps.sig2` against PEM public `key`.
                     &["name", "url", "key"]
                 } else {
                     &["name", "url"]
@@ -4046,5 +4047,30 @@ mod tests {
         "#;
         let err = check_and_eval(bad_mix).unwrap_err();
         assert_eq!(err.kind, DiagnosticKind::TypeError);
+
+        // Void overlay repos accept an explicit PEM public `key` path.
+        let key_file =
+            std::env::temp_dir().join(format!("graft-void-repo-key-{}.pem", std::process::id()));
+        fs::write(
+            &key_file,
+            "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----\n",
+        )
+        .unwrap();
+        let void_key_src = format!(
+            r#"
+            import void from registry.void {{
+                repos = [{{ name = "custom", url = "https://void.example.org/$xbps_arch", key = "{}" }}],
+            }}
+            let p = void.foo
+        "#,
+            key_file.display()
+        );
+        let (_, void_out) = check_and_eval(&void_key_src).expect("void repo key should evaluate");
+        let Value::Registry(vk_dom) = &void_out.bindings["void"] else {
+            panic!("expected Registry");
+        };
+        assert_eq!(vk_dom.repos.len(), 1);
+        assert!(vk_dom.repos[0].key.is_some());
+        let _ = fs::remove_file(&key_file);
     }
 }
