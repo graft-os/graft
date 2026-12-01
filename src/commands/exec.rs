@@ -1726,6 +1726,7 @@ mod tests {
             depends: Vec::new(),
             source: None,
             source_version: None,
+            alternatives: std::collections::BTreeMap::new(),
         }
     }
 

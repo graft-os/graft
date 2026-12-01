@@ -269,6 +269,9 @@ pub struct PackageMeta {
     /// Source package version when it differs from the binary version (Debian binNMUs etc.).
     #[serde(default)]
     pub source_version: Option<String>,
+    /// Declarative alternatives symlinks (Void XBPS `alternatives`: group -> `link:target` list).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alternatives: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone)]

@@ -396,5 +396,6 @@ pub fn parse_arch_desc(desc: &str, repo_base_url: &str) -> Option<PackageMeta> {
         essential: false,
         source: (!base.is_empty()).then_some(base),
         source_version: None,
+        alternatives: std::collections::BTreeMap::new(),
     })
 }

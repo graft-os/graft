@@ -458,6 +458,30 @@ impl Store {
                             bins.push(b);
                         }
                     }
+                    // Also expose executable symlinks declared via XBPS `alternatives`
+                    // (e.g. `dash` -> `sh`, `gawk` -> `awk`).
+                    for entries in lp.alternatives.values() {
+                        for raw in entries {
+                            if let Some((rel_link, _)) = resolve_alternative_entry(raw) {
+                                let in_bin_dir = rel_link
+                                    .parent()
+                                    .and_then(|p| p.to_str())
+                                    .map(|d| matches!(d, "usr/bin" | "bin" | "usr/sbin" | "sbin"))
+                                    .unwrap_or(false);
+                                if in_bin_dir && rootfs.join(&rel_link).symlink_metadata().is_ok() {
+                                    if let Some(fname) =
+                                        rel_link.file_name().and_then(|f| f.to_str())
+                                    {
+                                        found_for_root = true;
+                                        let name = fname.to_string();
+                                        if !bins.contains(&name) {
+                                            bins.push(name);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             // Always expose a binary matching the requested root package name itself if present
@@ -520,6 +544,7 @@ impl Store {
                     depends: meta.depends.clone(),
                     source: meta.source.clone(),
                     source_version: meta.source_version.clone(),
+                    alternatives: meta.alternatives.clone(),
                 });
             }
         }
@@ -601,6 +626,7 @@ impl Store {
                                     depends: meta.depends.clone(),
                                     source: meta.source.clone(),
                                     source_version: meta.source_version.clone(),
+                                    alternatives: meta.alternatives.clone(),
                                 },
                                 false,
                             ))
@@ -780,6 +806,7 @@ impl Store {
             depends: meta.depends.clone(),
             source: meta.source.clone(),
             source_version: meta.source_version.clone(),
+            alternatives: meta.alternatives.clone(),
         })
     }
 
@@ -851,6 +878,7 @@ impl Store {
             essential: false,
             source: locked.source.clone(),
             source_version: locked.source_version.clone(),
+            alternatives: locked.alternatives.clone(),
         };
         self.fetch_and_store_package(&meta, Some(&locked.sha256))?;
         Ok(pkg_dir)
@@ -1776,12 +1804,35 @@ impl Store {
             hasher.update(sha.as_bytes());
             hasher.update(b"\n");
         }
+        // Include declarative package alternatives (Void XBPS) in the env hash when present.
+        let mut alt_pkgs: Vec<&LockedPackage> = packages
+            .iter()
+            .filter(|p| !p.alternatives.is_empty())
+            .collect();
+        if !alt_pkgs.is_empty() {
+            alt_pkgs.sort_by(|a, b| a.name.cmp(&b.name));
+            hasher.update(b"GRAFT-ALTERNATIVES\n");
+            for pkg in alt_pkgs {
+                hasher.update(pkg.name.as_bytes());
+                hasher.update(b"\n");
+                for (group, entries) in &pkg.alternatives {
+                    hasher.update(group.as_bytes());
+                    hasher.update(b":");
+                    for entry in entries {
+                        hasher.update(entry.as_bytes());
+                        hasher.update(b";");
+                    }
+                    hasher.update(b"\n");
+                }
+            }
+        }
         let env_hash = hex::encode(hasher.finalize())[..24].to_string();
         let env_dir = self.root.join("envs").join(&env_hash);
         let rootfs = env_dir.join("rootfs");
         let marker = env_dir.join(".graft-complete");
 
         if marker.exists() {
+            apply_package_alternatives(&rootfs, packages);
             ensure_fhs_compat_symlinks(&rootfs);
             return Ok((env_hash, rootfs));
         }
@@ -1822,6 +1873,7 @@ impl Store {
             }
         }
 
+        apply_package_alternatives(&tmp_rootfs, packages);
         ensure_fhs_compat_symlinks(&tmp_rootfs);
 
         let etc_passwd = tmp_rootfs.join("etc/passwd");
@@ -2033,6 +2085,85 @@ impl Store {
         }
 
         Ok(report)
+    }
+}
+
+/// Parses one XBPS `alternatives` entry (`<link>:<target>`) into `(rel_link_path, symlink_target)`.
+///
+/// Follows `xbps-alternatives` rules:
+/// - If `<link>` starts with `/`, the symlink is created at `<rootfs>/<link>`.
+/// - Otherwise `<link>` is placed in the same directory as `<target>` (e.g. `sh:/usr/bin/dash`
+///   creates `usr/bin/sh -> /usr/bin/dash`, `awk.1:/usr/share/man/man1/gawk.1` creates
+///   `usr/share/man/man1/awk.1 -> /usr/share/man/man1/gawk.1`).
+/// - Entries containing `..` components are rejected so symlinks cannot escape `rootfs`.
+pub fn resolve_alternative_entry(raw: &str) -> Option<(PathBuf, String)> {
+    let (link_raw, target_raw) = raw.split_once(':')?;
+    let link_s = link_raw.trim();
+    let target_s = target_raw.trim();
+    if link_s.is_empty() || target_s.is_empty() {
+        return None;
+    }
+    // Reject parent traversal in either side.
+    let target_rel = sanitize_rel_path(Path::new(target_s))?;
+    let link_path = if link_s.starts_with('/') {
+        sanitize_rel_path(Path::new(link_s))?
+    } else {
+        let link_rel = sanitize_rel_path(Path::new(link_s))?;
+        match target_rel.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(link_rel),
+            _ => link_rel,
+        }
+    };
+    let link_target = if target_s.starts_with('/') {
+        format!("/{}", target_rel.to_string_lossy())
+    } else {
+        target_rel.to_string_lossy().to_string()
+    };
+    Some((link_path, link_target))
+}
+
+/// Applies declarative package `alternatives` symlinks (Void Linux XBPS `alternatives` dict)
+/// inside `rootfs` using deterministic first-provider-wins group resolution (sorted by package
+/// name, matching `xbps-alternatives`' group ownership rule).
+pub fn apply_package_alternatives(rootfs: &Path, packages: &[LockedPackage]) {
+    let mut alt_pkgs: Vec<&LockedPackage> = packages
+        .iter()
+        .filter(|p| !p.alternatives.is_empty())
+        .collect();
+    if alt_pkgs.is_empty() {
+        return;
+    }
+    alt_pkgs.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut claimed_groups = std::collections::BTreeSet::new();
+    for pkg in alt_pkgs {
+        for (group, entries) in &pkg.alternatives {
+            if !claimed_groups.insert(group.as_str()) {
+                continue;
+            }
+            for raw in entries {
+                let Some((rel_link, link_target)) = resolve_alternative_entry(raw) else {
+                    continue;
+                };
+                let dst = if has_symlink_ancestor(rootfs, &rel_link) {
+                    match resolve_entry_in_root(rootfs, &rel_link) {
+                        Some(p) => p,
+                        None => continue,
+                    }
+                } else {
+                    rootfs.join(&rel_link)
+                };
+                if dst.symlink_metadata().is_ok() {
+                    continue;
+                }
+                if let Some(parent) = dst.parent() {
+                    if parent.symlink_metadata().is_err() && fs::create_dir_all(parent).is_err() {
+                        continue;
+                    }
+                }
+                let _ = symlink(&link_target, &dst);
+            }
+        }
     }
 }
 
@@ -3005,6 +3136,93 @@ mod tests {
             fs::read_link(base.join("etc/ssl/cert.pem")).unwrap(),
             Path::new("certs/ca-certificates.crt")
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_package_alternatives_resolves_xbps_links_and_first_provider_wins() {
+        let base = std::env::temp_dir().join(format!("graft-void-alts-{}", next_tmp_tag()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("usr/bin")).unwrap();
+        fs::write(base.join("usr/bin/dash"), b"dash").unwrap();
+        fs::write(base.join("usr/bin/bash"), b"bash").unwrap();
+        fs::write(base.join("usr/bin/gawk"), b"gawk").unwrap();
+        fs::write(base.join("usr/bin/existing"), b"real").unwrap();
+
+        let mk_pkg = |name: &str, alts: BTreeMap<String, Vec<String>>| LockedPackage {
+            name: name.into(),
+            version: "1.0_1".into(),
+            arch: "x86_64".into(),
+            url: String::new(),
+            sha256: "a".repeat(64),
+            upstream_checksum: String::new(),
+            size: 0,
+            depends: Vec::new(),
+            source: None,
+            source_version: None,
+            alternatives: alts,
+        };
+
+        // Pass `dash` before `bash` in the slice to prove deterministic name-sorted order (`bash`
+        // wins group `sh` regardless of slice order), while `gawk` wins group `awk`.
+        let dash = mk_pkg(
+            "dash",
+            BTreeMap::from([(
+                "sh".into(),
+                vec![
+                    "sh:/usr/bin/dash".into(),
+                    "sh.1:/usr/share/man/man1/dash.1".into(),
+                ],
+            )]),
+        );
+        let bash = mk_pkg(
+            "bash",
+            BTreeMap::from([(
+                "sh".into(),
+                vec![
+                    "sh:/usr/bin/bash".into(),
+                    "../escape:/usr/bin/bash".into(),
+                    "/usr/bin/existing:/usr/bin/bash".into(),
+                ],
+            )]),
+        );
+        let gawk = mk_pkg(
+            "gawk",
+            BTreeMap::from([(
+                "awk".into(),
+                vec![
+                    "awk:/usr/bin/gawk".into(),
+                    "/usr/bin/nawk:/usr/bin/gawk".into(),
+                ],
+            )]),
+        );
+
+        apply_package_alternatives(&base, &[dash, gawk, bash]);
+
+        // `bash` sorted before `dash`, so `bash` owns the `sh` group.
+        assert_eq!(
+            fs::read_link(base.join("usr/bin/sh")).unwrap(),
+            Path::new("/usr/bin/bash")
+        );
+        // `dash`'s `sh.1` must NOT be created since `dash` lost the `sh` group.
+        assert!(base
+            .join("usr/share/man/man1/sh.1")
+            .symlink_metadata()
+            .is_err());
+        // `gawk` owns `awk` (both relative and absolute link forms).
+        assert_eq!(
+            fs::read_link(base.join("usr/bin/awk")).unwrap(),
+            Path::new("/usr/bin/gawk")
+        );
+        assert_eq!(
+            fs::read_link(base.join("usr/bin/nawk")).unwrap(),
+            Path::new("/usr/bin/gawk")
+        );
+        // Existing files are never overwritten, and `..` escapes are rejected.
+        assert_eq!(fs::read(base.join("usr/bin/existing")).unwrap(), b"real");
+        assert!(resolve_alternative_entry("../escape:/usr/bin/bash").is_none());
+        assert!(resolve_alternative_entry("sh:/usr/bin/../etc/passwd").is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

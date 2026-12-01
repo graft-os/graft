@@ -119,6 +119,16 @@ where
 /// `arch:latest:x86_64`, `ubuntu:noble:x86_64`, `nixos:25.05:x86_64`) representing the host's
 /// graphics/ABI domain.
 pub fn parse_host_graphics_domain(os_release: &str, arch: &str) -> Option<String> {
+    parse_host_graphics_domain_with_libc(os_release, arch, false)
+}
+
+/// Like [`parse_host_graphics_domain`], distinguishing glibc vs musl hosts (used for Void Linux,
+/// whose `/etc/os-release` carries `ID="void"` on both glibc and musl installations).
+pub fn parse_host_graphics_domain_with_libc(
+    os_release: &str,
+    arch: &str,
+    is_musl: bool,
+) -> Option<String> {
     let mut id = None::<String>;
     let mut codename = None::<String>;
     let mut version_id = None::<String>;
@@ -170,7 +180,11 @@ pub fn parse_host_graphics_domain(os_release: &str, arch: &str) -> Option<String
             let rel = version_id.unwrap_or_else(|| "15.6".into());
             Some(format!("opensuse:{}:{}", rel, arch))
         }
-        "void" => Some(format!("void:glibc:{}", arch)),
+        "void" => Some(format!(
+            "void:{}:{}",
+            if is_musl { "musl" } else { "glibc" },
+            arch
+        )),
         "alpine" => {
             let rel = version_id
                 .as_deref()
@@ -191,6 +205,23 @@ pub fn parse_host_graphics_domain(os_release: &str, arch: &str) -> Option<String
     }
 }
 
+/// Returns `true` if any of `lib_dirs` contains a musl dynamic loader (`ld-musl-*.so.1`).
+pub fn detect_musl_in_dirs(lib_dirs: &[&std::path::Path]) -> bool {
+    for dir in lib_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("ld-musl-") && s.ends_with(".so.1") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Detects the live host's graphics ABI domain from `/etc/os-release` (overridable via
 /// `GRAFT_HOST_GRAPHICS_DOMAIN` for testing).
 pub fn detect_host_graphics_domain() -> Option<String> {
@@ -202,7 +233,11 @@ pub fn detect_host_graphics_domain() -> Option<String> {
     }
     let text = std::fs::read_to_string("/etc/os-release").ok()?;
     let arch = std::env::consts::ARCH;
-    parse_host_graphics_domain(&text, arch)
+    let is_musl = detect_musl_in_dirs(&[
+        std::path::Path::new("/lib"),
+        std::path::Path::new("/usr/lib"),
+    ]);
+    parse_host_graphics_domain_with_libc(&text, arch, is_musl)
 }
 
 /// Returns `true` if `app_domain` matches the host's graphics ABI domain.
@@ -776,6 +811,7 @@ mod tests {
             essential: false,
             source: None,
             source_version: None,
+            alternatives: BTreeMap::new(),
         }
     }
 
@@ -968,6 +1004,17 @@ mod tests {
             parse_host_graphics_domain("ID=\"void\"\n", "x86_64").as_deref(),
             Some("void:glibc:x86_64")
         );
+        assert_eq!(
+            parse_host_graphics_domain_with_libc("ID=\"void\"\n", "x86_64", true).as_deref(),
+            Some("void:musl:x86_64")
+        );
+        let musl_tmp = std::env::temp_dir().join(format!("graft-musl-det-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&musl_tmp);
+        std::fs::create_dir_all(&musl_tmp).unwrap();
+        assert!(!detect_musl_in_dirs(&[musl_tmp.as_path()]));
+        std::fs::write(musl_tmp.join("ld-musl-x86_64.so.1"), b"").unwrap();
+        assert!(detect_musl_in_dirs(&[musl_tmp.as_path()]));
+        let _ = std::fs::remove_dir_all(&musl_tmp);
         assert!(!domain_matches_host_graphics(
             "arch:latest:x86_64",
             Some("nixos:25.05:x86_64")

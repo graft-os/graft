@@ -39,6 +39,9 @@ pub struct LockedPackage {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_version: Option<String>,
+    /// Declarative alternatives symlinks (Void XBPS `alternatives`: group -> `link:target` list).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alternatives: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Lockfile {
@@ -207,6 +210,7 @@ mod tests {
             depends: vec![],
             source: None,
             source_version: None,
+            alternatives: BTreeMap::new(),
         };
         let mut old_lf = Lockfile::new();
         old_lf.environments.insert(

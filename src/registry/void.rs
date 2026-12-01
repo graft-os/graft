@@ -5,6 +5,7 @@ use crate::registry::rpm::unescape_xml;
 use crate::registry::{cache_is_fresh, http_get_bytes, PackageMeta, RegistryIndex};
 use flate2::read::GzDecoder;
 use ruzstd::StreamingDecoder;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::Path;
@@ -339,12 +340,14 @@ pub fn parse_xbps_index_plist(
         depends: Vec<String>,
         provides: Vec<String>,
         conflicts: Vec<String>,
+        alternatives: BTreeMap<String, Vec<String>>,
     }
 
     let mut dict_depth = 0usize;
     let mut array_depth = 0usize;
     let mut cur_pkg = PkgAcc::default();
     let mut current_field = String::new();
+    let mut current_alt_group = String::new();
     let mut top_key = String::new();
 
     // Fast token walk over `<tag>...</tag>` elements in the plist.
@@ -389,7 +392,9 @@ pub fn parse_xbps_index_plist(
             let end_name = end_tag.trim();
             match end_name {
                 "dict" => {
-                    if dict_depth == 2 {
+                    if dict_depth == 3 {
+                        current_alt_group.clear();
+                    } else if dict_depth == 2 {
                         // Finish current package record.
                         if !cur_pkg.pkgver.is_empty() && !cur_pkg.arch.is_empty() {
                             let (name, version) = split_xbps_pkgver(&cur_pkg.pkgver)
@@ -401,6 +406,7 @@ pub fn parse_xbps_index_plist(
                                 );
                                 let source = (!cur_pkg.sourcepkg.is_empty())
                                     .then(|| cur_pkg.sourcepkg.clone());
+                                let source_version = source.as_ref().map(|_| version.clone());
                                 index.insert(PackageMeta {
                                     name,
                                     version,
@@ -418,12 +424,14 @@ pub fn parse_xbps_index_plist(
                                     conflicts: std::mem::take(&mut cur_pkg.conflicts),
                                     essential: false,
                                     source,
-                                    source_version: None,
+                                    source_version,
+                                    alternatives: std::mem::take(&mut cur_pkg.alternatives),
                                 });
                             }
                         }
                         cur_pkg = PkgAcc::default();
                         current_field.clear();
+                        current_alt_group.clear();
                     }
                     dict_depth = dict_depth.saturating_sub(1);
                 }
@@ -466,6 +474,8 @@ pub fn parse_xbps_index_plist(
                             top_key = val;
                         } else if dict_depth == 2 {
                             current_field = val;
+                        } else if dict_depth == 3 && current_field == "alternatives" {
+                            current_alt_group = val;
                         }
                     }
                     "string" => {
@@ -507,6 +517,19 @@ pub fn parse_xbps_index_plist(
                                     }
                                 }
                                 _ => {}
+                            }
+                        } else if dict_depth == 3
+                            && array_depth == 1
+                            && current_field == "alternatives"
+                            && !current_alt_group.is_empty()
+                            && !val.is_empty()
+                        {
+                            let list = cur_pkg
+                                .alternatives
+                                .entry(current_alt_group.clone())
+                                .or_default();
+                            if !list.contains(&val) {
+                                list.push(val);
                             }
                         }
                     }
@@ -731,6 +754,62 @@ mod tests {
         let graph = solver::resolve(&idx, &["jq".into()]).expect("void jq resolves");
         let names: Vec<&str> = graph.packages.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["gawk", "glibc", "jq", "oniguruma"]);
+
+        // XBPS `alternatives` dict is preserved on PackageMeta.
+        let gawk = idx.get_latest("gawk").unwrap();
+        assert_eq!(
+            gawk.alternatives.get("awk"),
+            Some(&vec!["awk:/usr/bin/gawk".to_string()])
+        );
+    }
+
+    #[test]
+    fn parse_xbps_plist_populates_source_version_and_multiple_alternatives() {
+        let plist = r#"<plist version="1.0"><dict>
+  <key>dash</key>
+  <dict>
+    <key>architecture</key><string>x86_64</string>
+    <key>pkgver</key><string>dash-0.5.12_2</string>
+    <key>sourcepkg</key><string>dash</string>
+    <key>alternatives</key>
+    <dict>
+      <key>sh</key>
+      <array>
+        <string>sh:/usr/bin/dash</string>
+        <string>sh.1:/usr/share/man/man1/dash.1</string>
+      </array>
+    </dict>
+  </dict>
+  <key>openssl-devel</key>
+  <dict>
+    <key>architecture</key><string>x86_64</string>
+    <key>pkgver</key><string>openssl-devel-3.3.2_1</string>
+    <key>sourcepkg</key><string>openssl</string>
+  </dict>
+</dict></plist>"#;
+        let domain = AbiDomain {
+            provider: "void".into(),
+            release: "glibc".into(),
+            arch: "x86_64".into(),
+            repos: Default::default(),
+        };
+        let mut idx = RegistryIndex::new(domain);
+        parse_xbps_index_plist(plist, "https://example.org/current", 10, &mut idx).unwrap();
+
+        let dash = idx.get_latest("dash").unwrap();
+        assert_eq!(dash.source.as_deref(), Some("dash"));
+        assert_eq!(dash.source_version.as_deref(), Some("0.5.12_2"));
+        assert_eq!(
+            dash.alternatives.get("sh"),
+            Some(&vec![
+                "sh:/usr/bin/dash".to_string(),
+                "sh.1:/usr/share/man/man1/dash.1".to_string(),
+            ])
+        );
+
+        let devel = idx.get_latest("openssl-devel").unwrap();
+        assert_eq!(devel.source.as_deref(), Some("openssl"));
+        assert_eq!(devel.source_version.as_deref(), Some("3.3.2_1"));
     }
 
     #[test]

@@ -688,6 +688,7 @@ pub fn resolve(index: &RegistryIndex, requested: &[String]) -> Result<ResolvedGr
                 essential: false,
                 source: None,
                 source_version: None,
+                alternatives: std::collections::BTreeMap::new(),
             }
         })
         .collect();

@@ -201,6 +201,7 @@ pub fn parse_apkindex(text: &str, repo_base_url: &str, index: &mut RegistryIndex
                 essential: false,
                 source: (!origin.is_empty()).then_some(origin),
                 source_version: None,
+                alternatives: std::collections::BTreeMap::new(),
             });
         }
     }

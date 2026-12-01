@@ -894,6 +894,7 @@ pub fn parse_primary_xml_reader<R: BufRead>(
                                 essential: false,
                                 source,
                                 source_version,
+                                alternatives: std::collections::BTreeMap::new(),
                             });
                         }
                     }

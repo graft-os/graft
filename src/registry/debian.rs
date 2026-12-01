@@ -831,6 +831,7 @@ pub fn parse_debian_packages(text: &str, mirror_base: &str, index: &mut Registry
                 source_version: source
                     .split_once('(')
                     .map(|(_, v)| v.trim_end_matches(')').trim().to_string()),
+                alternatives: BTreeMap::new(),
             });
         }
     }
