@@ -164,13 +164,18 @@ cargo run -- run debian#jq -- --version
 cargo run -- run examples/run_app.graft -- Alice
 cargo run -- run examples/run_app.graft#jq -- --version
 
-# 6. `nix develop`-style dev shells (with `hook` / `shellHook`, `-c`, `-e KEY=VAL`, or build toolchains + inputs!)
-cargo run -- develop examples/devshell.graft
+# 6. Next-gen dev shells: ergonomic FHS (real $HOME & $PWD), `--pure` sandbox, `graft env` / `direnv`, and built-in `graft task`!
+cargo run -- develop examples/devshell.graft            # ergonomic FHS (preserves $HOME, $PWD, SSH_AUTH_SOCK)
+cargo run -- develop examples/devshell.graft --pure     # strict hermetic sandbox (/work, HOME=/tmp, --clearenv)
 cargo run -- develop examples/devshell.graft -e CUSTOM=1 -c sh -c 'echo "$GREETING (hook=$GRAFT_HOOK_READY custom=$CUSTOM)"'
 cargo run -- develop examples/build_dag.graft -c sh -c 'echo "$INPUT_CODEGEN" && gen-banner'
-cargo run -- develop examples/run_app.graft#dev
-cargo run -- develop                     # auto-discovers ./graft.graft and loads its build toolchain!
-cargo run -- develop debian#jq,curl      # ad-hoc interactive Debian Trixie dev shell
+cargo run -- develop examples/run_app.graft             # auto-picks `dev` Shell over `default` Build!
+cargo run -- develop                                    # auto-discovers ./graft.graft#dev
+cargo run -- develop debian#jq,curl                     # ad-hoc interactive Debian Trixie dev shell
+eval "$(cargo run -q -- env examples/devshell.graft)"   # instant zero-container host/IDE activation
+cargo run -- env --direnv                               # print ready-to-use `.envrc` for direnv
+cargo run -- task                                       # list project tasks declared in `shell.scripts`
+cargo run -- task test --host                           # run a task on host alongside local rustup/IDE
 
 # 7. Mix Debian Trixie mawk + isolated Arch CLI jq in ONE pipeline!
 cargo run -- run examples/cross_distro.graft -- sh -c 'echo "{\"v\":\"cross-distro\"}" | jq -r .v | mawk "{ print toupper(\$0) }"'

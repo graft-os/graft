@@ -10,6 +10,21 @@ pub enum CheckFormat {
     /// GitHub Actions `::error file=...` annotations (inline on PR diffs)
     Github,
 }
+
+/// Output format for `graft env`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EnvShellFormat {
+    /// POSIX sh / bash / zsh `export` statements (use with `eval "$(graft env)"` or `.envrc`)
+    Bash,
+    /// Alias for `bash`
+    Zsh,
+    /// Alias for `bash`
+    Sh,
+    /// Fish shell `set -gx` statements (use with `graft env --shell fish | source`)
+    Fish,
+    /// Machine-readable JSON (`path`, `vars`, `scripts`, `hook`, `rootfs`, `lockfile`)
+    Json,
+}
 use graft::lang::types::{default_arch, default_release_for_provider, AbiDomain};
 use graft::runtime::IsolationBackend;
 use std::path::{Path, PathBuf};
@@ -116,6 +131,12 @@ pub enum Commands {
         /// Force refresh of cached upstream registry indices and update graft.lock
         #[arg(long)]
         refresh: bool,
+        /// Strict hermetic sandbox (`HOME=/tmp`, `/work`, `--clearenv`, no host `$HOME` or SSH agent)
+        #[arg(long)]
+        pure: bool,
+        /// Suppress the interactive welcome banner
+        #[arg(short = 'q', long)]
+        quiet: bool,
         /// Override interactive shell binary inside the environment (e.g. bash, zsh, sh)
         #[arg(long)]
         shell: Option<String>,
@@ -130,6 +151,64 @@ pub enum Commands {
             allow_hyphen_values = true
         )]
         command: Vec<String>,
+    },
+    /// Export devshell `PATH`, `vars`, `scripts`, and `hook` directly into your host shell (`eval "$(graft env)"` / `direnv`)
+    Env {
+        /// Target file or installable (defaults to `./graft.graft`; supports `file.graft#target`, `.#dev`, or `debian#jq,curl`)
+        installable: Option<String>,
+        /// Target binding name (defaults to `default` or first Shell/Build/Env)
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Output syntax: bash (default), zsh, sh, fish, or json
+        #[arg(long, value_enum, default_value = "bash")]
+        shell: EnvShellFormat,
+        /// Replay strictly from graft.lock without contacting upstream indices
+        #[arg(long)]
+        locked: bool,
+        /// Force refresh of cached upstream registry indices and update graft.lock
+        #[arg(long)]
+        refresh: bool,
+        /// Expose all root package binaries including base shells/coreutils (by default base shells/coreutils are skipped so your host shell stays untouched)
+        #[arg(long)]
+        all_bins: bool,
+        /// Print a ready-to-use `.envrc` snippet for `direnv` and exit
+        #[arg(long)]
+        direnv: bool,
+        /// Set or override environment variable(s) (`KEY=VAL`, repeatable)
+        #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+        env_vars: Vec<String>,
+    },
+    /// List or run project tasks declared in `shell { scripts = { ... } }`
+    Task {
+        /// Task name from `shell.scripts` (omit to list all available tasks)
+        name: Option<String>,
+        /// Target `.graft` file or installable (defaults to `./graft.graft`)
+        #[arg(short = 'f', long)]
+        file: Option<String>,
+        /// Target Shell binding name (defaults to `default` or `dev`)
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Force isolation backend (bwrap, unshare, loader)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Replay strictly from graft.lock without contacting upstream indices
+        #[arg(long)]
+        locked: bool,
+        /// Force refresh of cached upstream registry indices and update graft.lock
+        #[arg(long)]
+        refresh: bool,
+        /// Run the task in a strict hermetic `--pure` sandbox
+        #[arg(long)]
+        pure: bool,
+        /// Run the task directly on the host with Graft's host-overlay shims on `PATH` (ideal alongside host `rustup`/IDE)
+        #[arg(long)]
+        host: bool,
+        /// Emit task list as machine-readable JSON (when no task name is given)
+        #[arg(long)]
+        json: bool,
+        /// Arguments forwarded to the task script
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     /// Run a Build/App/Pkg directly (like `nix run`), or run a command inside a Shell/Env (`-- <cmd>`)
     Run {
@@ -170,6 +249,9 @@ pub enum Commands {
         /// Replay strictly from graft.lock without contacting upstream indices
         #[arg(long)]
         locked: bool,
+        /// Strict hermetic sandbox (`HOME=/tmp`, `/work`, `--clearenv`)
+        #[arg(long)]
+        pure: bool,
     },
     /// Execute a declarative `build { ... }` recipe with siphoned toolchain and CA output hashing
     Build {

@@ -134,6 +134,32 @@ Other: `assert(cond, "message")` fails evaluation with the message when `cond` i
 Package-level builtins: `compose`, `isolate`, `shell`, `build`, `pkgbuild`, `home` (graft) and
 `system` (GraftOS). See the [README](../README.md) and the `examples/` directory for their fields.
 
+`shell { env?, tools?, vars?, hook?, scripts? }` declares a development shell with optional
+built-in project tasks (`scripts`). Each script may be a string, `cmd "..."`, or a record
+`{ exec, desc? }`, and becomes an executable on `$PATH` inside `graft develop`, via
+`eval "$(graft env)"`, and via `graft task`:
+
+```ml
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
+
+let dev = shell {
+  env = compose debian.{ bash, coreutils, jq },
+  vars = { RUST_BACKTRACE = "1" },
+  scripts = {
+    check = { exec = "jq --version", desc = "Verify jq is available" },
+    hi = "echo hello",
+  },
+}
+```
+
+By default, `graft develop` runs in ergonomic FHS mode (preserving real `$HOME`, `$PWD`,
+whitelisted `/etc` identity/DNS files, and `SSH_AUTH_SOCK`); pass `--pure` for a strict
+hermetic `/work` + `HOME=/tmp` sandbox. `graft env` exports zero-patch host shims, `vars`,
+`PKG_CONFIG_PATH`, `scripts`, and `hook` directly into your existing shell or `direnv`
+(`--direnv`, `--shell bash|zsh|fish|json`). When a file defines both `let default = build { ... }`
+and `let dev = shell { ... }`, `graft build`/`install` pick `default` while `graft develop`/
+`env`/`task` automatically pick `dev`.
+
 `home { files = { ... } }` maps paths under `$HOME` to their content. A string is written as is;
 a path literal is read relative to the `.graft` file when you run `graft home switch`. Each switch
 takes a snapshot, so after you edit a source you have to switch again. A directory source is

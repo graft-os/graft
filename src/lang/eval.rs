@@ -156,12 +156,20 @@ impl AppSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ShellScript {
+    pub exec: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ShellSpec {
     pub env: Option<EnvSpec>,
     pub tools: Vec<AppSpec>,
     pub vars: BTreeMap<String, String>,
     pub hook: Option<String>,
+    pub scripts: BTreeMap<String, ShellScript>,
 }
 
 #[derive(Debug, Clone)]
@@ -489,13 +497,24 @@ impl fmt::Display for Value {
                     .as_ref()
                     .map(|e| format!("{}", Value::Env(e.clone())))
                     .unwrap_or_else(|| "none".into());
-                write!(
-                    f,
-                    "Shell {{ env = {}, tools = {} app(s), vars = {} }}",
-                    env_str,
-                    s.tools.len(),
-                    s.vars.len()
-                )
+                if s.scripts.is_empty() {
+                    write!(
+                        f,
+                        "Shell {{ env = {}, tools = {} app(s), vars = {} }}",
+                        env_str,
+                        s.tools.len(),
+                        s.vars.len()
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Shell {{ env = {}, tools = {} app(s), vars = {}, scripts = {} }}",
+                        env_str,
+                        s.tools.len(),
+                        s.vars.len(),
+                        s.scripts.len()
+                    )
+                }
             }
             Value::Build(b) => write!(f, "Build {{ name = \"{}\", run = cmd \"{}\" }}", b.name, b.run.rendered),
             Value::System(s) => write!(
@@ -597,6 +616,7 @@ impl Value {
                 })).collect::<Vec<_>>(),
                 "vars": s.vars,
                 "hook": s.hook,
+                "scripts": s.scripts,
             })),
             Value::Build(b) => Ok(json!({
                 "type": "Build",
@@ -1137,6 +1157,106 @@ impl Evaluator {
             out.insert(k, val);
         }
         Ok(out)
+    }
+
+    fn parse_shell_scripts(
+        &self,
+        val: &Value,
+        span: Span,
+    ) -> Result<BTreeMap<String, ShellScript>, Diagnostic> {
+        let Value::Record(rec) = val else {
+            return Err(Diagnostic::new(
+                DiagnosticKind::EvalError,
+                format!("shell.scripts must be a record, got {}", val),
+                span,
+            ));
+        };
+        let mut scripts = BTreeMap::new();
+        for (name, entry) in self.force_record_to_map(rec)? {
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+            {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::ValidationError,
+                    format!(
+                        "invalid shell.scripts name '{}': use ASCII letters, digits, '_', '-', '.', or ':'",
+                        name
+                    ),
+                    span,
+                ));
+            }
+            let script = match entry {
+                Value::Str(s) => ShellScript {
+                    exec: s,
+                    desc: None,
+                },
+                Value::Cmd(c) => ShellScript {
+                    exec: c.rendered,
+                    desc: None,
+                },
+                Value::Record(r) => {
+                    let fields = self.force_record_to_map(&r)?;
+                    let exec_val = fields
+                        .get("exec")
+                        .or_else(|| fields.get("run"))
+                        .ok_or_else(|| {
+                            Diagnostic::new(
+                                DiagnosticKind::EvalError,
+                                format!(
+                                    "shell.scripts.{} record must define `exec` (String or Cmd)",
+                                    name
+                                ),
+                                span,
+                            )
+                        })?;
+                    let exec = match exec_val {
+                        Value::Str(s) => s.clone(),
+                        Value::Cmd(c) => c.rendered.clone(),
+                        other => {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::EvalError,
+                                format!(
+                                    "shell.scripts.{}.exec must be String or Cmd, got {}",
+                                    name, other
+                                ),
+                                span,
+                            ));
+                        }
+                    };
+                    let desc = match fields.get("desc").or_else(|| fields.get("description")) {
+                        Some(Value::Str(s)) => Some(s.clone()),
+                        Some(other) => {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::EvalError,
+                                format!(
+                                    "shell.scripts.{}.desc must be String, got {}",
+                                    name, other
+                                ),
+                                span,
+                            ));
+                        }
+                        None => None,
+                    };
+                    ShellScript { exec, desc }
+                }
+                other => {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::EvalError,
+                        format!(
+                            "shell.scripts.{} must be String, Cmd, or {{ exec, desc? }}, got {}",
+                            name, other
+                        ),
+                        span,
+                    ));
+                }
+            };
+            scripts.insert(name, script);
+        }
+        Ok(scripts)
     }
 
     /// Evaluate a single field of an `OpenRecord` with true lazy fixed-point semantics:
@@ -1691,6 +1811,11 @@ impl Evaluator {
                         _ => Some(next_hook),
                     };
                 }
+                if let Some(scripts_val) = map.get("scripts") {
+                    for (k, v) in self.parse_shell_scripts(scripts_val, span)? {
+                        sh.scripts.insert(k, v);
+                    }
+                }
                 Ok(Value::Shell(sh))
             }
             (BinaryOp::Merge, Value::Build(mut b), Value::Record(rec)) => {
@@ -2226,11 +2351,16 @@ impl Evaluator {
                         Value::Cmd(c) => c.rendered.clone(),
                         other => value_to_plain_string(other),
                     });
+                let scripts = match rec.get("scripts") {
+                    Some(v) => self.parse_shell_scripts(v, span)?,
+                    None => BTreeMap::new(),
+                };
                 Ok(Value::Shell(ShellSpec {
                     env,
                     tools,
                     vars,
                     hook,
+                    scripts,
                 }))
             }
             "build" => {

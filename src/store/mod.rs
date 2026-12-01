@@ -2048,6 +2048,7 @@ fn ensure_fhs_compat_symlinks(rootfs: &Path) {
         "inputs",
         "graft-shims",
         "graft-envs",
+        "graft-scripts",
         "graft-out",
         "nix/store",
     ] {

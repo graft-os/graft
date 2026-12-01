@@ -371,6 +371,10 @@ pub fn generate_init_template(dir: &Path) -> (&'static str, String) {
                    vars = {{\n\
                      RUST_BACKTRACE = \"1\",\n\
                    }},\n\
+                   scripts = {{\n\
+                     test = {{ exec = \"cargo test\", desc = \"Run tests\" }},\n\
+                     check = {{ exec = \"cargo check --all-targets\", desc = \"Type-check workspace\" }},\n\
+                   }},\n\
                  }}\n"
             ),
         )
@@ -382,6 +386,9 @@ pub fn generate_init_template(dir: &Path) -> (&'static str, String) {
                  import debian from registry.debian {{ release = \"trixie\", arch = \"{arch}\" }}\n\n\
                  let default = shell {{\n\
                    env = compose debian.{{ bash, coreutils, python3, python3-venv, ca-certificates, git }},\n\
+                   scripts = {{\n\
+                     test = {{ exec = \"python3 -m unittest\", desc = \"Run Python tests\" }},\n\
+                   }},\n\
                  }}\n"
             ),
         )
@@ -393,6 +400,9 @@ pub fn generate_init_template(dir: &Path) -> (&'static str, String) {
                  import debian from registry.debian {{ release = \"trixie\", arch = \"{arch}\" }}\n\n\
                  let default = shell {{\n\
                    env = compose debian.{{ bash, coreutils, nodejs, npm, ca-certificates, git }},\n\
+                   scripts = {{\n\
+                     test = {{ exec = \"npm test\", desc = \"Run test script\" }},\n\
+                   }},\n\
                  }}\n"
             ),
         )
@@ -647,7 +657,7 @@ pub fn render_completions(shell: &str) -> Result<String, String> {
     local cur prev words cword
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local cmds="check eval lock develop run shell build install upgrade remove search info doctor init tree self-install profile home gc store fmt repl completions"
+    local cmds="check eval lock develop env task run shell build install upgrade remove search info doctor init audit tree self-install profile home gc pkgbuild store fmt repl completions"
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
         return 0
@@ -682,6 +692,8 @@ _graft() {
     'eval:Evaluate a .graft file'
     'lock:Resolve and write graft.lock'
     'develop:Enter an interactive development shell'
+    'env:Export devshell PATH, vars, scripts, and hook for your host shell or direnv'
+    'task:List or run project tasks declared in shell.scripts'
     'run:Run a Build, App, Pkg, or command'
     'shell:Alias for graft develop'
     'build:Execute a declarative build recipe'
@@ -718,7 +730,7 @@ _graft() {
 compdef _graft graft
 "#
         .to_string()),
-        "fish" => Ok(r#"set -l graft_cmds check eval lock develop run shell build install upgrade remove search info doctor init tree self-install profile home gc store fmt repl completions
+        "fish" => Ok(r#"set -l graft_cmds check eval lock develop env task run shell build install upgrade remove search info doctor init audit tree self-install profile home gc pkgbuild store fmt repl completions
 complete -c graft -n "not __fish_seen_subcommand_from $graft_cmds" -a "$graft_cmds"
 complete -c graft -n "__fish_seen_subcommand_from profile" -a "list upgrade remove diff prune rollback"
 complete -c graft -n "__fish_seen_subcommand_from home" -a "switch generations rollback diff prune"

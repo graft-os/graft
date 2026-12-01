@@ -43,6 +43,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             backend,
             locked,
             refresh,
+            pure,
+            quiet,
             shell,
             env_vars,
             command,
@@ -54,11 +56,58 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 backend.as_deref(),
                 locked,
                 refresh,
+                pure,
+                quiet,
                 shell.as_deref(),
                 &cli_env,
                 &command,
             )
         }
+        Commands::Env {
+            installable,
+            target,
+            shell,
+            locked,
+            refresh,
+            all_bins,
+            direnv,
+            env_vars,
+        } => {
+            let cli_env = parse_env_overrides(&env_vars)?;
+            exec::run_env(
+                installable.as_deref(),
+                target.as_deref(),
+                shell,
+                locked,
+                refresh,
+                all_bins,
+                direnv,
+                &cli_env,
+            )
+        }
+        Commands::Task {
+            name,
+            file,
+            target,
+            backend,
+            locked,
+            refresh,
+            pure,
+            host,
+            json,
+            args,
+        } => exec::run_task(
+            name.as_deref(),
+            file.as_deref(),
+            target.as_deref(),
+            backend.as_deref(),
+            locked,
+            refresh,
+            pure,
+            host,
+            json,
+            &args,
+        ),
         Commands::Run {
             installable,
             target,
@@ -86,11 +135,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             target,
             backend,
             locked,
+            pure,
         } => exec::run_develop(
             installable.as_deref(),
             target.as_deref(),
             backend.as_deref(),
             locked,
+            false,
+            pure,
             false,
             None,
             &[],
@@ -1042,6 +1094,106 @@ oniguruma
         let (kind_rs, tpl_rs) = generate_init_template(&tmp);
         assert_eq!(kind_rs, "Rust");
         assert!(lang::check_only(&tpl_rs).is_ok());
+        assert!(tpl_rs.contains("scripts ="));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_shell_scripts_eval_merge_typecheck_and_target_priority() {
+        let src = r#"
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
+
+let base = shell {
+  env = compose debian.{ bash, coreutils },
+  vars = { FOO = "1" },
+  scripts = {
+    test = { exec = "cargo test", desc = "Run tests" },
+    hi = "echo hi",
+  },
+}
+
+let extended = base & {
+  scripts = {
+    lint = cmd "cargo clippy",
+    hi = { exec = "echo hello", desc = "Updated greeting" },
+  },
+}
+"#;
+        let (_, out) = lang::check_and_eval(src).unwrap();
+        let Value::Shell(sh) = out.bindings.get("extended").unwrap() else {
+            panic!("expected Shell");
+        };
+        assert_eq!(sh.scripts.len(), 3);
+        assert_eq!(sh.scripts["test"].exec, "cargo test");
+        assert_eq!(sh.scripts["test"].desc.as_deref(), Some("Run tests"));
+        assert_eq!(sh.scripts["lint"].exec, "cargo clippy");
+        assert_eq!(sh.scripts["hi"].exec, "echo hello");
+        assert_eq!(sh.scripts["hi"].desc.as_deref(), Some("Updated greeting"));
+
+        let j = out.bindings.get("extended").unwrap().to_json().unwrap();
+        assert_eq!(j["scripts"]["test"]["exec"], "cargo test");
+        assert_eq!(j["scripts"]["test"]["desc"], "Run tests");
+
+        // Type error on invalid script type
+        let bad_ty = r#"
+let dev = shell {
+  scripts = { bad = 42 },
+}
+"#;
+        assert!(lang::check_only(bad_ty).is_err());
+
+        // Type error on script record missing `exec`
+        let missing_exec = r#"
+let dev = shell {
+  scripts = { bad = { desc = "no exec" } },
+}
+"#;
+        assert!(lang::check_only(missing_exec).is_err());
+
+        // Validation error on unsafe script name
+        let bad_name = r#"
+let dev = shell {
+  scripts = { "../evil" = "echo nope" },
+}
+"#;
+        assert!(lang::check_and_eval(bad_name).is_err());
+
+        // Smart TargetMode::Develop priority: `dev` Shell wins over `default` Build
+        let tmp = std::env::temp_dir().join(format!("graft-target-prio-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("graft.graft");
+        fs::write(
+            &file,
+            r#"
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
+let default = build {
+  name = "app",
+  toolchain = compose debian.{ bash },
+  run = cmd "true",
+}
+let dev = shell {
+  env = compose debian.{ bash, coreutils },
+  scripts = { check = "true" },
+}
+"#,
+        )
+        .unwrap();
+        let (build_name, _) = eval_target_with_priority(&file, None, TargetMode::Build).unwrap();
+        assert_eq!(build_name, "default");
+        let (dev_name, dev_val) =
+            eval_target_with_priority(&file, None, TargetMode::Develop).unwrap();
+        assert_eq!(dev_name, "dev");
+        assert!(matches!(dev_val, Value::Shell(_)));
+
+        // New CLI flags and subcommands parse cleanly
+        assert!(Cli::try_parse_from(["graft", "develop", "--pure", "--quiet"]).is_ok());
+        assert!(Cli::try_parse_from(["graft", "env", "--shell", "fish", "--all-bins"]).is_ok());
+        assert!(Cli::try_parse_from(["graft", "env", "--direnv"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["graft", "task", "test", "--host", "--", "--nocapture"]).is_ok()
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

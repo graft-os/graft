@@ -1,6 +1,7 @@
 -- Live Debian 13 ("trixie") siphoning demo!
 -- Pulls prebuilt Debian Trixie binaries into CAS and runs them inside a
--- zero-patch virtual FHS environment (`graft develop examples/devshell.graft`).
+-- zero-patch virtual FHS environment (`graft develop examples/devshell.graft`),
+-- or directly on your host shell via `eval "$(graft env examples/devshell.graft)"`.
 
 import debian from registry.debian { release = "trixie", arch = "x86_64" }
 
@@ -12,6 +13,18 @@ let default = shell {
     GREETING = "Hello from Graft zero-patch Debian FHS!",
   },
 
-  -- Runs automatically when entering via `graft develop` (like Nix `shellHook`)
+  -- Built-in task commands exposed on $PATH and via `graft task`
+  scripts = {
+    hello = {
+      exec = "echo \"$GREETING\"",
+      desc = "Print the devshell greeting",
+    },
+    versions = {
+      exec = "jq --version",
+      desc = "Show siphoned jq version",
+    },
+  },
+
+  -- Runs automatically when entering via `graft develop` or `eval "$(graft env)"`
   hook = "export GRAFT_HOOK_READY=1",
 }

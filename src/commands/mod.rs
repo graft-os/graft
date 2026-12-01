@@ -74,6 +74,27 @@ pub fn eval_target_with_priority(
         return Ok((name.to_string(), val));
     }
 
+    if matches!(mode, TargetMode::Develop) {
+        // For `graft develop` / `graft env` / `graft task`, prefer an explicit `Shell` binding
+        // (`default` if it is a Shell, else `dev`, else first Shell) so a single `graft.graft`
+        // can define both `let default = build { ... }` and `let dev = shell { ... }`.
+        if let Some(v) = output.bindings.get("default") {
+            if matches!(v, Value::Shell(_)) {
+                return Ok(("default".to_string(), v.clone()));
+            }
+        }
+        if let Some(v) = output.bindings.get("dev") {
+            if matches!(v, Value::Shell(_)) {
+                return Ok(("dev".to_string(), v.clone()));
+            }
+        }
+        for (k, v) in &output.bindings {
+            if matches!(v, Value::Shell(_)) {
+                return Ok((k.clone(), v.clone()));
+            }
+        }
+    }
+
     if let Some(v) = output.bindings.get("default") {
         let matches_default = match mode {
             TargetMode::Build => matches!(v, Value::Build(_)),

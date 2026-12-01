@@ -1565,71 +1565,7 @@ impl TypeChecker {
                     }
                 }
                 "shell" => {
-                    if args.len() != 1 {
-                        return Err(Diagnostic::new(
-                            DiagnosticKind::TypeError,
-                            "shell expects 1 record argument: { env?, tools?, vars?, hook? }",
-                            span,
-                        ));
-                    }
-                    let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
-                    if let Type::Record { fields, .. } = arg_ty {
-                        if let Some(env_ty) = fields.get("env") {
-                            if !matches!(env_ty, Type::Env(_) | Type::Any) {
-                                return Err(Diagnostic::new(
-                                    DiagnosticKind::TypeError,
-                                    format!("shell.env must be Env<Domain>, found {}", env_ty),
-                                    args[0].span,
-                                ));
-                            }
-                        }
-                        if let Some(tools_ty) = fields.get("tools") {
-                            match tools_ty {
-                                Type::List(inner) if matches!(**inner, Type::App | Type::Any) => {}
-                                Type::List(inner) if matches!(**inner, Type::Pkg(_)) => {
-                                    return Err(Diagnostic::new(
-                                        DiagnosticKind::TypeError,
-                                        format!(
-                                            "shell.tools expects List<App>, found List<{}>",
-                                            inner
-                                        ),
-                                        args[0].span,
-                                    )
-                                    .with_help(
-                                        "Wrap raw packages with `isolate(pkg)` so each ABI domain runs in its own isolated FHS namespace",
-                                    ));
-                                }
-                                other => {
-                                    return Err(Diagnostic::new(
-                                        DiagnosticKind::TypeError,
-                                        format!("shell.tools must be List<App>, found {}", other),
-                                        args[0].span,
-                                    ));
-                                }
-                            }
-                        }
-                        for hook_field in ["hook", "shellHook"] {
-                            if let Some(hook_ty) = fields.get(hook_field) {
-                                if !matches!(hook_ty, Type::Str | Type::Cmd | Type::Any) {
-                                    return Err(Diagnostic::new(
-                                        DiagnosticKind::TypeError,
-                                        format!(
-                                            "shell.{} must be String or Cmd, found {}",
-                                            hook_field, hook_ty
-                                        ),
-                                        args[0].span,
-                                    ));
-                                }
-                            }
-                        }
-                        return Ok(Type::Shell);
-                    } else {
-                        return Err(Diagnostic::new(
-                            DiagnosticKind::TypeError,
-                            format!("shell expects a record, found {}", arg_ty),
-                            args[0].span,
-                        ));
-                    }
+                    return self.check_shell_call(args, self_ty, super_ty, span);
                 }
                 "pkgbuild" => {
                     if args.len() != 1 {
@@ -2273,6 +2209,152 @@ impl TypeChecker {
                 callee.span,
             )),
         }
+    }
+
+    #[inline(never)]
+    fn check_shell_call(
+        &mut self,
+        args: &[Expr],
+        self_ty: Option<&Type>,
+        super_ty: Option<&Type>,
+        span: Span,
+    ) -> Result<Type, Diagnostic> {
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                DiagnosticKind::TypeError,
+                "shell expects 1 record argument: { env?, tools?, vars?, hook?, scripts? }",
+                span,
+            ));
+        }
+        let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+        let Type::Record { fields, .. } = arg_ty else {
+            return Err(Diagnostic::new(
+                DiagnosticKind::TypeError,
+                format!("shell expects a record, found {}", arg_ty),
+                args[0].span,
+            ));
+        };
+        if let Some(env_ty) = fields.get("env") {
+            if !matches!(env_ty, Type::Env(_) | Type::Any) {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!("shell.env must be Env<Domain>, found {}", env_ty),
+                    args[0].span,
+                ));
+            }
+        }
+        if let Some(tools_ty) = fields.get("tools") {
+            match tools_ty {
+                Type::List(inner) if matches!(**inner, Type::App | Type::Any) => {}
+                Type::List(inner) if matches!(**inner, Type::Pkg(_)) => {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!("shell.tools expects List<App>, found List<{}>", inner),
+                        args[0].span,
+                    )
+                    .with_help(
+                        "Wrap raw packages with `isolate(pkg)` so each ABI domain runs in its own isolated FHS namespace",
+                    ));
+                }
+                other => {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!("shell.tools must be List<App>, found {}", other),
+                        args[0].span,
+                    ));
+                }
+            }
+        }
+        for hook_field in ["hook", "shellHook"] {
+            if let Some(hook_ty) = fields.get(hook_field) {
+                if !matches!(hook_ty, Type::Str | Type::Cmd | Type::Any) {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!(
+                            "shell.{} must be String or Cmd, found {}",
+                            hook_field, hook_ty
+                        ),
+                        args[0].span,
+                    ));
+                }
+            }
+        }
+        if let Some(scripts_ty) = fields.get("scripts") {
+            match scripts_ty {
+                Type::Record {
+                    fields: sfields, ..
+                } => {
+                    for (sname, sty) in sfields {
+                        match sty {
+                            Type::Str | Type::Cmd | Type::Any => {}
+                            Type::Record {
+                                fields: rfields,
+                                open,
+                            } => {
+                                let exec_ty = rfields.get("exec").or_else(|| rfields.get("run"));
+                                match exec_ty {
+                                    Some(Type::Str | Type::Cmd | Type::Any) => {}
+                                    Some(other) => {
+                                        return Err(Diagnostic::new(
+                                            DiagnosticKind::TypeError,
+                                            format!(
+                                                "shell.scripts.{}.exec must be String or Cmd, found {}",
+                                                sname, other
+                                            ),
+                                            args[0].span,
+                                        ));
+                                    }
+                                    None if !open => {
+                                        return Err(Diagnostic::new(
+                                            DiagnosticKind::TypeError,
+                                            format!(
+                                                "shell.scripts.{} record must define `exec` (String or Cmd)",
+                                                sname
+                                            ),
+                                            args[0].span,
+                                        ));
+                                    }
+                                    None => {}
+                                }
+                                for df in ["desc", "description"] {
+                                    if let Some(dty) = rfields.get(df) {
+                                        if !matches!(dty, Type::Str | Type::Any) {
+                                            return Err(Diagnostic::new(
+                                                DiagnosticKind::TypeError,
+                                                format!(
+                                                    "shell.scripts.{}.{} must be String, found {}",
+                                                    sname, df, dty
+                                                ),
+                                                args[0].span,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            other => {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!(
+                                        "shell.scripts.{} must be String, Cmd, or {{ exec, desc? }}, found {}",
+                                        sname, other
+                                    ),
+                                    args[0].span,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Type::Any => {}
+                other => {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!("shell.scripts must be a record, found {}", other),
+                        args[0].span,
+                    ));
+                }
+            }
+        }
+        Ok(Type::Shell)
     }
 }
 

@@ -1,23 +1,56 @@
--- Self-hosting recipe for `graft` itself (Debian 13 "trixie" glibc toolchain)
--- Build or install `graft` with:
---   graft self-install
---   graft build graft.graft
---   graft install graft.graft
+-- Self-hosting build + devshell recipe for `graft` itself (Debian 13 "trixie")
+--   graft develop         # ergonomic devshell (real $HOME & $PWD, tasks ready)
+--   graft develop --pure  # strict hermetic FHS sandbox (/work, HOME=/tmp)
+--   eval "$(graft env)"   # instant host/IDE/direnv activation (zero container)
+--   graft task            # list or run project tasks (`graft task test`)
+--   graft build / install # build or install `graft` itself
 
 import debian from registry.debian { release = "trixie", arch = "x86_64" }
 
+let baseToolchain = compose debian.{
+  bash,
+  coreutils,
+  rustc,
+  cargo,
+  gcc,
+  libc6-dev,
+  ca-certificates,
+}
+
 let default = build {
   name = "graft",
-  toolchain = compose debian.{
-    bash,
-    coreutils,
-    rustc,
-    cargo,
-    gcc,
-    libc6-dev,
-    ca-certificates,
-  },
+  toolchain = baseToolchain,
   src = ./.,
   network = true,
   run = cmd "mkdir -p \"$OUT/bin\" && cargo build --release --manifest-path \"$SRC/Cargo.toml\" && cp \"$SRC/target/release/graft\" \"$OUT/bin/graft\"",
+}
+
+let dev = shell {
+  env = baseToolchain & compose debian.{ git, gpgv, openssl },
+  vars = {
+    RUST_BACKTRACE = "1",
+    CARGO_TERM_COLOR = "always",
+  },
+  scripts = {
+    test = {
+      exec = "cargo test --workspace --all-targets",
+      desc = "Run all unit and integration tests",
+    },
+    lint = {
+      exec = "cargo clippy --workspace --all-targets -- -D warnings",
+      desc = "Run clippy with warnings denied",
+    },
+    fmt = {
+      exec = "cargo fmt --all --check && cargo run -q -- fmt --diff examples/*.graft graft.graft",
+      desc = "Check Rust and .graft formatting",
+    },
+    check = {
+      exec = "cargo run -q -- check graft.graft examples/devshell.graft examples/override.graft examples/build_dag.graft examples/run_app.graft",
+      desc = "Type-check graft.graft and example recipes",
+    },
+    doc = {
+      exec = "RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps",
+      desc = "Build workspace rustdoc with warnings denied",
+    },
+  },
 }

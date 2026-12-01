@@ -1436,6 +1436,154 @@ let default = shell {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn cli_task_and_env_host_overlay_work_offline() {
+    let dir = temp_dir("task-and-env");
+    let store = dir.join("store");
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    // 1. Verify `graft task` lists tasks on the repo's own `graft.graft` (picking `dev` over `default` Build)
+    let list_out = Command::new(graft_bin())
+        .args(["task", "--json"])
+        .current_dir(manifest_dir())
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "graft task --json failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json["shell"], "dev");
+    assert!(list_json["tasks"]["test"]["exec"]
+        .as_str()
+        .unwrap()
+        .contains("cargo test"));
+
+    // 2. Verify `graft env --direnv`
+    let direnv_out = Command::new(graft_bin())
+        .args(["env", "--direnv"])
+        .output()
+        .unwrap();
+    assert!(direnv_out.status.success());
+    let direnv_str = String::from_utf8_lossy(&direnv_out.stdout);
+    assert!(direnv_str.contains("watch_file graft.graft"));
+    assert!(direnv_str.contains("graft env --shell bash"));
+
+    // 3. Host-overlay shell (no primary `env`, pure vars + scripts + hook) works 100% offline
+    fs::write(
+        proj.join("graft.graft"),
+        r#"
+let dev = shell {
+  vars = {
+    PROJECT_TAG = "graft-demo",
+  },
+  scripts = {
+    greet = {
+      exec = "printf '%s:%s' \"$PROJECT_TAG\" \"$*\"",
+      desc = "Print project tag and arguments",
+    },
+    echo-simple = "printf 'arg=%s'",
+  },
+  hook = "export HOOK_ACTIVE=yes",
+}
+"#,
+    )
+    .unwrap();
+
+    // `graft task greet -- hello world` executes on host overlay with vars & args
+    let task_out = Command::new(graft_bin())
+        .args(["task", "greet", "--", "hello", "world"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        task_out.status.success(),
+        "graft task greet failed: {}",
+        String::from_utf8_lossy(&task_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&task_out.stdout),
+        "graft-demo:hello world"
+    );
+
+    // Simple single-command script forwards extra args automatically
+    let simple_out = Command::new(graft_bin())
+        .args(["task", "echo-simple", "--", "42"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(simple_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&simple_out.stdout), "arg=42");
+
+    // `eval "$(graft env)"` activates scripts, vars, and hook in a real host `/bin/sh`
+    let eval_cmd = format!(
+        "eval \"$({} env)\" && printf '%s|%s|%s' \"$PROJECT_TAG\" \"$HOOK_ACTIVE\" \"$(greet ok)\"",
+        graft_bin().display()
+    );
+    let sh_out = Command::new("/bin/sh")
+        .args(["-c", &eval_cmd])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        sh_out.status.success(),
+        "eval graft env failed: {}",
+        String::from_utf8_lossy(&sh_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&sh_out.stdout),
+        "graft-demo|yes|graft-demo:ok"
+    );
+
+    // `graft env --shell json` and `--shell fish` emit valid structured output
+    let json_env_out = Command::new(graft_bin())
+        .args(["env", "--shell", "json"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(json_env_out.status.success());
+    let env_json: serde_json::Value = serde_json::from_slice(&json_env_out.stdout).unwrap();
+    assert_eq!(env_json["shell"], "dev");
+    assert_eq!(env_json["vars"]["PROJECT_TAG"], "graft-demo");
+    assert_eq!(
+        env_json["scripts"]["greet"]["desc"],
+        "Print project tag and arguments"
+    );
+
+    let fish_out = Command::new(graft_bin())
+        .args(["env", "--shell", "fish"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(fish_out.status.success());
+    let fish_str = String::from_utf8_lossy(&fish_out.stdout);
+    assert!(fish_str.contains("fish_add_path --prepend --move"));
+    assert!(fish_str.contains("set -gx PROJECT_TAG 'graft-demo'"));
+
+    // `graft develop -c greet hi` works on a host-overlay shell too
+    let dev_out = Command::new(graft_bin())
+        .args(["develop", "-q", "-c", "greet", "hi"])
+        .current_dir(&proj)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        dev_out.status.success(),
+        "graft develop host-overlay failed: {}",
+        String::from_utf8_lossy(&dev_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&dev_out.stdout), "graft-demo:hi");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Absolute path of `bin` on `PATH`, if installed.
 fn which(bin: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| {

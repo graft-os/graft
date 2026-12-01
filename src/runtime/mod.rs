@@ -1,11 +1,223 @@
 pub mod launch;
 pub mod sandbox;
 
+use crate::lang::eval::ShellScript;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus};
+
+/// Configuration controlling how `graft develop` sets up the FHS environment.
+#[derive(Debug, Clone, Default)]
+pub struct DevShellOptions {
+    /// Strict hermetic sandbox (`HOME=/tmp`, `/work`, `--clearenv`, no host `$HOME` or SSH agent).
+    /// When `false` (default for `graft develop`), preserves real `$HOME`, real `$PWD`,
+    /// whitelisted `/etc` files, `SSH_AUTH_SOCK`, and safe interactive host env vars.
+    pub pure: bool,
+    /// Optional directory containing materialized `shell.scripts` executables.
+    pub scripts_dir: Option<PathBuf>,
+}
+
+/// Interactive/coreutils base packages skipped by default in host-overlay `graft env`
+/// so `eval "$(graft env)"` does not hijack the user's host shell or basic coreutils
+/// unless `--all-bins` is requested or no other root packages exist.
+pub const HOST_ENV_SKIP_PACKAGES: &[&str] = &[
+    "bash",
+    "dash",
+    "zsh",
+    "fish",
+    "ash",
+    "sh",
+    "busybox",
+    "coreutils",
+    "coreutils-full",
+];
+
+/// Materializes `shell.scripts` as executable `/bin/sh` wrappers in a content-addressed
+/// directory under `<store_root>/envs/.scripts/<hash>/`.
+pub fn materialize_shell_scripts(
+    store_root: &Path,
+    scripts: &BTreeMap<String, ShellScript>,
+) -> Result<Option<PathBuf>, String> {
+    if scripts.is_empty() {
+        return Ok(None);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"graft-shell-scripts-v1\0");
+    for (name, script) in scripts {
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(script.exec.as_bytes());
+        hasher.update(b"\0");
+    }
+    let digest = hex::encode(hasher.finalize());
+    let dir = store_root.join("envs").join(".scripts").join(&digest[..16]);
+    if dir.join(".ready-v1").is_file() {
+        return Ok(Some(dir));
+    }
+
+    let parent = dir.parent().unwrap_or(store_root);
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir scripts parent: {}", e))?;
+    let tmp_dir = parent.join(format!(".tmp-scripts-{}", std::process::id()));
+    if tmp_dir.exists() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir tmp scripts dir: {}", e))?;
+
+    for (name, script) in scripts {
+        let body = render_shell_script_wrapper(&script.exec);
+        let path = tmp_dir.join(name);
+        fs::write(&path, body).map_err(|e| format!("write script {}: {}", name, e))?;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o755));
+    }
+    fs::write(tmp_dir.join(".ready-v1"), b"ok")
+        .map_err(|e| format!("write scripts sentinel: {}", e))?;
+
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(Some(dir));
+    }
+    match fs::rename(&tmp_dir, &dir) {
+        Ok(()) => Ok(Some(dir)),
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            if dir.join(".ready-v1").is_file() {
+                Ok(Some(dir))
+            } else {
+                Err(format!("commit scripts dir {}: {}", dir.display(), e))
+            }
+        }
+    }
+}
+
+/// Renders a POSIX `/bin/sh` wrapper for a `shell.scripts` command.
+/// Simple single-command scripts forward extra CLI args (`"$@"`), while compound or
+/// multiline scripts run verbatim under `set -e` with `"$@"` available to the body.
+pub fn render_shell_script_wrapper(exec_cmd: &str) -> String {
+    let trimmed = exec_cmd.trim();
+    let is_compound = trimmed.contains('\n')
+        || trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains(';')
+        || trimmed.contains('|')
+        || trimmed.contains('>')
+        || trimmed.contains('<')
+        || trimmed.contains("$@")
+        || trimmed.contains("$*")
+        || trimmed.contains("$1");
+    if is_compound {
+        format!("#!/bin/sh\nset -e\n{}\n", trimmed)
+    } else {
+        format!("#!/bin/sh\nset -e\nexec {} \"$@\"\n", trimmed)
+    }
+}
+
+/// Materializes zero-patch host-runnable shims for an environment's root packages so
+/// `graft env` / `direnv` can expose distro binaries directly on the host `PATH`
+/// without entering a container or running `patchelf`.
+pub fn materialize_host_dev_bins(
+    env_dir: &Path,
+    rootfs: &Path,
+    allow_bins: &[String],
+    all_bins: bool,
+) -> Result<(PathBuf, Vec<String>), String> {
+    let mut sorted = allow_bins.to_vec();
+    sorted.sort();
+    sorted.dedup();
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"graft-host-dev-bins-v1\0");
+    hasher.update(if all_bins { b"all\0" } else { b"flt\0" });
+    for b in &sorted {
+        hasher.update(b.as_bytes());
+        hasher.update(b"\0");
+    }
+    let key = &hex::encode(hasher.finalize())[..12];
+    let dir_name = if all_bins {
+        format!("host-dev-bin-all-{}", key)
+    } else {
+        format!("host-dev-bin-{}", key)
+    };
+    let out_dir = env_dir.join(dir_name);
+    let sentinel = out_dir.join(".ready-v1");
+    if sentinel.is_file() {
+        let mut exposed = Vec::new();
+        if let Ok(rd) = fs::read_dir(&out_dir) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if !n.starts_with('.') {
+                    exposed.push(n);
+                }
+            }
+        }
+        exposed.sort();
+        return Ok((out_dir, exposed));
+    }
+
+    let tmp_dir = env_dir.join(format!(".tmp-host-dev-bin-{}", std::process::id()));
+    if tmp_dir.exists() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir tmp host-dev-bin: {}", e))?;
+
+    let candidates = vec![rootfs.display().to_string()];
+    let allow_opt = if sorted.is_empty() {
+        None
+    } else {
+        Some(sorted.as_slice())
+    };
+    let mut exposed = Vec::new();
+    for (name, spec) in launch::build_app_launch_specs(rootfs, &candidates, allow_opt, false) {
+        let script = launch::render_sh_shim(&spec);
+        let p = tmp_dir.join(&name);
+        fs::write(&p, script).map_err(|e| format!("write host dev shim {}: {}", name, e))?;
+        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
+        exposed.push(name);
+    }
+    fs::write(tmp_dir.join(".ready-v1"), b"ok")
+        .map_err(|e| format!("write host-dev-bin sentinel: {}", e))?;
+
+    if out_dir.exists() {
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+    fs::rename(&tmp_dir, &out_dir).map_err(|e| {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        format!("commit host-dev-bin {}: {}", out_dir.display(), e)
+    })?;
+    exposed.sort();
+    Ok((out_dir, exposed))
+}
+
+/// Discovers existing `pkgconfig` directories inside a materialized FHS rootfs so
+/// host-overlay `graft env` automatically wires `PKG_CONFIG_PATH` for `-dev` libraries.
+pub fn collect_pkg_config_dirs(rootfs: &Path) -> Vec<PathBuf> {
+    let candidates = [
+        "usr/lib/x86_64-linux-gnu/pkgconfig",
+        "usr/lib/aarch64-linux-gnu/pkgconfig",
+        "usr/lib64/pkgconfig",
+        "usr/lib/pkgconfig",
+        "usr/share/pkgconfig",
+    ];
+    let mut out = Vec::new();
+    for rel in candidates {
+        let p = rootfs.join(rel);
+        if p.is_dir() {
+            if let Ok(mut rd) = fs::read_dir(&p) {
+                if rd.any(|e| {
+                    e.ok()
+                        .and_then(|e| e.file_name().to_str().map(|s| s.ends_with(".pc")))
+                        .unwrap_or(false)
+                }) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsolationBackend {
@@ -223,11 +435,19 @@ pub fn materialize_shims_filtered(
 /// bwrap arguments exposing the Nix store paths a shim directory needs at `/nix/store`
 /// (a tmpfs holding the primary rootfs' own store paths plus every isolated Nix closure).
 pub fn nix_store_bwrap_args(rootfs: &Path, shim_dir: Option<&Path>) -> Vec<std::ffi::OsString> {
+    nix_store_bwrap_args_ex(rootfs, shim_dir, false)
+}
+
+pub fn nix_store_bwrap_args_ex(
+    rootfs: &Path,
+    shim_dir: Option<&Path>,
+    tmpfs_root: bool,
+) -> Vec<std::ffi::OsString> {
     let Some(manifest) = shim_dir.and_then(|d| fs::read_to_string(d.join(NIX_STORE_MANIFEST)).ok())
     else {
         return Vec::new();
     };
-    if !rootfs.join("nix/store").is_dir() {
+    if !tmpfs_root && !rootfs.join("nix/store").is_dir() {
         eprintln!("  [warn] rootfs has no /nix/store mount point; isolated Nix tools fall back to nested bwrap");
         return Vec::new();
     }
@@ -514,6 +734,39 @@ pub fn exec_in_rootfs_with_inputs(
     hook: Option<&str>,
     force_backend: Option<IsolationBackend>,
 ) -> Result<ExitStatus, String> {
+    let opts = DevShellOptions {
+        pure: true,
+        scripts_dir: None,
+    };
+    exec_dev_shell(
+        rootfs,
+        program,
+        args,
+        extra_vars,
+        shim_dir,
+        mounted_inputs,
+        hook,
+        &opts,
+        force_backend,
+    )
+}
+
+/// Execute an interactive or single-command development shell with configurable isolation
+/// (`opts.pure = false` preserves real `$HOME`, `$PWD`, safe `/etc`, and `SSH_AUTH_SOCK`;
+/// `opts.pure = true` enters a strict hermetic `/work` + `HOME=/tmp` sandbox) and optional
+/// materialized `shell.scripts` executables on `$PATH`.
+#[allow(clippy::too_many_arguments)]
+pub fn exec_dev_shell(
+    rootfs: &Path,
+    program: &str,
+    args: &[String],
+    extra_vars: &BTreeMap<String, String>,
+    shim_dir: Option<&Path>,
+    mounted_inputs: &[(String, PathBuf)],
+    hook: Option<&str>,
+    opts: &DevShellOptions,
+    force_backend: Option<IsolationBackend>,
+) -> Result<ExitStatus, String> {
     if let Some(h) = hook.map(str::trim).filter(|s| !s.is_empty()) {
         let script = format!("{}\nexec \"$@\"", h);
         let mut sh_args = Vec::with_capacity(args.len() + 4);
@@ -529,6 +782,7 @@ pub fn exec_in_rootfs_with_inputs(
             extra_vars,
             shim_dir,
             mounted_inputs,
+            opts,
             force_backend,
         );
     }
@@ -539,6 +793,7 @@ pub fn exec_in_rootfs_with_inputs(
         extra_vars,
         shim_dir,
         mounted_inputs,
+        opts,
         force_backend,
     )
 }
@@ -652,6 +907,7 @@ pub fn exec_build_output(
             extra_vars,
             None,
             Some(output_dir),
+            None,
             &[],
             &cwd,
         ),
@@ -763,6 +1019,10 @@ pub fn exec_in_rootfs(
     shim_dir: Option<&Path>,
     force_backend: Option<IsolationBackend>,
 ) -> Result<ExitStatus, String> {
+    let opts = DevShellOptions {
+        pure: true,
+        scripts_dir: None,
+    };
     exec_in_rootfs_internal(
         rootfs,
         program,
@@ -770,10 +1030,371 @@ pub fn exec_in_rootfs(
         extra_vars,
         shim_dir,
         &[],
+        &opts,
         force_backend,
     )
 }
 
+/// Safe host `/etc` identity & networking entries overlaid in ergonomic `graft develop` mode.
+const ERGONOMIC_ETC_HOST_FILES: &[&str] = &[
+    "passwd",
+    "group",
+    "hosts",
+    "resolv.conf",
+    "localtime",
+    "machine-id",
+    "nsswitch.conf",
+];
+
+/// Interactive host environment variables forwarded in ergonomic `graft develop` mode
+/// (unless explicitly overridden by `shell.vars` or `-e`).
+const ERGONOMIC_HOST_ENV_PASSTHROUGH: &[&str] = &[
+    "USER",
+    "LOGNAME",
+    "TERM",
+    "COLORTERM",
+    "TZ",
+    "NO_COLOR",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "CARGO_TERM_COLOR",
+    "RUST_LOG",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
+fn first_abs_component(p: &Path) -> Option<String> {
+    let mut comps = p.components();
+    if matches!(comps.next(), Some(Component::RootDir)) {
+        if let Some(Component::Normal(s)) = comps.next() {
+            return Some(s.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+fn mirror_dir_avoiding(
+    src_dir: &Path,
+    dst_prefix: &str,
+    avoid_prefixes: &[&Path],
+    args: &mut Vec<OsString>,
+) {
+    let Ok(rd) = fs::read_dir(src_dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let src_path = entry.path();
+        let dst_path = if dst_prefix == "/" {
+            format!("/{}", name)
+        } else {
+            format!("{}/{}", dst_prefix, name)
+        };
+        let dst_as_path = Path::new(&dst_path);
+        let Ok(meta) = src_path.symlink_metadata() else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = fs::read_link(&src_path) {
+                args.push("--symlink".into());
+                args.push(target.into_os_string());
+                args.push(dst_path.into());
+            }
+            continue;
+        }
+        let collides = avoid_prefixes
+            .iter()
+            .any(|ap| *ap == dst_as_path || ap.starts_with(dst_as_path));
+        if collides {
+            if meta.is_dir() && !avoid_prefixes.contains(&dst_as_path) {
+                args.push("--dir".into());
+                args.push(dst_path.clone().into());
+                mirror_dir_avoiding(&src_path, &dst_path, avoid_prefixes, args);
+            }
+            continue;
+        }
+        args.push("--ro-bind".into());
+        args.push(src_path.into_os_string());
+        args.push(dst_path.into());
+    }
+}
+
+/// Builds `bwrap` arguments for ergonomic `graft develop` mode:
+/// mirrors the immutable FHS rootfs onto bwrap's tmpfs root so real `$HOME`, real `$PWD`,
+/// whitelisted `/etc` identity/DNS files, and `SSH_AUTH_SOCK` mount at their exact host paths.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ergonomic_bwrap_args(
+    rootfs: &Path,
+    cwd: &Path,
+    home: Option<&Path>,
+    ssh_auth_sock: Option<&Path>,
+    extra_vars: &BTreeMap<String, String>,
+    shim_dir: Option<&Path>,
+    scripts_dir: Option<&Path>,
+    mounted_inputs: &[(String, PathBuf)],
+    envs_root: Option<&Path>,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    args.extend([
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+        "--tmpfs".into(),
+        "/tmp".into(),
+    ]);
+
+    let valid_home = home.filter(|h| *h != Path::new("/") && h.is_dir());
+    let valid_sock = ssh_auth_sock.filter(|s| s.exists());
+
+    let mut avoid: Vec<&Path> = vec![cwd];
+    if let Some(h) = valid_home {
+        avoid.push(h);
+    }
+    if let Some(s) = valid_sock {
+        avoid.push(s);
+    }
+
+    // Mirror top-level rootfs entries onto bwrap's writable tmpfs root, skipping special
+    // mount points and splitting any top-level dir colliding with $HOME/$PWD/$SSH_AUTH_SOCK.
+    let skip_top = [
+        "dev",
+        "proc",
+        "tmp",
+        "etc",
+        "home",
+        "work",
+        "inputs",
+        "graft-shims",
+        "graft-envs",
+        "graft-scripts",
+        "graft-out",
+    ];
+    if let Ok(rd) = fs::read_dir(rootfs) {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if skip_top.contains(&name.as_str()) {
+                continue;
+            }
+            let src_path = entry.path();
+            let dst_path = format!("/{}", name);
+            let dst_as_path = Path::new(&dst_path);
+            let Ok(meta) = src_path.symlink_metadata() else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = fs::read_link(&src_path) {
+                    args.push("--symlink".into());
+                    args.push(target.into_os_string());
+                    args.push(dst_path.into());
+                }
+                continue;
+            }
+            let collides = avoid
+                .iter()
+                .any(|ap| *ap == dst_as_path || ap.starts_with(dst_as_path));
+            if collides {
+                if meta.is_dir() && !avoid.contains(&dst_as_path) {
+                    args.push("--dir".into());
+                    args.push(dst_path.clone().into());
+                    mirror_dir_avoiding(&src_path, &dst_path, &avoid, &mut args);
+                }
+                continue;
+            }
+            args.push("--ro-bind".into());
+            args.push(src_path.into_os_string());
+            args.push(dst_path.into());
+        }
+    }
+
+    // Mirror rootfs `/etc` and overlay safe host identity/network files (never wholesale `/etc`).
+    args.extend(["--dir".into(), "/etc".into()]);
+    let rootfs_etc = rootfs.join("etc");
+    if let Ok(rd) = fs::read_dir(&rootfs_etc) {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if ERGONOMIC_ETC_HOST_FILES.contains(&name.as_str())
+                && Path::new("/etc").join(&name).exists()
+            {
+                continue;
+            }
+            let src_path = entry.path();
+            let dst_path = format!("/etc/{}", name);
+            let Ok(meta) = src_path.symlink_metadata() else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = fs::read_link(&src_path) {
+                    args.push("--symlink".into());
+                    args.push(target.into_os_string());
+                    args.push(dst_path.into());
+                }
+            } else {
+                args.push("--ro-bind".into());
+                args.push(src_path.into_os_string());
+                args.push(dst_path.into());
+            }
+        }
+    }
+    for rel in ERGONOMIC_ETC_HOST_FILES {
+        let host_etc = Path::new("/etc").join(rel);
+        if host_etc.exists() {
+            args.push("--ro-bind".into());
+            args.push(host_etc.into_os_string());
+            args.push(format!("/etc/{}", rel).into());
+        }
+    }
+    let rootfs_has_ca = rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file();
+    let host_ca = Path::new("/etc/ssl/certs/ca-certificates.crt");
+    let has_ca = if rootfs_has_ca {
+        true
+    } else if host_ca.is_file() {
+        args.push("--ro-bind".into());
+        args.push(host_ca.as_os_str().to_os_string());
+        args.push("/etc/ssl/certs/ca-certificates.crt".into());
+        true
+    } else {
+        false
+    };
+
+    let mut path_parts: Vec<String> = Vec::new();
+    if let Some(scdir) = scripts_dir {
+        args.push("--ro-bind".into());
+        args.push(scdir.as_os_str().to_os_string());
+        args.push("/graft-scripts".into());
+        path_parts.push("/graft-scripts".to_string());
+    }
+    for (safe_dir, host_out) in mounted_inputs {
+        args.push("--ro-bind".into());
+        args.push(host_out.as_os_str().to_os_string());
+        args.push(format!("/inputs/{}", safe_dir).into());
+        path_parts.push(format!("/inputs/{}/bin", safe_dir));
+    }
+    if let Some(sdir) = shim_dir {
+        args.push("--ro-bind".into());
+        args.push(sdir.as_os_str().to_os_string());
+        args.push("/graft-shims".into());
+        if let Some(envs) = envs_root.filter(|p| p.is_dir()) {
+            args.push("--ro-bind".into());
+            args.push(envs.as_os_str().to_os_string());
+            args.push("/graft-envs".into());
+        }
+        args.extend(nix_store_bwrap_args_ex(rootfs, shim_dir, true));
+        path_parts.push("/graft-shims".to_string());
+    }
+    path_parts.extend([
+        "/usr/local/bin".to_string(),
+        "/usr/bin".to_string(),
+        "/bin".to_string(),
+    ]);
+
+    // Bind real $HOME and $PWD at their exact host paths (avoid redundant nested bind when $PWD is under $HOME).
+    if let Some(h) = valid_home {
+        args.push("--bind".into());
+        args.push(h.as_os_str().to_os_string());
+        args.push(h.as_os_str().to_os_string());
+    }
+    let cwd_covered_by_home = valid_home.is_some_and(|h| cwd.starts_with(h));
+    if !cwd_covered_by_home {
+        args.push("--bind".into());
+        args.push(cwd.as_os_str().to_os_string());
+        args.push(cwd.as_os_str().to_os_string());
+    }
+    args.push("--chdir".into());
+    args.push(cwd.as_os_str().to_os_string());
+
+    // Bind SSH agent socket if outside already-bound $HOME / $PWD.
+    let mut ssh_sock_bound = false;
+    if let Some(sock) = valid_sock {
+        let covered = valid_home.is_some_and(|h| sock.starts_with(h)) || sock.starts_with(cwd);
+        if !covered {
+            // Ensure first top-level component isn't blocked if it was bound read-only.
+            let top = first_abs_component(sock);
+            let safe_to_bind = top.is_some();
+            if safe_to_bind {
+                args.push("--bind".into());
+                args.push(sock.as_os_str().to_os_string());
+                args.push(sock.as_os_str().to_os_string());
+                ssh_sock_bound = true;
+            }
+        } else {
+            ssh_sock_bound = true;
+        }
+    }
+
+    let home_val = valid_home
+        .map(|h| h.display().to_string())
+        .unwrap_or_else(|| "/tmp".to_string());
+
+    args.extend([
+        "--clearenv".into(),
+        "--setenv".into(),
+        "PATH".into(),
+        path_parts.join(":").into(),
+        "--setenv".into(),
+        "HOME".into(),
+        home_val.into(),
+        "--setenv".into(),
+        "GRAFT_ENV".into(),
+        "1".into(),
+        "--setenv".into(),
+        "GRAFT_MODE".into(),
+        "ergonomic".into(),
+    ]);
+
+    for key in ERGONOMIC_HOST_ENV_PASSTHROUGH {
+        if !extra_vars.contains_key(*key) {
+            if let Ok(val) = std::env::var(key) {
+                args.push("--setenv".into());
+                args.push((*key).into());
+                args.push(val.into());
+            }
+        }
+    }
+    if !extra_vars.contains_key("LANG") {
+        let lang = std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".to_string());
+        args.extend(["--setenv".into(), "LANG".into(), lang.into()]);
+    }
+    for (k, v) in std::env::vars() {
+        if k.starts_with("LC_") && !extra_vars.contains_key(&k) {
+            args.extend(["--setenv".into(), k.into(), v.into()]);
+        }
+    }
+    if ssh_sock_bound && !extra_vars.contains_key("SSH_AUTH_SOCK") {
+        if let Some(sock) = valid_sock {
+            args.extend([
+                "--setenv".into(),
+                "SSH_AUTH_SOCK".into(),
+                sock.as_os_str().to_os_string(),
+            ]);
+        }
+    }
+    if !extra_vars.contains_key("SSL_CERT_FILE") && has_ca {
+        args.extend([
+            "--setenv".into(),
+            "SSL_CERT_FILE".into(),
+            "/etc/ssl/certs/ca-certificates.crt".into(),
+        ]);
+    }
+    for (k, v) in extra_vars {
+        args.extend(["--setenv".into(), k.into(), v.into()]);
+    }
+
+    args
+}
+
+#[allow(clippy::too_many_arguments)]
 fn exec_in_rootfs_internal(
     rootfs: &Path,
     program: &str,
@@ -781,94 +1402,126 @@ fn exec_in_rootfs_internal(
     extra_vars: &BTreeMap<String, String>,
     shim_dir: Option<&Path>,
     mounted_inputs: &[(String, PathBuf)],
+    opts: &DevShellOptions,
     force_backend: Option<IsolationBackend>,
 ) -> Result<ExitStatus, String> {
     let backend = force_backend.unwrap_or_else(detect_backend);
     let cwd = std::env::current_dir().map_err(|e| format!("getcwd error: {}", e))?;
+    let scripts_dir = opts.scripts_dir.as_deref();
 
     match backend {
         IsolationBackend::Bubblewrap => {
             let mut cmd = Command::new("bwrap");
-            cmd.arg("--ro-bind")
-                .arg(rootfs)
-                .arg("/")
-                .arg("--dev")
-                .arg("/dev")
-                .arg("--proc")
-                .arg("/proc")
-                .arg("--tmpfs")
-                .arg("/tmp")
-                .arg("--bind")
-                .arg(&cwd)
-                .arg("/work")
-                .arg("--chdir")
-                .arg("/work");
-
-            if Path::new("/etc/resolv.conf").exists() {
+            if !opts.pure {
+                let host_home = std::env::var_os("HOME").map(PathBuf::from);
+                let ssh_sock = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from);
+                let envs_root = crate::store::Store::default_root().join("envs");
+                let bwrap_args = build_ergonomic_bwrap_args(
+                    rootfs,
+                    &cwd,
+                    host_home.as_deref(),
+                    ssh_sock.as_deref(),
+                    extra_vars,
+                    shim_dir,
+                    scripts_dir,
+                    mounted_inputs,
+                    Some(&envs_root),
+                );
+                cmd.args(bwrap_args);
+            } else {
                 cmd.arg("--ro-bind")
-                    .arg("/etc/resolv.conf")
-                    .arg("/etc/resolv.conf");
-            }
-            if let Some(sdir) = shim_dir {
-                cmd.arg("--ro-bind").arg(sdir).arg("/graft-shims");
-                let envs = crate::store::Store::default_root().join("envs");
-                if envs.is_dir() {
-                    cmd.arg("--ro-bind").arg(envs).arg("/graft-envs");
+                    .arg(rootfs)
+                    .arg("/")
+                    .arg("--dev")
+                    .arg("/dev")
+                    .arg("--proc")
+                    .arg("/proc")
+                    .arg("--tmpfs")
+                    .arg("/tmp")
+                    .arg("--bind")
+                    .arg(&cwd)
+                    .arg("/work")
+                    .arg("--chdir")
+                    .arg("/work");
+
+                if Path::new("/etc/resolv.conf").exists() {
+                    cmd.arg("--ro-bind")
+                        .arg("/etc/resolv.conf")
+                        .arg("/etc/resolv.conf");
                 }
-                cmd.args(nix_store_bwrap_args(rootfs, shim_dir));
-            }
-            let mut path_parts: Vec<String> = Vec::new();
-            for (safe_dir, host_out) in mounted_inputs {
-                cmd.arg("--ro-bind")
-                    .arg(host_out)
-                    .arg(format!("/inputs/{}", safe_dir));
-                path_parts.push(format!("/inputs/{}/bin", safe_dir));
-            }
-            if shim_dir.is_some() {
-                path_parts.push("/graft-shims".to_string());
-            }
-            path_parts.extend([
-                "/usr/local/bin".to_string(),
-                "/usr/bin".to_string(),
-                "/bin".to_string(),
-            ]);
-            let path_val = path_parts.join(":");
-            cmd.arg("--clearenv")
-                .arg("--setenv")
-                .arg("PATH")
-                .arg(path_val)
-                .arg("--setenv")
-                .arg("HOME")
-                .arg("/tmp")
-                .arg("--setenv")
-                .arg("GRAFT_ENV")
-                .arg("1");
+                let mut path_parts: Vec<String> = Vec::new();
+                if let Some(scdir) = scripts_dir {
+                    let mount_target = if rootfs.join("graft-scripts").is_dir() {
+                        "/graft-scripts"
+                    } else {
+                        "/tmp/.graft-scripts"
+                    };
+                    cmd.arg("--ro-bind").arg(scdir).arg(mount_target);
+                    path_parts.push(mount_target.to_string());
+                }
+                if let Some(sdir) = shim_dir {
+                    cmd.arg("--ro-bind").arg(sdir).arg("/graft-shims");
+                    let envs = crate::store::Store::default_root().join("envs");
+                    if envs.is_dir() {
+                        cmd.arg("--ro-bind").arg(envs).arg("/graft-envs");
+                    }
+                    cmd.args(nix_store_bwrap_args(rootfs, shim_dir));
+                }
+                for (safe_dir, host_out) in mounted_inputs {
+                    cmd.arg("--ro-bind")
+                        .arg(host_out)
+                        .arg(format!("/inputs/{}", safe_dir));
+                    path_parts.push(format!("/inputs/{}/bin", safe_dir));
+                }
+                if shim_dir.is_some() {
+                    path_parts.push("/graft-shims".to_string());
+                }
+                path_parts.extend([
+                    "/usr/local/bin".to_string(),
+                    "/usr/bin".to_string(),
+                    "/bin".to_string(),
+                ]);
+                let path_val = path_parts.join(":");
+                cmd.arg("--clearenv")
+                    .arg("--setenv")
+                    .arg("PATH")
+                    .arg(path_val)
+                    .arg("--setenv")
+                    .arg("HOME")
+                    .arg("/tmp")
+                    .arg("--setenv")
+                    .arg("GRAFT_ENV")
+                    .arg("1")
+                    .arg("--setenv")
+                    .arg("GRAFT_MODE")
+                    .arg("pure");
 
-            if let Ok(term) = std::env::var("TERM") {
-                cmd.arg("--setenv").arg("TERM").arg(term);
-            }
-            if let Ok(ct) = std::env::var("COLORTERM") {
-                cmd.arg("--setenv").arg("COLORTERM").arg(ct);
-            }
-            for passthrough in ["TZ", "NO_COLOR"] {
-                if !extra_vars.contains_key(passthrough) {
-                    if let Ok(val) = std::env::var(passthrough) {
-                        cmd.arg("--setenv").arg(passthrough).arg(val);
+                if let Ok(term) = std::env::var("TERM") {
+                    cmd.arg("--setenv").arg("TERM").arg(term);
+                }
+                if let Ok(ct) = std::env::var("COLORTERM") {
+                    cmd.arg("--setenv").arg("COLORTERM").arg(ct);
+                }
+                for passthrough in ["TZ", "NO_COLOR"] {
+                    if !extra_vars.contains_key(passthrough) {
+                        if let Ok(val) = std::env::var(passthrough) {
+                            cmd.arg("--setenv").arg(passthrough).arg(val);
+                        }
                     }
                 }
-            }
-            if !extra_vars.contains_key("LANG") {
-                cmd.arg("--setenv").arg("LANG").arg("C.UTF-8");
-            }
-            if !extra_vars.contains_key("SSL_CERT_FILE")
-                && rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file()
-            {
-                cmd.arg("--setenv")
-                    .arg("SSL_CERT_FILE")
-                    .arg("/etc/ssl/certs/ca-certificates.crt");
-            }
-            for (k, v) in extra_vars {
-                cmd.arg("--setenv").arg(k).arg(v);
+                if !extra_vars.contains_key("LANG") {
+                    cmd.arg("--setenv").arg("LANG").arg("C.UTF-8");
+                }
+                if !extra_vars.contains_key("SSL_CERT_FILE")
+                    && rootfs.join("etc/ssl/certs/ca-certificates.crt").is_file()
+                {
+                    cmd.arg("--setenv")
+                        .arg("SSL_CERT_FILE")
+                        .arg("/etc/ssl/certs/ca-certificates.crt");
+                }
+                for (k, v) in extra_vars {
+                    cmd.arg("--setenv").arg(k).arg(v);
+                }
             }
 
             cmd.arg("--").arg(program).args(args);
@@ -876,7 +1529,19 @@ fn exec_in_rootfs_internal(
                 .map_err(|e| format!("failed spawning bwrap: {}", e))
         }
         IsolationBackend::UnshareChroot => {
-            let chroot_bin = if let Some(sdir) = shim_dir {
+            let chroot_bin = if let Some(scdir) = scripts_dir {
+                if !program.contains('/') && scdir.join(program).is_file() {
+                    format!("/graft-scripts/{}", program)
+                } else if let Some(sdir) = shim_dir {
+                    if !program.contains('/') && sdir.join(program).is_file() {
+                        format!("/graft-shims/{}", program)
+                    } else {
+                        resolve_chroot_program(rootfs, program)?
+                    }
+                } else {
+                    resolve_chroot_program(rootfs, program)?
+                }
+            } else if let Some(sdir) = shim_dir {
                 if !program.contains('/') && sdir.join(program).is_file() {
                     format!("/graft-shims/{}", program)
                 } else {
@@ -892,13 +1557,20 @@ fn exec_in_rootfs_internal(
                 extra_vars,
                 shim_dir,
                 None,
+                scripts_dir,
                 mounted_inputs,
                 &cwd,
             )
         }
-        IsolationBackend::DirectLoader => {
-            exec_via_direct_loader(rootfs, program, args, extra_vars, shim_dir, mounted_inputs)
-        }
+        IsolationBackend::DirectLoader => exec_via_direct_loader(
+            rootfs,
+            program,
+            args,
+            extra_vars,
+            shim_dir,
+            scripts_dir,
+            mounted_inputs,
+        ),
     }
 }
 
@@ -933,6 +1605,7 @@ fn exec_via_unshare(
     extra_vars: &BTreeMap<String, String>,
     shim_dir: Option<&Path>,
     output_dir: Option<&Path>,
+    scripts_dir: Option<&Path>,
     mounted_inputs: &[(String, PathBuf)],
     cwd: &Path,
 ) -> Result<ExitStatus, String> {
@@ -940,6 +1613,9 @@ fn exec_via_unshare(
     let mount_bin = find_host_binary("mount");
 
     let mut path_parts: Vec<String> = Vec::new();
+    if scripts_dir.is_some() {
+        path_parts.push("/graft-scripts".to_string());
+    }
     if output_dir.is_some() {
         path_parts.push("/graft-out/bin".to_string());
     }
@@ -977,6 +1653,16 @@ fn exec_via_unshare(
         unshare = sh_quote(&unshare_bin.display().to_string()),
         cwd = sh_quote(&cwd.display().to_string()),
     );
+
+    if let Some(scdir) = scripts_dir {
+        script.push_str(&format!(
+            "if [ -d \"$ROOT/graft-scripts\" ]; then\n\
+               \"$MOUNT\" --bind {src} \"$ROOT/graft-scripts\"\n\
+               \"$MOUNT\" -o remount,bind,ro \"$ROOT/graft-scripts\" 2>/dev/null || true\n\
+             fi\n",
+            src = sh_quote(&scdir.display().to_string())
+        ));
+    }
 
     if let Some(sdir) = shim_dir {
         script.push_str(&format!(
@@ -1121,13 +1807,56 @@ fn exec_via_direct_loader(
     args: &[String],
     extra_vars: &BTreeMap<String, String>,
     shim_dir: Option<&Path>,
+    scripts_dir: Option<&Path>,
     mounted_inputs: &[(String, PathBuf)],
 ) -> Result<ExitStatus, String> {
+    let lib_path = build_library_path(rootfs);
+    let loader = find_dynamic_loader(rootfs);
+    let loader_bin_dir = if let Some(ref ld) = loader {
+        ensure_direct_loader_shims(rootfs, ld, &lib_path).ok()
+    } else {
+        None
+    };
+
+    let mut path_dirs = Vec::new();
+    if let Some(scdir) = scripts_dir {
+        path_dirs.push(scdir.display().to_string());
+    }
+    for (_, host_out) in mounted_inputs {
+        let b = host_out.join("bin");
+        if b.is_dir() {
+            path_dirs.push(b.display().to_string());
+        }
+    }
+    if let Some(sdir) = shim_dir {
+        path_dirs.push(sdir.display().to_string());
+    }
+    if let Some(ref ldir) = loader_bin_dir {
+        path_dirs.push(ldir.display().to_string());
+    }
+    path_dirs.push(rootfs.join("usr/bin").display().to_string());
+    path_dirs.push(rootfs.join("bin").display().to_string());
+    let path_env = path_dirs.join(":");
+
+    // Allow invoking a materialized `shell.scripts` command directly by name
+    if let Some(scdir) = scripts_dir {
+        if !program.contains('/') && scdir.join(program).is_file() {
+            let mut c = Command::new(scdir.join(program));
+            c.args(args).env("PATH", &path_env).env("GRAFT_ENV", "1");
+            for (k, v) in extra_vars {
+                c.env(k, v);
+            }
+            return c
+                .status()
+                .map_err(|e| format!("failed executing script {}: {}", program, e));
+        }
+    }
+
     // Allow invoking an isolated shim directly by name if present in shim_dir
     if let Some(sdir) = shim_dir {
         if !program.contains('/') && sdir.join(program).is_file() {
             let mut c = Command::new(sdir.join(program));
-            c.args(args).env("GRAFT_ENV", "1");
+            c.args(args).env("PATH", &path_env).env("GRAFT_ENV", "1");
             for (k, v) in extra_vars {
                 c.env(k, v);
             }
@@ -1148,32 +1877,6 @@ fn exec_via_direct_loader(
     let bytes = fs::read(&bin_path).unwrap_or_default();
     let is_elf = bytes.len() >= 4 && &bytes[..4] == b"\x7fELF";
     let is_dynamic_elf = is_elf && elf_has_interp(&bytes);
-
-    let lib_path = build_library_path(rootfs);
-
-    let loader = find_dynamic_loader(rootfs);
-    let loader_bin_dir = if let Some(ref ld) = loader {
-        ensure_direct_loader_shims(rootfs, ld, &lib_path).ok()
-    } else {
-        None
-    };
-
-    let mut path_dirs = Vec::new();
-    for (_, host_out) in mounted_inputs {
-        let b = host_out.join("bin");
-        if b.is_dir() {
-            path_dirs.push(b.display().to_string());
-        }
-    }
-    if let Some(sdir) = shim_dir {
-        path_dirs.push(sdir.display().to_string());
-    }
-    if let Some(ref ldir) = loader_bin_dir {
-        path_dirs.push(ldir.display().to_string());
-    }
-    path_dirs.push(rootfs.join("usr/bin").display().to_string());
-    path_dirs.push(rootfs.join("bin").display().to_string());
-    let path_env = path_dirs.join(":");
 
     let mut cmd = if is_dynamic_elf {
         let ld = loader.ok_or_else(|| {
@@ -1470,6 +2173,111 @@ mod tests {
         assert!(jq_env.contains("SSL_CERT_FILE"), "{}", jq_env);
         assert!(!jq_env.contains("PYTHONHOME"), "{}", jq_env);
         assert!(!jq_env.contains("GIT_EXEC_PATH"), "{}", jq_env);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ergonomic_bwrap_args_preserve_real_home_cwd_scripts_and_etc_whitelist() {
+        let base = std::env::temp_dir().join(format!("graft-ergo-bwrap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let rootfs = base.join("rootfs");
+        let home = base.join("fakehome");
+        let proj = home.join("myproj");
+        let scripts = base.join("scripts");
+        fs::create_dir_all(rootfs.join("usr/bin")).unwrap();
+        fs::create_dir_all(rootfs.join("etc/ssl/certs")).unwrap();
+        fs::write(rootfs.join("etc/ssl/certs/ca-certificates.crt"), b"CA").unwrap();
+        fs::write(rootfs.join("etc/debian_version"), b"13.0\n").unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&scripts).unwrap();
+
+        let mut vars = BTreeMap::new();
+        vars.insert("RUST_BACKTRACE".into(), "1".into());
+        let args = build_ergonomic_bwrap_args(
+            &rootfs,
+            &proj,
+            Some(&home),
+            None,
+            &vars,
+            None,
+            Some(&scripts),
+            &[],
+            None,
+        );
+        let strs: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        // Must bind real $HOME and chdir to real $PWD (not `/work` or `HOME=/tmp`)
+        assert!(strs.windows(3).any(|w| w[0] == "--bind"
+            && w[1] == home.display().to_string()
+            && w[2] == home.display().to_string()));
+        assert!(strs
+            .windows(2)
+            .any(|w| w[0] == "--chdir" && w[1] == proj.display().to_string()));
+        assert!(!strs.iter().any(|s| s == "/work"));
+        assert!(strs
+            .windows(3)
+            .any(|w| w[0] == "--setenv" && w[1] == "HOME" && w[2] == home.display().to_string()));
+        assert!(strs
+            .windows(3)
+            .any(|w| w[0] == "--setenv" && w[1] == "GRAFT_MODE" && w[2] == "ergonomic"));
+
+        // Must mount /graft-scripts and prepend it to PATH
+        assert!(strs.windows(3).any(|w| w[0] == "--ro-bind"
+            && w[1] == scripts.display().to_string()
+            && w[2] == "/graft-scripts"));
+        let path_val = strs
+            .windows(3)
+            .find(|w| w[0] == "--setenv" && w[1] == "PATH")
+            .map(|w| w[2].as_str())
+            .unwrap();
+        assert!(path_val.starts_with("/graft-scripts:"), "{}", path_val);
+
+        // Must never wholesale bind host `/etc`
+        assert!(!strs
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == "/etc" && w[2] == "/etc"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shell_scripts_materializer_and_pkg_config_discovery() {
+        let simple = render_shell_script_wrapper("cargo test --workspace");
+        assert!(simple.contains("exec cargo test --workspace \"$@\""));
+        let compound = render_shell_script_wrapper("cargo fmt --check && cargo clippy");
+        assert!(!compound.contains("exec "));
+        assert!(compound.contains("set -e\ncargo fmt --check && cargo clippy"));
+
+        let base = std::env::temp_dir().join(format!("graft-scripts-pc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut scripts = BTreeMap::new();
+        scripts.insert(
+            "hello".into(),
+            ShellScript {
+                exec: "echo hi".into(),
+                desc: Some("greet".into()),
+            },
+        );
+        let dir1 = materialize_shell_scripts(&base, &scripts).unwrap().unwrap();
+        let dir2 = materialize_shell_scripts(&base, &scripts).unwrap().unwrap();
+        assert_eq!(dir1, dir2);
+        assert!(dir1.join("hello").is_file());
+
+        let rootfs = base.join("rootfs");
+        fs::create_dir_all(rootfs.join("usr/lib/x86_64-linux-gnu/pkgconfig")).unwrap();
+        fs::write(
+            rootfs.join("usr/lib/x86_64-linux-gnu/pkgconfig/openssl.pc"),
+            b"Name: OpenSSL\n",
+        )
+        .unwrap();
+        fs::create_dir_all(rootfs.join("usr/share/pkgconfig")).unwrap(); // empty, should be skipped
+        let pcs = collect_pkg_config_dirs(&rootfs);
+        assert_eq!(pcs.len(), 1);
+        assert!(pcs[0].ends_with("usr/lib/x86_64-linux-gnu/pkgconfig"));
 
         let _ = fs::remove_dir_all(&base);
     }
