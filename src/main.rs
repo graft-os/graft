@@ -1196,4 +1196,72 @@ let dev = shell {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn test_default_lock_path_uses_recipe_dir() {
+        use crate::commands::default_lock_path;
+        use std::path::Path;
+
+        assert_eq!(
+            default_lock_path(Path::new("graft.graft")),
+            PathBuf::from("graft.lock")
+        );
+        assert_eq!(
+            default_lock_path(Path::new("./graft.graft")),
+            PathBuf::from("./graft.lock")
+        );
+        assert_eq!(
+            default_lock_path(Path::new("examples/x.graft")),
+            PathBuf::from("examples/graft.lock")
+        );
+        assert_eq!(
+            default_lock_path(Path::new("/tmp/proj/sub/recipe.graft")),
+            PathBuf::from("/tmp/proj/sub/graft.lock")
+        );
+    }
+
+    #[test]
+    fn test_shell_inputs_and_build_interpolation() {
+        let src = r#"
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
+
+let lib = build {
+  name = "llvm-shared",
+  toolchain = compose debian.{ bash, coreutils },
+  run = cmd "mkdir -p \"$OUT/lib\"",
+}
+
+let dev = shell {
+  env = compose debian.{ bash, coreutils },
+  inputs = [lib],
+  vars = {
+    JIHOO_LLVM = "${lib}/lib/libLLVM.so.23.1",
+  },
+}
+"#;
+        let (_, out) = lang::check_and_eval(src).unwrap();
+        let Value::Shell(sh) = out.bindings.get("dev").unwrap() else {
+            panic!("expected Shell");
+        };
+        assert_eq!(sh.inputs.len(), 1);
+        assert_eq!(sh.inputs[0].name, "llvm-shared");
+        assert_eq!(
+            sh.vars["JIHOO_LLVM"],
+            "/inputs/llvm-shared/lib/libLLVM.so.23.1"
+        );
+
+        let rewritten = runtime::rewrite_input_path_str(
+            &sh.vars["JIHOO_LLVM"],
+            &[("llvm-shared".to_string(), PathBuf::from("/store/out"))],
+        );
+        assert_eq!(rewritten, "/store/out/lib/libLLVM.so.23.1");
+
+        // Type error if `shell.inputs` contains a non-Build
+        let bad_inputs = r#"
+let dev = shell {
+  inputs = ["not-a-build"],
+}
+"#;
+        assert!(lang::check_only(bad_inputs).is_err());
+    }
 }

@@ -195,6 +195,8 @@ cargo run -- run examples/cross_distro.graft -- sh -c 'echo "{\"v\":\"cross-dist
 cargo run -- build examples/custom_build.graft -o result
 cargo run -- build examples/build_dag.graft
 cargo run -- run examples/build_dag.graft
+cargo run -- build examples/llvm_shared.graft           # link libLLVM.so.23.1 from LLVM's official static tarball
+eval "$(cargo run -q -- env examples/llvm_shared.graft)" # expose JIHOO_LLVM, JIHOO_CC, JIHOO_LD on host
 
 # 9. Scaffold, inspect closures (`--why`, `--json`), search, install, upgrade, diff & prune
 cargo run -- doctor --json
@@ -227,9 +229,9 @@ cargo run -- audit                               # ./graft.lock (or resolve ./gr
 cargo run -- audit 'debian#openssl,curl' --min-severity high
 cargo run -- audit graft.lock --fixable --json   # CI: exits 1 on fixable >= --fail-on (high)
 
-# 10. Lock, CI-check & replay offline (supports full Build DAGs too!)
-cargo run -- lock examples/devshell.graft -o graft.lock
-cargo run -- lock examples/devshell.graft --check -o graft.lock
+# 10. Lock, CI-check & replay offline (defaults to `graft.lock` next to the `.graft` file; supports full Build DAGs too!)
+cargo run -- lock examples/devshell.graft
+cargo run -- lock examples/devshell.graft --check
 GRAFT_OFFLINE=1 cargo run -- run examples/devshell.graft --locked -- jq --version
 
 # 11. Inspect CAS deduplication stats, verify integrity & clean cached indices

@@ -406,6 +406,42 @@ pub fn rewrite_graft_pkg_vars(vars: &mut BTreeMap<String, String>, rootfs: &Path
     }
 }
 
+/// Rewrites sandbox `/inputs/<name>` prefixes to the host build output directories for `graft env`
+/// and `DirectLoader` execution.
+pub fn rewrite_input_path_str(value: &str, mounted_inputs: &[(String, PathBuf)]) -> String {
+    if mounted_inputs.is_empty() || !value.contains("/inputs/") {
+        return value.to_string();
+    }
+    let mut ordered: Vec<(&str, &Path)> = mounted_inputs
+        .iter()
+        .map(|(dir, path)| (dir.as_str(), path.as_path()))
+        .collect();
+    ordered.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+    let mut out = value.to_string();
+    for (dir, host_path) in ordered {
+        let needle = format!("/inputs/{}", dir);
+        if out.contains(&needle) {
+            out = out.replace(&needle, &host_path.display().to_string());
+        }
+    }
+    out
+}
+
+/// Rewrites `/inputs/<name>` prefixes across an entire environment variable map.
+pub fn rewrite_input_vars(
+    vars: &mut BTreeMap<String, String>,
+    mounted_inputs: &[(String, PathBuf)],
+) {
+    if mounted_inputs.is_empty() {
+        return;
+    }
+    for val in vars.values_mut() {
+        if val.contains("/inputs/") {
+            *val = rewrite_input_path_str(val, mounted_inputs);
+        }
+    }
+}
+
 /// Discovers existing `pkgconfig` directories inside a materialized FHS rootfs so
 /// host-overlay `graft env` automatically wires `PKG_CONFIG_PATH` for `-dev` libraries.
 pub fn collect_pkg_config_dirs(rootfs: &Path) -> Vec<PathBuf> {
@@ -2126,10 +2162,11 @@ fn exec_via_direct_loader(
 ) -> Result<ExitStatus, String> {
     let mut rewritten_vars = extra_vars.clone();
     rewrite_graft_pkg_vars(&mut rewritten_vars, rootfs);
+    rewrite_input_vars(&mut rewritten_vars, mounted_inputs);
     let extra_vars = &rewritten_vars;
     let rewritten_args: Vec<String> = args
         .iter()
-        .map(|a| rewrite_graft_pkg_path_str(a, rootfs))
+        .map(|a| rewrite_input_path_str(&rewrite_graft_pkg_path_str(a, rootfs), mounted_inputs))
         .collect();
     let args = rewritten_args.as_slice();
 

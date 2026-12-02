@@ -134,10 +134,12 @@ Other: `assert(cond, "message")` fails evaluation with the message when `cond` i
 Package-level builtins: `compose`, `isolate`, `sandbox`, `shell`, `build`, `pkgbuild`, `archive`, `github`, `home` (graft) and
 `system` (GraftOS). See the [README](../README.md) and the `examples/` directory for their fields.
 
-`shell { env?, tools?, vars?, hook?, scripts? }` declares a development shell with optional
-built-in project tasks (`scripts`). Each script may be a string, `cmd "..."`, or a record
-`{ exec, desc? }`, and becomes an executable on `$PATH` inside `graft develop`, via
-`eval "$(graft env)"`, and via `graft task`:
+`shell { env?, tools?, inputs?, vars?, hook?, scripts? }` declares a development shell with
+optional build dependencies (`inputs = [my_build]`, mounted read-only at `/inputs/<name>`, exposed
+via `$INPUT_<NAME>` and `"${my_build}/..."` interpolation — rewritten to host CAS output paths in
+`graft env` and the direct-loader fallback) and built-in project tasks (`scripts`). Each script may
+be a string, `cmd "..."`, or a record `{ exec, desc? }`, and becomes an executable on `$PATH` inside
+`graft develop`, via `eval "$(graft env)"`, and via `graft task`:
 
 ```ml
 import debian from registry.debian { release = "trixie", arch = "x86_64" }
@@ -258,6 +260,11 @@ Fields:
   library search paths. Interpolating `"${llvm}/lib/libLLVM.so.23.1"` in a `String` or `cmd` expands
   to the archive's mount prefix (`/graft/pkg/<name>-<sha12>/lib/libLLVM.so.23.1` inside sandboxes,
   automatically rewritten to the host CAS rootfs path in `graft env` and the direct-loader fallback).
+- **Examples:** [`examples/github_release.graft`](../examples/github_release.graft) composes LLVM
+  23.1.3's official GitHub Release tarball with Debian Trixie;
+  [`examples/llvm_shared.graft`](../examples/llvm_shared.graft) builds a shared `libLLVM.so.23.1`
+  (plus `libLLVM-23.so` and `libLLVM.so` symlinks) from that tarball's static PIC archives and
+  exposes it to a dev shell via `shell.inputs` and `${llvm_shared}` interpolation.
 
 ## Generating configuration from data
 
@@ -326,6 +333,9 @@ closures only reference `/nix/store`, so they are normally used through `isolate
 - `graft eval --hashes` — canonical AST hashes that ignore comments, layout and local
   variable names.
 - `graft repl` — `:t expr`, `:env`, `:load file`, `:reset`, `:q`.
+- `graft lock [file.graft] [-o path] [--check]` — resolve and write `graft.lock` in the recipe's
+  directory by default (`-o` overrides); `develop`, `env`, `task`, `run`, `build`, `install`,
+  `home switch`, and `audit` all look for `graft.lock` next to the recipe.
 - `graft audit [graft.lock | file.graft | debian#openssl]` — known vulnerabilities of every
   package (Debian/Ubuntu/Alpine via OSV by source package, Arch/CachyOS via the Arch security
   tracker; Nix is reported as not audited). Exits 1 when a *fixable* finding reaches

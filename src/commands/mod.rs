@@ -30,6 +30,14 @@ pub fn read_source(file: &Path) -> Result<String, String> {
     fs::read_to_string(file).map_err(|e| format!("failed reading {}: {}", file.display(), e))
 }
 
+/// Default lockfile path for a `.graft` recipe: `graft.lock` in the recipe's directory.
+pub fn default_lock_path(recipe: &Path) -> PathBuf {
+    match recipe.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join("graft.lock"),
+        _ => PathBuf::from("graft.lock"),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetMode {
     Develop,

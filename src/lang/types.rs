@@ -755,6 +755,7 @@ impl TypeChecker {
                                 | Type::Bool
                                 | Type::Path
                                 | Type::Pkg(_)
+                                | Type::Build
                                 | Type::Any
                         ) {
                             return Err(Diagnostic::new(
@@ -2270,6 +2271,18 @@ impl TypeChecker {
                     return Err(Diagnostic::new(
                         DiagnosticKind::TypeError,
                         format!("shell.tools must be List<App>, found {}", other),
+                        args[0].span,
+                    ));
+                }
+            }
+        }
+        if let Some(inputs_ty) = fields.get("inputs") {
+            match inputs_ty {
+                Type::List(inner) if matches!(**inner, Type::Build | Type::Any) => {}
+                other => {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!("shell.inputs must be List<Build>, found {}", other),
                         args[0].span,
                     ));
                 }
