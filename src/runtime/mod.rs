@@ -1693,11 +1693,7 @@ fn exec_in_rootfs_internal(
                 }
                 let mut path_parts: Vec<String> = Vec::new();
                 if let Some(scdir) = scripts_dir {
-                    let mount_target = if rootfs.join("graft-scripts").is_dir() {
-                        "/graft-scripts"
-                    } else {
-                        "/tmp/.graft-scripts"
-                    };
+                    let mount_target = scripts_mount_target(rootfs);
                     cmd.arg("--ro-bind").arg(scdir).arg(mount_target);
                     path_parts.push(mount_target.to_string());
                 }
@@ -1783,27 +1779,7 @@ fn exec_in_rootfs_internal(
                     "  [note] unshare+chroot backend runs in isolated /work mode (install `bwrap` for ergonomic $HOME/$PWD mode)"
                 );
             }
-            let chroot_bin = if let Some(scdir) = scripts_dir {
-                if !program.contains('/') && scdir.join(program).is_file() {
-                    format!("/graft-scripts/{}", program)
-                } else if let Some(sdir) = shim_dir {
-                    if !program.contains('/') && sdir.join(program).is_file() {
-                        format!("/graft-shims/{}", program)
-                    } else {
-                        resolve_chroot_program(rootfs, program)?
-                    }
-                } else {
-                    resolve_chroot_program(rootfs, program)?
-                }
-            } else if let Some(sdir) = shim_dir {
-                if !program.contains('/') && sdir.join(program).is_file() {
-                    format!("/graft-shims/{}", program)
-                } else {
-                    resolve_chroot_program(rootfs, program)?
-                }
-            } else {
-                resolve_chroot_program(rootfs, program)?
-            };
+            let chroot_bin = resolve_unshare_program(rootfs, program, scripts_dir, shim_dir)?;
             exec_via_unshare(
                 rootfs,
                 &chroot_bin,
@@ -1833,6 +1809,63 @@ fn exec_in_rootfs_internal(
             )
         }
     }
+}
+
+/// Mount point for `shell.scripts` inside a read-only rootfs (`unshare` or `--pure` `bwrap`).
+/// Uses `/graft-scripts` when the rootfs has that mount point, falling back to `/tmp/.graft-scripts`
+/// inside the writable `/tmp` tmpfs for older cached rootfses.
+pub fn scripts_mount_target(rootfs: &Path) -> &'static str {
+    if rootfs.join("graft-scripts").is_dir() {
+        "/graft-scripts"
+    } else {
+        "/tmp/.graft-scripts"
+    }
+}
+
+fn resolve_program_in_host_dir(
+    dir: &Path,
+    program: &str,
+    virtual_prefixes: &[&str],
+) -> Option<(String, PathBuf)> {
+    let name = if !program.contains('/') {
+        Some(program)
+    } else if let Ok(rel) = Path::new(program).strip_prefix(dir) {
+        let s = rel.to_str()?;
+        (!s.is_empty() && !s.contains('/')).then_some(s)
+    } else {
+        virtual_prefixes.iter().find_map(|pref| {
+            let rest = program.strip_prefix(pref)?;
+            (!rest.is_empty() && !rest.contains('/')).then_some(rest)
+        })
+    }?;
+    if name == "." || name == ".." {
+        return None;
+    }
+    let cand = dir.join(name);
+    cand.is_file().then(|| (name.to_string(), cand))
+}
+
+fn resolve_unshare_program(
+    rootfs: &Path,
+    program: &str,
+    scripts_dir: Option<&Path>,
+    shim_dir: Option<&Path>,
+) -> Result<String, String> {
+    if let Some(scdir) = scripts_dir {
+        if let Some((name, _)) = resolve_program_in_host_dir(
+            scdir,
+            program,
+            &["/graft-scripts/", "/tmp/.graft-scripts/"],
+        ) {
+            return Ok(format!("{}/{}", scripts_mount_target(rootfs), name));
+        }
+    }
+    if let Some(sdir) = shim_dir {
+        if let Some((name, _)) = resolve_program_in_host_dir(sdir, program, &["/graft-shims/"]) {
+            return Ok(format!("/graft-shims/{}", name));
+        }
+    }
+    resolve_chroot_program(rootfs, program)
 }
 
 fn resolve_chroot_program(rootfs: &Path, program: &str) -> Result<String, String> {
@@ -1874,8 +1907,9 @@ fn exec_via_unshare(
     let mount_bin = find_host_binary("mount");
 
     let mut path_parts: Vec<String> = Vec::new();
-    if scripts_dir.is_some() {
-        path_parts.push("/graft-scripts".to_string());
+    let scripts_target = scripts_dir.map(|_| scripts_mount_target(rootfs));
+    if let Some(target) = scripts_target {
+        path_parts.push(target.to_string());
     }
     if output_dir.is_some() {
         path_parts.push("/graft-out/bin".to_string());
@@ -1916,13 +1950,22 @@ fn exec_via_unshare(
     );
 
     if let Some(scdir) = scripts_dir {
-        script.push_str(&format!(
-            "if [ -d \"$ROOT/graft-scripts\" ]; then\n\
-               \"$MOUNT\" --bind {src} \"$ROOT/graft-scripts\"\n\
-               \"$MOUNT\" -o remount,bind,ro \"$ROOT/graft-scripts\" 2>/dev/null || true\n\
-             fi\n",
-            src = sh_quote(&scdir.display().to_string())
-        ));
+        let target = scripts_target.unwrap_or("/graft-scripts");
+        if target == "/graft-scripts" {
+            script.push_str(&format!(
+                "\"$MOUNT\" --bind {src} \"$ROOT/graft-scripts\"\n\
+                 \"$MOUNT\" -o remount,bind,ro \"$ROOT/graft-scripts\" 2>/dev/null || true\n",
+                src = sh_quote(&scdir.display().to_string())
+            ));
+        } else {
+            script.push_str(&format!(
+                "mkdir -p \"$ROOT{dst}\"\n\
+                 \"$MOUNT\" --bind {src} \"$ROOT{dst}\"\n\
+                 \"$MOUNT\" -o remount,bind,ro \"$ROOT{dst}\" 2>/dev/null || true\n",
+                src = sh_quote(&scdir.display().to_string()),
+                dst = target,
+            ));
+        }
     }
 
     if let Some(sdir) = shim_dir {
@@ -2032,33 +2075,36 @@ fn spawn_script_via_direct_loader(
 ) -> Command {
     if let Some((interp, interp_arg)) = parse_shebang(bytes) {
         if let Some(interp_bin) = resolve_bin_in_rootfs(rootfs, &interp) {
-            let ibytes = fs::read(&interp_bin).unwrap_or_default();
-            let is_dyn = ibytes.len() >= 4 && &ibytes[..4] == b"\x7fELF" && elf_has_interp(&ibytes);
-            let interp_name = Path::new(&interp)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("sh");
-            if is_dyn {
-                if let Some(ld) = loader {
-                    let mut c = Command::new(ld);
-                    c.arg("--argv0")
-                        .arg(interp_name)
-                        .arg("--library-path")
-                        .arg(lib_path)
-                        .arg(&interp_bin);
+            if interp_bin != script_path {
+                let ibytes = fs::read(&interp_bin).unwrap_or_default();
+                let is_dyn =
+                    ibytes.len() >= 4 && &ibytes[..4] == b"\x7fELF" && elf_has_interp(&ibytes);
+                let interp_name = Path::new(&interp)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("sh");
+                if is_dyn {
+                    if let Some(ld) = loader {
+                        let mut c = Command::new(ld);
+                        c.arg("--argv0")
+                            .arg(interp_name)
+                            .arg("--library-path")
+                            .arg(lib_path)
+                            .arg(&interp_bin);
+                        if let Some(a) = interp_arg {
+                            c.arg(a);
+                        }
+                        c.arg(script_path).args(args);
+                        return c;
+                    }
+                } else {
+                    let mut c = Command::new(&interp_bin);
                     if let Some(a) = interp_arg {
                         c.arg(a);
                     }
                     c.arg(script_path).args(args);
                     return c;
                 }
-            } else {
-                let mut c = Command::new(&interp_bin);
-                if let Some(a) = interp_arg {
-                    c.arg(a);
-                }
-                c.arg(script_path).args(args);
-                return c;
             }
         }
     }
@@ -2115,10 +2161,14 @@ fn exec_via_direct_loader(
     path_dirs.push(rootfs.join("bin").display().to_string());
     let path_env = path_dirs.join(":");
 
-    // Allow invoking a materialized `shell.scripts` command directly by name
+    // Allow invoking a materialized `shell.scripts` command by bare name, host path, or virtual path
     if let Some(scdir) = scripts_dir {
-        if !program.contains('/') && scdir.join(program).is_file() {
-            let mut c = Command::new(scdir.join(program));
+        if let Some((_, script_path)) = resolve_program_in_host_dir(
+            scdir,
+            program,
+            &["/graft-scripts/", "/tmp/.graft-scripts/"],
+        ) {
+            let mut c = Command::new(script_path);
             c.args(args).env("PATH", &path_env).env("GRAFT_ENV", "1");
             for (k, v) in extra_vars {
                 c.env(k, v);
@@ -2129,10 +2179,11 @@ fn exec_via_direct_loader(
         }
     }
 
-    // Allow invoking an isolated shim directly by name if present in shim_dir
+    // Allow invoking an isolated shim by bare name, host path, or virtual path if present in shim_dir
     if let Some(sdir) = shim_dir {
-        if !program.contains('/') && sdir.join(program).is_file() {
-            let mut c = Command::new(sdir.join(program));
+        if let Some((_, shim_path)) = resolve_program_in_host_dir(sdir, program, &["/graft-shims/"])
+        {
+            let mut c = Command::new(shim_path);
             c.args(args).env("PATH", &path_env).env("GRAFT_ENV", "1");
             for (k, v) in extra_vars {
                 c.env(k, v);
@@ -2722,6 +2773,124 @@ mod tests {
         assert!(strs
             .windows(2)
             .any(|w| w[0] == "--tmpfs" && w[1] == "/nix/store"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_script_and_shim_programs_handles_names_virtual_and_host_paths() {
+        let base =
+            std::env::temp_dir().join(format!("graft-resolve-scripts-{}", next_runtime_tmp_tag()));
+        let _ = fs::remove_dir_all(&base);
+        let rootfs = base.join("rootfs");
+        let scripts_dir = base.join("scripts");
+        let shim_dir = base.join("shims");
+        fs::create_dir_all(rootfs.join("graft-scripts")).unwrap();
+        fs::create_dir_all(rootfs.join("usr/bin")).unwrap();
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::create_dir_all(&shim_dir).unwrap();
+        fs::write(scripts_dir.join("clang-version"), b"#!/bin/sh\necho ok\n").unwrap();
+        fs::write(shim_dir.join("jq"), b"#!/bin/sh\necho jq\n").unwrap();
+        fs::write(rootfs.join("usr/bin/echo"), b"#!/bin/sh\n").unwrap();
+
+        // Bare name, virtual mount path, and host path all resolve against scripts_dir / shim_dir.
+        assert_eq!(
+            resolve_unshare_program(
+                &rootfs,
+                "clang-version",
+                Some(&scripts_dir),
+                Some(&shim_dir)
+            )
+            .unwrap(),
+            "/graft-scripts/clang-version"
+        );
+        assert_eq!(
+            resolve_unshare_program(
+                &rootfs,
+                "/graft-scripts/clang-version",
+                Some(&scripts_dir),
+                Some(&shim_dir)
+            )
+            .unwrap(),
+            "/graft-scripts/clang-version"
+        );
+        assert_eq!(
+            resolve_unshare_program(
+                &rootfs,
+                &scripts_dir.join("clang-version").display().to_string(),
+                Some(&scripts_dir),
+                Some(&shim_dir)
+            )
+            .unwrap(),
+            "/graft-scripts/clang-version"
+        );
+        assert_eq!(
+            resolve_unshare_program(
+                &rootfs,
+                "/graft-shims/jq",
+                Some(&scripts_dir),
+                Some(&shim_dir)
+            )
+            .unwrap(),
+            "/graft-shims/jq"
+        );
+
+        // Older rootfs without `/graft-scripts` mount point falls back to `/tmp/.graft-scripts`.
+        let legacy_rootfs = base.join("legacy-rootfs");
+        fs::create_dir_all(legacy_rootfs.join("usr/bin")).unwrap();
+        assert_eq!(
+            resolve_unshare_program(
+                &legacy_rootfs,
+                "/tmp/.graft-scripts/clang-version",
+                Some(&scripts_dir),
+                None
+            )
+            .unwrap(),
+            "/tmp/.graft-scripts/clang-version"
+        );
+        assert_eq!(
+            resolve_unshare_program(
+                &legacy_rootfs,
+                "/graft-scripts/clang-version",
+                Some(&scripts_dir),
+                None
+            )
+            .unwrap(),
+            "/tmp/.graft-scripts/clang-version"
+        );
+
+        // Host-dir resolution for DirectLoader accepts bare name, exact host path, and virtual path,
+        // while rejecting traversal and nonexistent entries.
+        let host_script = scripts_dir.join("clang-version");
+        assert_eq!(
+            resolve_program_in_host_dir(
+                &scripts_dir,
+                &host_script.display().to_string(),
+                &["/graft-scripts/", "/tmp/.graft-scripts/"]
+            ),
+            Some(("clang-version".to_string(), host_script.clone()))
+        );
+        assert_eq!(
+            resolve_program_in_host_dir(
+                &scripts_dir,
+                "/graft-scripts/clang-version",
+                &["/graft-scripts/", "/tmp/.graft-scripts/"]
+            ),
+            Some(("clang-version".to_string(), host_script))
+        );
+        assert!(resolve_program_in_host_dir(
+            &scripts_dir,
+            "/graft-scripts/../shims/jq",
+            &["/graft-scripts/"]
+        )
+        .is_none());
+        assert!(resolve_unshare_program(
+            &rootfs,
+            "/graft-scripts/does-not-exist",
+            Some(&scripts_dir),
+            None
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

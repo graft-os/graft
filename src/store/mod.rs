@@ -2622,6 +2622,7 @@ fn ensure_fhs_compat_symlinks(rootfs: &Path) {
             ("bin/dash", "/bin/dash"),
             ("usr/bin/busybox", "/usr/bin/busybox"),
             ("bin/busybox", "/bin/busybox"),
+            ("usr/bin/sh", "/usr/bin/sh"),
         ] {
             if rootfs.join(check_rel).symlink_metadata().is_ok() {
                 let _ = symlink(target, &bin_sh);

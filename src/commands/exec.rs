@@ -1192,10 +1192,17 @@ pub fn run_task(
         refresh,
         true,
     )?;
-    let scripts_dir = runtime::materialize_shell_scripts(&store.root, &sh.scripts)?
-        .ok_or("scripts directory was not materialized")?;
     let (primary_rootfs, shim_dir) =
         materialize_env_and_shims_opts(&lockfile, &store, active_backend, true)?;
+
+    let mut scripts = sh.scripts.clone();
+    if active_backend == IsolationBackend::DirectLoader {
+        for sc in scripts.values_mut() {
+            sc.exec = runtime::rewrite_graft_pkg_path_str(&sc.exec, &primary_rootfs);
+        }
+    }
+    let scripts_dir = runtime::materialize_shell_scripts(&store.root, &scripts)?
+        .ok_or("scripts directory was not materialized")?;
 
     let mut vars = sh.vars.clone();
     vars.entry("GRAFT_DEV_SHELL".to_string())
@@ -1205,11 +1212,13 @@ pub fn run_task(
     // `shell.hook` modifying `PATH` or a system utility like `/usr/bin/test` can never shadow it.
     let task_program = match active_backend {
         IsolationBackend::DirectLoader => scripts_dir.join(name).display().to_string(),
-        IsolationBackend::Bubblewrap if pure && !primary_rootfs.join("graft-scripts").is_dir() => {
-            format!("/tmp/.graft-scripts/{}", name)
-        }
+        IsolationBackend::Bubblewrap if !pure => format!("/graft-scripts/{}", name),
         IsolationBackend::Bubblewrap | IsolationBackend::UnshareChroot => {
-            format!("/graft-scripts/{}", name)
+            format!(
+                "{}/{}",
+                runtime::scripts_mount_target(&primary_rootfs),
+                name
+            )
         }
     };
 
@@ -1626,7 +1635,7 @@ pub fn resolve_run_binary(
     let mut candidate_bins = Vec::new();
     for lp in &locked_env.packages {
         if lp.name == root_name || locked_env.roots.contains(&lp.name) {
-            for b in store.list_package_bins(&lp.sha256) {
+            for b in store.list_package_bins_for(&lp.sha256, lp.strip) {
                 if !candidate_bins.contains(&b) {
                     candidate_bins.push(b);
                 }

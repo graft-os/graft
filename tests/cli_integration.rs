@@ -2910,6 +2910,475 @@ fn which(bin: &str) -> Option<PathBuf> {
     })
 }
 
+fn unshare_backend_available() -> bool {
+    let (Some(unshare), Some(_mount)) = (which("unshare"), which("mount")) else {
+        return false;
+    };
+    Command::new(unshare)
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            "/bin/sh",
+            "-c",
+            "true",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn bwrap_backend_available() -> bool {
+    let Some(bwrap) = which("bwrap") else {
+        return false;
+    };
+    Command::new(bwrap)
+        .args(["--ro-bind", "/", "/", "--", "/bin/sh", "-c", "true"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Builds a self-contained mock `.apk` containing host `/bin/sh` and its `ldd` shared libraries
+/// so `unshare`/`bwrap` chroot tests can execute `#!/bin/sh` scripts offline on any Linux host.
+fn build_host_sh_mock_apk() -> Option<Vec<u8>> {
+    let sh_bytes = fs::read("/bin/sh").ok()?;
+    let mut entries: Vec<(String, u32, Vec<u8>)> = vec![("bin/sh".to_string(), 0o755, sh_bytes)];
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    seen.insert("bin/sh".to_string());
+
+    // Collect shared library dependencies of `/bin/sh` if it is dynamically linked.
+    if let Some(ldd) = which("ldd") {
+        if let Ok(out) = Command::new(ldd).arg("/bin/sh").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let path_tok = if let Some((_, rhs)) = line.split_once("=>") {
+                    rhs.split_whitespace().next()
+                } else {
+                    line.split_whitespace().next()
+                };
+                let Some(p) = path_tok.filter(|t| t.starts_with('/')) else {
+                    continue;
+                };
+                let rel = p.trim_start_matches('/').to_string();
+                if rel.is_empty() || !seen.insert(rel.clone()) {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(p) else {
+                    return None;
+                };
+                entries.push((rel, 0o755, bytes));
+            }
+        }
+    }
+
+    let refs: Vec<(&str, u32, &[u8])> = entries
+        .iter()
+        .map(|(p, m, b)| (p.as_str(), *m, b.as_slice()))
+        .collect();
+    Some(make_targz(&refs))
+}
+
+#[test]
+fn cli_archive_shell_scripts_task_develop_and_env_across_backends() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = temp_dir("archive-shell-scripts");
+    let store = tmp.join("store");
+    let dist = tmp.join("dist");
+    let proj = tmp.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    // Build a local `.tar.zst` archive fixture (with `strip = 1`).
+    let mut tar_bytes = Vec::new();
+    {
+        let mut b = tar::Builder::new(&mut tar_bytes);
+        let add = |b: &mut tar::Builder<&mut Vec<u8>>, path: &str, data: &[u8], mode: u32| {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(mode);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, path, data).unwrap();
+        };
+        add(
+            &mut b,
+            "LLVM-23.1.3-Linux-X64/bin/fake-clang",
+            b"#!/bin/sh\necho \"fake-clang-23 $*\"\nread -r line < \"$JIHOO_LLVM\"\necho \"$line\"\n",
+            0o755,
+        );
+        add(
+            &mut b,
+            "LLVM-23.1.3-Linux-X64/lib/libLLVM.so.23.1",
+            b"FAKE-LLVM-SO-23.1\n",
+            0o644,
+        );
+        b.finish().unwrap();
+    }
+    let zst_bytes = wrap_zstd_raw_frame(&tar_bytes);
+    let actual_sha = hex::encode(Sha256::digest(&zst_bytes));
+
+    let rel_dir = dist.join("llvm/llvm-project/releases/download/llvmorg-23.1.3");
+    fs::create_dir_all(&rel_dir).unwrap();
+    let arch = std::env::consts::ARCH;
+    let asset_name = if arch == "aarch64" {
+        "LLVM-23.1.3-Linux-ARM64.tar.zst"
+    } else {
+        "LLVM-23.1.3-Linux-X64.tar.zst"
+    };
+    let archive_file = rel_dir.join(asset_name);
+    fs::write(&archive_file, &zst_bytes).unwrap();
+
+    // 1. Standalone archive shell WITHOUT `hook` (mirrors `examples/github_release.graft`):
+    //    test `graft task` (`loader` & `--host`), `graft develop`, and `graft env` offline.
+    let standalone_proj = proj.join("standalone");
+    fs::create_dir_all(&standalone_proj).unwrap();
+    let standalone_recipe = standalone_proj.join("graft.graft");
+    fs::write(
+        &standalone_recipe,
+        format!(
+            r#"
+let llvm = github {{
+  name = "llvm",
+  repo = "llvm/llvm-project",
+  tag = "llvmorg-23.1.3",
+  base_url = "file://{dist}",
+  asset = {{
+    x86_64 = "LLVM-23.1.3-Linux-X64.tar.zst",
+    aarch64 = "LLVM-23.1.3-Linux-ARM64.tar.zst",
+  }},
+  sha256 = {{
+    x86_64 = "{sha}",
+    aarch64 = "{sha}",
+  }},
+  strip = 1,
+}}
+
+let default = shell {{
+  env = compose [llvm],
+  vars = {{
+    JIHOO_LLVM = "${{llvm}}/lib/libLLVM.so.23.1",
+  }},
+  scripts = {{
+    clang-version = {{
+      exec = "fake-clang --version",
+      desc = "Verify fake-clang is on PATH",
+    }},
+    read-direct = {{
+      exec = "read -r line < \"${{llvm}}/lib/libLLVM.so.23.1\" && echo \"DIRECT:$line\"",
+      desc = "Verify direct archive interpolation inside script exec",
+    }},
+  }},
+}}
+"#,
+            dist = dist.display(),
+            sha = actual_sha,
+        ),
+    )
+    .unwrap();
+
+    let lock_out = Command::new(graft_bin())
+        .args(["lock"])
+        .arg(&standalone_recipe)
+        .arg("-o")
+        .arg(standalone_proj.join("graft.lock"))
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        lock_out.status.success(),
+        "standalone archive lock failed:\n{}",
+        String::from_utf8_lossy(&lock_out.stderr)
+    );
+
+    // Run `graft task` on `--backend loader` and `--host` (both tasks, 100% offline).
+    for (label, flag) in [
+        ("loader", &["--backend", "loader"][..]),
+        ("host", &["--host"][..]),
+    ] {
+        let out = Command::new(graft_bin())
+            .args(["task", "-f"])
+            .arg(&standalone_recipe)
+            .arg("--locked")
+            .args(flag)
+            .arg("clang-version")
+            .env("GRAFT_STORE", &store)
+            .env("GRAFT_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "graft task clang-version ({label}) failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("fake-clang-23 --version"),
+            "{label}: {stdout}"
+        );
+        assert!(stdout.contains("FAKE-LLVM-SO-23.1"), "{label}: {stdout}");
+
+        let direct = Command::new(graft_bin())
+            .args(["task", "-f"])
+            .arg(&standalone_recipe)
+            .arg("--locked")
+            .args(flag)
+            .arg("read-direct")
+            .env("GRAFT_STORE", &store)
+            .env("GRAFT_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            direct.status.success(),
+            "graft task read-direct ({label}) failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&direct.stdout),
+            String::from_utf8_lossy(&direct.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&direct.stdout).contains("DIRECT:FAKE-LLVM-SO-23.1"),
+            "{label}: {}",
+            String::from_utf8_lossy(&direct.stdout)
+        );
+    }
+
+    // `graft develop --backend loader -c <task>` and `graft env` work with the same shell.
+    for task_cmd in ["clang-version", "/graft-scripts/clang-version"] {
+        let dev_out = Command::new(graft_bin())
+            .args(["develop"])
+            .arg(&standalone_recipe)
+            .args(["--locked", "--backend", "loader", "-c", task_cmd])
+            .env("GRAFT_STORE", &store)
+            .env("GRAFT_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            dev_out.status.success(),
+            "graft develop -c {task_cmd} (loader) failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&dev_out.stdout),
+            String::from_utf8_lossy(&dev_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&dev_out.stdout);
+        assert!(stdout.contains("fake-clang-23 --version"), "{stdout}");
+        assert!(stdout.contains("FAKE-LLVM-SO-23.1"), "{stdout}");
+    }
+
+    let env_out = Command::new(graft_bin())
+        .args(["env"])
+        .arg(&standalone_recipe)
+        .args(["--locked", "--shell", "json"])
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        env_out.status.success(),
+        "graft env failed:\n{}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    let env_json: serde_json::Value = serde_json::from_slice(&env_out.stdout).unwrap();
+    let llvm_so = env_json["vars"]["JIHOO_LLVM"].as_str().unwrap();
+    assert!(
+        std::path::Path::new(llvm_so).is_file(),
+        "JIHOO_LLVM missing: {llvm_so}"
+    );
+    let direct_exec = env_json["scripts"]["read-direct"]["exec"].as_str().unwrap();
+    assert!(
+        !direct_exec.contains("\"/graft/pkg/"),
+        "graft env should rewrite /graft/pkg/ in scripts: {direct_exec}"
+    );
+    let scripts_path_dir = env_json["path"][0].as_str().unwrap();
+    assert!(
+        std::path::Path::new(scripts_path_dir)
+            .join("clang-version")
+            .is_file(),
+        "graft env should put materialized scripts first on PATH: {scripts_path_dir}"
+    );
+
+    // 2. Composed distro + archive shell (like `examples/github_release.graft`) on `unshare`
+    //    (and `bwrap` when installed) + `loader`, testing `graft task`, `graft develop`, and `graft env`.
+    let has_unshare = unshare_backend_available();
+    let has_bwrap = bwrap_backend_available();
+    if !has_unshare && !has_bwrap {
+        eprintln!("skipping unshare/bwrap archive-script check (neither backend available)");
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    }
+
+    let Some(base_sh_apk) = build_host_sh_mock_apk() else {
+        eprintln!("skipping unshare/bwrap archive-script check (could not package host /bin/sh)");
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    };
+
+    let main_index_text = format!(
+        "C:Q1basesh==\nP:base-sh\nV:1.0-r0\nA:{arch}\nS:{}\nI:4096\nT:Minimal POSIX sh\nL:MIT\n\n",
+        base_sh_apk.len()
+    );
+    let main_index_gz = make_targz(&[("APKINDEX", 0o644, main_index_text.as_bytes())]);
+    let community_index_gz = make_targz(&[("APKINDEX", 0o644, b"")]);
+    let mut routes = mock_http::Routes::new();
+    routes.insert(format!("/v3.21/main/{arch}/APKINDEX.tar.gz"), main_index_gz);
+    routes.insert(
+        format!("/v3.21/community/{arch}/APKINDEX.tar.gz"),
+        community_index_gz,
+    );
+    routes.insert(
+        format!("/v3.21/main/{arch}/base-sh-1.0-r0.apk"),
+        base_sh_apk,
+    );
+    let Some(server) = mock_http::MockServer::start(routes) else {
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    };
+
+    let composed_proj = proj.join("composed");
+    fs::create_dir_all(&composed_proj).unwrap();
+    let composed_recipe = composed_proj.join("graft.graft");
+    fs::write(
+        &composed_recipe,
+        format!(
+            r#"
+import alpine from registry.alpine {{ release = "3.21", arch = "{arch}" }}
+
+let llvm = github {{
+  name = "llvm",
+  repo = "llvm/llvm-project",
+  tag = "llvmorg-23.1.3",
+  base_url = "file://{dist}",
+  asset = {{
+    x86_64 = "LLVM-23.1.3-Linux-X64.tar.zst",
+    aarch64 = "LLVM-23.1.3-Linux-ARM64.tar.zst",
+  }},
+  sha256 = {{
+    x86_64 = "{sha}",
+    aarch64 = "{sha}",
+  }},
+  strip = 1,
+  domain = alpine,
+}}
+
+let default = shell {{
+  env = compose(alpine.{{ base-sh }} ++ [llvm]),
+  vars = {{
+    JIHOO_LLVM = "${{llvm}}/lib/libLLVM.so.23.1",
+  }},
+  scripts = {{
+    clang-version = {{
+      exec = "fake-clang --version",
+      desc = "Verify fake-clang is on PATH",
+    }},
+    read-direct = {{
+      exec = "read -r line < \"${{llvm}}/lib/libLLVM.so.23.1\" && echo \"DIRECT:$line\"",
+      desc = "Verify direct archive interpolation inside script exec",
+    }},
+  }},
+}}
+"#,
+            arch = arch,
+            dist = dist.display(),
+            sha = actual_sha,
+        ),
+    )
+    .unwrap();
+
+    let composed_lock = Command::new(graft_bin())
+        .args(["lock"])
+        .arg(&composed_recipe)
+        .arg("-o")
+        .arg(composed_proj.join("graft.lock"))
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_ALPINE_MIRROR", &server.base_url)
+        .output()
+        .unwrap();
+    assert!(
+        composed_lock.status.success(),
+        "composed archive lock failed:\n{}",
+        String::from_utf8_lossy(&composed_lock.stderr)
+    );
+    drop(server);
+    fs::remove_file(&archive_file).unwrap();
+
+    let mut backends: Vec<&str> = vec!["loader"];
+    if has_unshare {
+        backends.push("unshare");
+    }
+    if has_bwrap {
+        backends.push("bwrap");
+    }
+
+    for backend in backends {
+        let task_out = Command::new(graft_bin())
+            .args(["task", "-f"])
+            .arg(&composed_recipe)
+            .args(["--locked", "--backend", backend, "clang-version"])
+            .env("GRAFT_STORE", &store)
+            .env("GRAFT_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            task_out.status.success(),
+            "graft task clang-version ({backend}) failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&task_out.stdout),
+            String::from_utf8_lossy(&task_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&task_out.stdout);
+        assert!(
+            stdout.contains("fake-clang-23 --version"),
+            "{backend}: {stdout}"
+        );
+        assert!(stdout.contains("FAKE-LLVM-SO-23.1"), "{backend}: {stdout}");
+
+        let direct_out = Command::new(graft_bin())
+            .args(["task", "-f"])
+            .arg(&composed_recipe)
+            .args(["--locked", "--backend", backend, "read-direct"])
+            .env("GRAFT_STORE", &store)
+            .env("GRAFT_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            direct_out.status.success(),
+            "graft task read-direct ({backend}) failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&direct_out.stdout),
+            String::from_utf8_lossy(&direct_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&direct_out.stdout).contains("DIRECT:FAKE-LLVM-SO-23.1"),
+            "{backend}: {}",
+            String::from_utf8_lossy(&direct_out.stdout)
+        );
+
+        for dev_cmd in ["clang-version", "/graft-scripts/read-direct"] {
+            let dev_out = Command::new(graft_bin())
+                .args(["develop"])
+                .arg(&composed_recipe)
+                .args(["--locked", "--backend", backend, "-c", dev_cmd])
+                .env("GRAFT_STORE", &store)
+                .env("GRAFT_OFFLINE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                dev_out.status.success(),
+                "graft develop -c {dev_cmd} ({backend}) failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&dev_out.stdout),
+                String::from_utf8_lossy(&dev_out.stderr)
+            );
+            let dev_stdout = String::from_utf8_lossy(&dev_out.stdout);
+            assert!(
+                dev_stdout.contains("FAKE-LLVM-SO-23.1"),
+                "{backend} ({dev_cmd}): {dev_stdout}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 /// A fresh scratch directory for signing fixtures.
 fn tmp_sign_dir() -> Option<PathBuf> {
     let dir = temp_dir("mock-void-signing");
