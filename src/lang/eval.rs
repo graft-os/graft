@@ -750,6 +750,7 @@ impl Evaluator {
                 } => {
                     let cfg_val = self.eval_expr(config, &self.globals, None, None)?;
                     let domain = self.build_domain(provider, &cfg_val, *span)?;
+                    crate::registry::register_signature_policies(&domain);
                     let val = Value::Registry(domain);
                     self.globals.insert_global(alias.clone(), val.clone());
                     bindings.insert(alias.clone(), val);

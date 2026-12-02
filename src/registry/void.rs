@@ -70,6 +70,42 @@ fn register_repo_policy(base_url: &str, policy: VoidRepoPolicy) {
         .insert(key, policy);
 }
 
+/// Registers verification policies for every repository of a Void `domain` without touching the
+/// network, keeping any richer policy already registered by an index load.
+///
+/// Called when a registry import is evaluated, so replaying a lockfile (which never loads the
+/// index) still verifies overlay packages against their configured `key` instead of treating
+/// them as unsigned.
+pub fn register_domain_policies(domain: &AbiDomain) {
+    let Ok(plan) = void_repo_plan(domain) else {
+        return;
+    };
+    let mut map = VOID_REPO_POLICIES.lock().unwrap_or_else(|p| p.into_inner());
+    for repo in plan {
+        let policy = static_repo_policy(&repo);
+        map.entry(repo.base_url.trim_end_matches('/').to_string())
+            .or_insert(policy);
+    }
+}
+
+/// The policy for `repo` derived from its configuration alone (no `index-meta.plist` key info).
+fn static_repo_policy(repo: &VoidRepo) -> VoidRepoPolicy {
+    if repo.is_official {
+        VoidRepoPolicy::Official {
+            advertised_key_sha256: None,
+        }
+    } else if let Some(key) = repo.key.clone() {
+        VoidRepoPolicy::OverlayKey {
+            repo: repo.name.clone(),
+            key,
+        }
+    } else {
+        VoidRepoPolicy::OverlayUnsigned {
+            repo: repo.name.clone(),
+        }
+    }
+}
+
 fn lookup_repo_policy(download_url: &str) -> Option<VoidRepoPolicy> {
     let map = VOID_REPO_POLICIES.lock().unwrap_or_else(|p| p.into_inner());
     // Longest base_url prefix wins (e.g. `/current/nonfree` over `/current`).
@@ -459,15 +495,8 @@ pub fn load_void_index(
             VoidRepoPolicy::Official {
                 advertised_key_sha256,
             }
-        } else if let Some(key) = repo.key.clone() {
-            VoidRepoPolicy::OverlayKey {
-                repo: repo.name.clone(),
-                key,
-            }
         } else {
-            VoidRepoPolicy::OverlayUnsigned {
-                repo: repo.name.clone(),
-            }
+            static_repo_policy(&repo)
         };
         register_repo_policy(&repo.base_url, policy);
         parse_xbps_index_plist(&plist_xml, &repo.base_url, repo.priority, &mut index)?;
@@ -1286,5 +1315,58 @@ mod tests {
         assert!(!plan[0].is_official);
         assert!(plan[1].is_official);
         assert!(plan[2].is_official);
+    }
+
+    #[test]
+    fn register_domain_policies_keeps_overlay_key_for_lockfile_replay() {
+        // Unique host so the process-global policy map does not collide with other tests.
+        let base = format!("https://replay-{}.example.org", std::process::id());
+        let domain = AbiDomain {
+            provider: "void".into(),
+            release: "glibc".into(),
+            arch: "x86_64".into(),
+            repos: std::sync::Arc::new(vec![
+                crate::lang::types::RepoSource {
+                    name: "keyed".into(),
+                    url: format!("{}/keyed/$xbps_arch", base),
+                    suite: String::new(),
+                    components: Vec::new(),
+                    key: Some("/tmp/keyed.pub.pem".into()),
+                },
+                crate::lang::types::RepoSource {
+                    name: "plain".into(),
+                    url: format!("{}/plain/$xbps_arch", base),
+                    suite: String::new(),
+                    components: Vec::new(),
+                    key: None,
+                },
+            ]),
+        };
+        let keyed_pkg = format!("{}/keyed/x86_64/foo-1.0_1.x86_64.xbps", base);
+        let plain_pkg = format!("{}/plain/x86_64/bar-1.0_1.x86_64.xbps", base);
+        assert_eq!(lookup_repo_policy(&keyed_pkg), None);
+
+        crate::registry::register_signature_policies(&domain);
+        assert_eq!(
+            lookup_repo_policy(&keyed_pkg),
+            Some(VoidRepoPolicy::OverlayKey {
+                repo: "keyed".into(),
+                key: PathBuf::from("/tmp/keyed.pub.pem"),
+            })
+        );
+        assert_eq!(
+            lookup_repo_policy(&plain_pkg),
+            Some(VoidRepoPolicy::OverlayUnsigned {
+                repo: "plain".into()
+            })
+        );
+
+        // A policy registered by an index load is not clobbered by a later evaluation.
+        let richer = VoidRepoPolicy::OverlayUnsigned {
+            repo: "from-index".into(),
+        };
+        register_repo_policy(&format!("{}/plain/x86_64", base), richer.clone());
+        crate::registry::register_signature_policies(&domain);
+        assert_eq!(lookup_repo_policy(&plain_pkg), Some(richer));
     }
 }

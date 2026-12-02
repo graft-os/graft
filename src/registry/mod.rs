@@ -398,6 +398,18 @@ pub fn strip_version_constraint(spec: &str) -> &str {
     spec
 }
 
+/// Registers per-repository package signature policies for `domain` without network access.
+///
+/// Policies are normally registered while loading an index; registering them when a registry
+/// import is evaluated lets lockfile replay (which skips index loading) verify packages from
+/// keyed overlay repositories the same way a fresh resolve does.
+pub fn register_signature_policies(domain: &AbiDomain) {
+    match domain.provider.as_str() {
+        "void" => void::register_domain_policies(domain),
+        "fedora" | "opensuse" => rpm::register_domain_policies(domain),
+        _ => {}
+    }
+}
 /// Fetch (or load from local cache) the unified `RegistryIndex` for a given `AbiDomain`.
 pub fn load_registry_index(
     domain: &AbiDomain,

@@ -2153,8 +2153,13 @@ pub fn resolve_alternative_entry(raw: &str) -> Option<(PathBuf, String)> {
 }
 
 /// Applies declarative package `alternatives` symlinks (Void Linux XBPS `alternatives` dict)
-/// inside `rootfs` using deterministic first-provider-wins group resolution (sorted by package
-/// name, matching `xbps-alternatives`' group ownership rule).
+/// inside `rootfs`. When several packages provide the same group, the alphabetically first
+/// package name owns it.
+///
+/// This intentionally differs from `xbps-alternatives`, where the first package *installed*
+/// owns a group: graft has no install order, so name order keeps the rootfs reproducible. As a
+/// result the owner can differ from a real Void system (e.g. with both `bash` and `dash`, `sh`
+/// points to `bash` here). Existing files are never overwritten.
 pub fn apply_package_alternatives(rootfs: &Path, packages: &[LockedPackage]) {
     let mut alt_pkgs: Vec<&LockedPackage> = packages
         .iter()

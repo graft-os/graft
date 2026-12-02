@@ -27,7 +27,10 @@ consider pinning official Fedora/openSUSE keys in source like Void.
 ### ~~Void `alternatives` are ignored (e.g. `/usr/bin/sh`, `awk`)~~ (implemented)
 Implemented in `src/registry/void.rs`, `src/store/lockfile.rs`, and `src/store/mod.rs`: `alternatives`
 dicts are parsed into `PackageMeta`/`LockedPackage` and materialized as rootfs symlinks with
-deterministic first-provider-wins group ownership (and exposed in `collect_root_bins`).
+deterministic group ownership (and exposed in `collect_root_bins`). When several packages provide
+one group, the alphabetically first package name owns it; real `xbps-alternatives` gives it to the
+first package installed, so the owner can differ (e.g. `sh` -> `bash` rather than `dash`). Follow-up:
+prefer explicitly requested root packages, or allow an explicit per-group override.
 
 ### ~~Sandbox extra packages fail silently~~ (implemented)
 Implemented in `src/runtime/sandbox.rs`: `augment_sandbox_env` now warns whenever requested extra

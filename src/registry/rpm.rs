@@ -45,6 +45,54 @@ fn register_rpm_pkg_policy(base_url: &str, policy: RpmPkgSigPolicy) {
         .insert(key, policy);
 }
 
+/// The per-package signature policy implied by a repository's index signature setup.
+fn pkg_sig_policy(signature: &RpmSignature) -> Option<RpmPkgSigPolicy> {
+    match signature {
+        RpmSignature::UpstreamUnsigned {
+            distro,
+            pkg_keyring,
+            pkg_keyring_hint,
+        } => Some(RpmPkgSigPolicy {
+            distro,
+            keyring: pkg_keyring.clone(),
+            keyring_hint: pkg_keyring_hint,
+            required_when_strict: true,
+        }),
+        RpmSignature::Detached(SignaturePolicy::Archive {
+            keyring,
+            keyring_hint,
+        }) => Some(RpmPkgSigPolicy {
+            distro: "openSUSE",
+            keyring: keyring.clone(),
+            keyring_hint,
+            required_when_strict: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Registers package signature policies for every repository (and archive fallback) of an RPM
+/// `domain` without touching the network, keeping any policy already registered by an index load.
+///
+/// Called when a registry import is evaluated, so replaying a lockfile (which never loads the
+/// index) applies the same package signature policy as a fresh resolve.
+pub fn register_domain_policies(domain: &AbiDomain) {
+    let Ok(plan) = rpm_repo_plan(domain) else {
+        return;
+    };
+    let mut map = RPM_PKG_POLICIES.lock().unwrap_or_else(|p| p.into_inner());
+    let mut stack: Vec<&RpmRepo> = plan.iter().collect();
+    while let Some(repo) = stack.pop() {
+        if let Some(p) = pkg_sig_policy(&repo.signature) {
+            map.entry(repo.base_url.trim_end_matches('/').to_string())
+                .or_insert(p);
+        }
+        if let Some(fb) = repo.fallback.as_deref() {
+            stack.push(fb);
+        }
+    }
+}
+
 fn lookup_rpm_pkg_policy(download_url: &str) -> Option<RpmPkgSigPolicy> {
     let map = RPM_PKG_POLICIES.lock().unwrap_or_else(|p| p.into_inner());
     map.iter()
@@ -467,28 +515,7 @@ pub fn load_rpm_index(
     })?;
 
     for (repo, primary_path) in fetched.into_iter().flatten() {
-        let pkg_policy = match &repo.signature {
-            RpmSignature::UpstreamUnsigned {
-                distro,
-                pkg_keyring,
-                pkg_keyring_hint,
-            } => Some(RpmPkgSigPolicy {
-                distro,
-                keyring: pkg_keyring.clone(),
-                keyring_hint: pkg_keyring_hint,
-                required_when_strict: true,
-            }),
-            RpmSignature::Detached(SignaturePolicy::Archive {
-                keyring,
-                keyring_hint,
-            }) => Some(RpmPkgSigPolicy {
-                distro: "openSUSE",
-                keyring: keyring.clone(),
-                keyring_hint,
-                required_when_strict: false,
-            }),
-            _ => None,
-        };
+        let pkg_policy = pkg_sig_policy(&repo.signature);
         if let Some(p) = pkg_policy {
             register_rpm_pkg_policy(&repo.base_url, p);
         }
