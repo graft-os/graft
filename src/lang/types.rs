@@ -237,6 +237,8 @@ impl TypeChecker {
         env.insert("shell".to_string(), Type::Any);
         env.insert("build".to_string(), Type::Any);
         env.insert("pkgbuild".to_string(), Type::Any);
+        env.insert("archive".to_string(), Type::Any);
+        env.insert("github".to_string(), Type::Any);
         env.insert("system".to_string(), Type::Any);
         env.insert("home".to_string(), Type::Any);
         env.insert("map".to_string(), Type::Any);
@@ -748,7 +750,12 @@ impl TypeChecker {
                         let t = self.check_expr(e, self_ty, super_ty)?;
                         if !matches!(
                             t,
-                            Type::Str | Type::Int | Type::Bool | Type::Path | Type::Any
+                            Type::Str
+                                | Type::Int
+                                | Type::Bool
+                                | Type::Path
+                                | Type::Pkg(_)
+                                | Type::Any
                         ) {
                             return Err(Diagnostic::new(
                                 DiagnosticKind::TypeError,
@@ -1567,6 +1574,9 @@ impl TypeChecker {
                 "shell" => {
                     return self.check_shell_call(args, self_ty, super_ty, span);
                 }
+                "archive" | "github" => {
+                    return self.check_archive_call(name, args, self_ty, super_ty, span);
+                }
                 "pkgbuild" => {
                     if args.len() != 1 {
                         return Err(Diagnostic::new(
@@ -2356,6 +2366,322 @@ impl TypeChecker {
         }
         Ok(Type::Shell)
     }
+
+    #[inline(never)]
+    fn check_archive_call(
+        &mut self,
+        fn_name: &str,
+        args: &[Expr],
+        self_ty: Option<&Type>,
+        super_ty: Option<&Type>,
+        span: Span,
+    ) -> Result<Type, Diagnostic> {
+        let is_github = fn_name == "github";
+        if args.len() != 1 {
+            let usage = if is_github {
+                "github expects 1 record argument: { repo, tag, asset, sha256, name?, strip?, domain?, arch?, sig?, key?, base_url? }"
+            } else {
+                "archive expects 1 record argument: { url, sha256, name?, version?, strip?, domain?, arch?, sig?, key? }"
+            };
+            return Err(Diagnostic::new(DiagnosticKind::TypeError, usage, span));
+        }
+
+        let arg_ty = self.check_expr(&args[0], self_ty, super_ty)?;
+        let Type::Record { fields, open } = arg_ty else {
+            if matches!(arg_ty, Type::Any) {
+                return Ok(Type::Any);
+            }
+            return Err(Diagnostic::new(
+                DiagnosticKind::TypeError,
+                format!("{} expects a record, found {}", fn_name, arg_ty),
+                args[0].span,
+            ));
+        };
+
+        let allowed: &[&str] = if is_github {
+            &[
+                "repo", "tag", "asset", "sha256", "name", "strip", "domain", "arch", "sig", "key",
+                "base_url",
+            ]
+        } else {
+            &[
+                "url", "sha256", "name", "version", "strip", "domain", "arch", "sig", "key",
+            ]
+        };
+        for k in fields.keys() {
+            if !allowed.contains(&k.as_str()) {
+                let mut d = Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!(
+                        "{}: unknown field '{}' (allowed: {})",
+                        fn_name,
+                        k,
+                        allowed.join(", ")
+                    ),
+                    args[0].span,
+                );
+                if let Some(hint) = suggest_similar(k, allowed.iter().copied(), 2).first() {
+                    d = d.with_help(format!("did you mean '{}'?", hint));
+                }
+                return Err(d);
+            }
+        }
+
+        // Extract literal `arch = "..."` when written directly in the record literal.
+        let mut literal_arch: Option<String> = None;
+        if let ExprKind::Record(rec_fields) = &args[0].kind {
+            for rf in rec_fields {
+                if rf.path.len() == 1 && rf.path[0] == "arch" {
+                    if let ExprKind::Str(parts) = &rf.value.kind {
+                        if let [StringPart::Literal(s)] = parts.as_slice() {
+                            literal_arch = Some(s.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(arch_ty) = fields.get("arch") {
+            if !matches!(arch_ty, Type::Str | Type::Any) {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!("{}.arch must be String, found {}", fn_name, arch_ty),
+                    args[0].span,
+                ));
+            }
+        }
+
+        let (result_ty, target_arch): (Type, Option<String>) = match fields.get("domain") {
+            Some(Type::Registry(d)) => {
+                if let Some(ref la) = literal_arch {
+                    if la != &d.arch {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!(
+                                "{}.arch ('{}') does not match domain architecture ('{}' from {})",
+                                fn_name, la, d.arch, d
+                            ),
+                            args[0].span,
+                        ));
+                    }
+                }
+                (Type::Pkg(d.clone()), Some(d.arch.clone()))
+            }
+            Some(Type::Any) => (Type::Any, literal_arch.clone()),
+            Some(other) => {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!(
+                        "{}.domain must be a Registry (e.g. `domain = debian`), found {}",
+                        fn_name, other
+                    ),
+                    args[0].span,
+                ));
+            }
+            None => {
+                let arch = literal_arch
+                    .clone()
+                    .unwrap_or_else(|| default_arch().to_string());
+                let check_arch = if fields.contains_key("arch") && literal_arch.is_none() {
+                    None
+                } else {
+                    Some(arch.clone())
+                };
+                (
+                    Type::Pkg(AbiDomain::new("archive", "standalone", arch)),
+                    check_arch,
+                )
+            }
+        };
+
+        let check_str_or_arch_map = |field: &str,
+                                     ty: &Type,
+                                     span: Span|
+         -> Result<(), Diagnostic> {
+            match ty {
+                    Type::Str | Type::Any => Ok(()),
+                    Type::Record {
+                        fields: af,
+                        open: aopen,
+                    } => {
+                        for (ak, av) in af {
+                            if !matches!(av, Type::Str | Type::Any) {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::TypeError,
+                                    format!(
+                                        "{}.{}.{} must be String, found {}",
+                                        fn_name, field, ak, av
+                                    ),
+                                    span,
+                                ));
+                            }
+                        }
+                        if !aopen {
+                            if let Some(ref want) = target_arch {
+                                let alias = arch_alias(want);
+                                if !af.contains_key(want)
+                                    && !alias.is_some_and(|a| af.contains_key(a))
+                                {
+                                    let avail: Vec<&str> = af.keys().map(String::as_str).collect();
+                                    return Err(Diagnostic::new(
+                                        DiagnosticKind::TypeError,
+                                        format!(
+                                            "{}.{} has no entry for architecture '{}' (available: {})",
+                                            fn_name,
+                                            field,
+                                            want,
+                                            avail.join(", ")
+                                        ),
+                                        span,
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                    other => Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!(
+                            "{}.{} must be String or per-arch record {{ x86_64 = ..., aarch64 = ... }}, found {}",
+                            fn_name, field, other
+                        ),
+                        span,
+                    )),
+                }
+        };
+
+        if is_github {
+            for req in ["repo", "tag"] {
+                match fields.get(req) {
+                    Some(Type::Str | Type::Any) => {}
+                    Some(other) => {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("github.{} must be String, found {}", req, other),
+                            args[0].span,
+                        ));
+                    }
+                    None if !open => {
+                        return Err(Diagnostic::new(
+                            DiagnosticKind::TypeError,
+                            format!("github.{} is required", req),
+                            args[0].span,
+                        ));
+                    }
+                    None => {}
+                }
+            }
+            match fields.get("asset") {
+                Some(t) => check_str_or_arch_map("asset", t, args[0].span)?,
+                None if !open => {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        "github.asset is required (filename or per-arch record { x86_64 = ..., aarch64 = ... })",
+                        args[0].span,
+                    ));
+                }
+                None => {}
+            }
+            if let Some(t) = fields.get("base_url") {
+                if !matches!(t, Type::Str | Type::Any) {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!("github.base_url must be String, found {}", t),
+                        args[0].span,
+                    ));
+                }
+            }
+        } else {
+            match fields.get("url") {
+                Some(t) => check_str_or_arch_map("url", t, args[0].span)?,
+                None if !open => {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        "archive.url is required (URL string or per-arch record { x86_64 = ..., aarch64 = ... })",
+                        args[0].span,
+                    ));
+                }
+                None => {}
+            }
+            if let Some(t) = fields.get("version") {
+                if !matches!(t, Type::Str | Type::Any) {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::TypeError,
+                        format!("archive.version must be String, found {}", t),
+                        args[0].span,
+                    ));
+                }
+            }
+        }
+
+        match fields.get("sha256") {
+            Some(t) => check_str_or_arch_map("sha256", t, args[0].span)?,
+            None if !open => {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!("{}.sha256 is required", fn_name),
+                    args[0].span,
+                )
+                .with_help(
+                    "Provide the 64-character hex SHA-256 of the archive (or `\"\"` to have graft compute and print it on first fetch)",
+                ));
+            }
+            None => {}
+        }
+
+        if let Some(t) = fields.get("name") {
+            if !matches!(t, Type::Str | Type::Any) {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!("{}.name must be String, found {}", fn_name, t),
+                    args[0].span,
+                ));
+            }
+        }
+        if let Some(t) = fields.get("strip") {
+            if !matches!(t, Type::Int | Type::Bool | Type::Any) {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!("{}.strip must be Int or Bool, found {}", fn_name, t),
+                    args[0].span,
+                ));
+            }
+        }
+        if let Some(t) = fields.get("key") {
+            if !matches!(t, Type::Path | Type::Str | Type::Any) {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!("{}.key must be Path or String, found {}", fn_name, t),
+                    args[0].span,
+                ));
+            }
+        }
+        if let Some(t) = fields.get("sig") {
+            check_str_or_arch_map("sig", t, args[0].span)?;
+            if !open && !fields.contains_key("key") {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::TypeError,
+                    format!(
+                        "{}.sig requires `key` (path to the signer's OpenPGP public key)",
+                        fn_name
+                    ),
+                    args[0].span,
+                ));
+            }
+        }
+
+        Ok(result_ty)
+    }
+}
+
+pub fn arch_alias(arch: &str) -> Option<&'static str> {
+    match arch {
+        "x86_64" => Some("amd64"),
+        "aarch64" => Some("arm64"),
+        "amd64" => Some("x86_64"),
+        "arm64" => Some("aarch64"),
+        _ => None,
+    }
 }
 
 /// Crucially enforces ABI domain safety when collecting packages into a list!
@@ -2400,18 +2726,29 @@ fn unify_list_elem(a: &Type, b: &Type, span: Span) -> Result<Type, Diagnostic> {
     }
     match (a, b) {
         (Type::Any, other) | (other, Type::Any) => Ok(other.clone()),
-        (Type::Pkg(d1), Type::Pkg(d2)) if d1 != d2 => Err(Diagnostic::new(
-            DiagnosticKind::TypeError,
-            format!(
-                "ABI domain mismatch: cannot place Pkg<{}> and Pkg<{}> in the same list/FHS environment",
-                d1, d2
-            ),
-            span,
-        )
-        .with_help(format!(
-            "Packages from '{}' and '{}' have incompatible libc/ABI trees. Wrap cross-distro tools with `isolate(...)` (which returns `App`) to mix them safely!",
-            d1, d2
-        ))),
+        (Type::Pkg(d1), Type::Pkg(d2)) if d1 != d2 => {
+            let help = if d1.provider == "archive" || d2.provider == "archive" {
+                let other = if d1.provider == "archive" { d2 } else { d1 };
+                format!(
+                    "Standalone remote archives cannot implicitly join '{}'. Pass `domain = <registry>` on `archive`/`github` if the binary targets '{}', or wrap it in `isolate(...)` if it is self-contained.",
+                    other, other
+                )
+            } else {
+                format!(
+                    "Packages from '{}' and '{}' have incompatible libc/ABI trees. Wrap cross-distro tools with `isolate(...)` (which returns `App`) to mix them safely!",
+                    d1, d2
+                )
+            };
+            Err(Diagnostic::new(
+                DiagnosticKind::TypeError,
+                format!(
+                    "ABI domain mismatch: cannot place Pkg<{}> and Pkg<{}> in the same list/FHS environment",
+                    d1, d2
+                ),
+                span,
+            )
+            .with_help(help))
+        }
         (Type::Record { fields: f1, .. }, Type::Record { fields: f2, .. }) => {
             let mut common = BTreeMap::new();
             for (k, v1) in f1 {
@@ -2704,5 +3041,211 @@ let t = tail(pkgs)
         assert!(
             check_only("let u = let g: fn(String) -> String = \\s -> upper s in g(\"x\")").is_ok()
         );
+    }
+
+    #[test]
+    fn archive_and_github_typecheck_domains_per_arch_and_hashing() {
+        use crate::lang::eval::Value;
+        use crate::lang::{check_and_eval, check_only};
+
+        let sha_x64 = "a".repeat(64);
+        let sha_arm = "b".repeat(64);
+
+        // Missing sha256 is a compile-time error for both `archive` and `github`.
+        let err = check_only(r#"let a = archive { url = "https://example.com/tool.tar.zst" }"#)
+            .unwrap_err();
+        assert!(
+            err.message.contains("archive.sha256 is required"),
+            "{}",
+            err.message
+        );
+
+        let err = check_only(
+            r#"let g = github { repo = "llvm/llvm-project", tag = "llvmorg-23.1.3", asset = "a.tar.zst" }"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("github.sha256 is required"),
+            "{}",
+            err.message
+        );
+
+        // `sig` without `key` is rejected at check time.
+        let err = check_only(&format!(
+            r#"let a = archive {{ url = "https://example.com/a.tar.zst", sha256 = "{sha_x64}", sig = "https://example.com/a.tar.zst.sig" }}"#
+        ))
+        .unwrap_err();
+        assert!(err.message.contains("requires `key`"), "{}", err.message);
+
+        // Unknown field is rejected with a helpful error.
+        let err = check_only(&format!(
+            r#"let a = archive {{ url = "https://example.com/a.tar.zst", sha256 = "{sha_x64}", strip_components = 1 }}"#
+        ))
+        .unwrap_err();
+        assert!(
+            err.message.contains("unknown field 'strip_components'"),
+            "{}",
+            err.message
+        );
+
+        // Standalone archive (no `domain`) cannot implicitly join a Debian compose.
+        let err = check_only(&format!(
+            r#"
+import debian from registry.debian {{ release = "trixie", arch = "x86_64" }}
+let tool = archive {{ url = "https://example.com/tool.tar.zst", sha256 = "{sha_x64}", arch = "x86_64" }}
+let bad = compose [debian.bash, tool]
+"#
+        ))
+        .unwrap_err();
+        assert!(
+            err.message.contains("ABI domain mismatch"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.help
+                .as_deref()
+                .unwrap_or("")
+                .contains("domain = <registry>"),
+            "{:?}",
+            err.help
+        );
+
+        // Standalone archive CAN be isolated, and CAN be bound to `domain = debian` to compose with Debian.
+        let src = format!(
+            r#"
+import debian from registry.debian {{ release = "trixie", arch = "x86_64" }}
+let standalone = archive {{
+  url = "https://example.com/tool-$arch.tar.gz",
+  sha256 = "{sha_x64}",
+  arch = "x86_64",
+}}
+let isolated = isolate standalone
+let llvm = github {{
+  name = "llvm",
+  repo = "llvm/llvm-project",
+  tag = "llvmorg-23.1.3",
+  asset = {{
+    x86_64 = "LLVM-23.1.3-Linux-X64.tar.zst",
+    aarch64 = "LLVM-23.1.3-Linux-ARM64.tar.zst",
+  }},
+  sha256 = {{
+    x86_64 = "{sha_x64}",
+    aarch64 = "{sha_arm}",
+  }},
+  strip = 1,
+  domain = debian,
+}}
+let dev = shell {{
+  env = compose (debian.{{ bash, coreutils }} ++ [llvm]),
+  vars = {{
+    JIHOO_LLVM = "${{llvm}}/lib/libLLVM.so.23.1",
+  }},
+}}
+let compileCmd = cmd "${{llvm}}/bin/clang --version"
+"#
+        );
+        let (types, out) = check_and_eval(&src).unwrap();
+        assert_eq!(
+            types["standalone"].to_string(),
+            "Pkg<archive:standalone:x86_64>"
+        );
+        assert_eq!(types["isolated"].to_string(), "App");
+        assert_eq!(types["llvm"].to_string(), "Pkg<debian:trixie:x86_64>");
+        assert_eq!(types["dev"].to_string(), "Shell");
+
+        match &out.bindings["standalone"] {
+            Value::Pkg(p) => {
+                let a = p.archive.as_ref().unwrap();
+                assert_eq!(a.url, "https://example.com/tool-x86_64.tar.gz");
+            }
+            other => panic!("expected Pkg, got {}", other),
+        }
+        match &out.bindings["llvm"] {
+            Value::Pkg(p) => {
+                let a = p.archive.as_ref().unwrap();
+                assert_eq!(
+                    a.url,
+                    "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.3/LLVM-23.1.3-Linux-X64.tar.zst"
+                );
+                assert_eq!(a.sha256, sha_x64);
+                assert_eq!(a.version, "llvmorg-23.1.3");
+                assert_eq!(a.strip, 1);
+            }
+            other => panic!("expected Pkg, got {}", other),
+        }
+        let expected_prefix = format!("/graft/pkg/llvm-{}", &sha_x64[..12]);
+        match &out.bindings["dev"] {
+            Value::Shell(sh) => {
+                assert_eq!(
+                    sh.vars["JIHOO_LLVM"],
+                    format!("{}/lib/libLLVM.so.23.1", expected_prefix)
+                );
+            }
+            other => panic!("expected Shell, got {}", other),
+        }
+        match &out.bindings["compileCmd"] {
+            Value::Cmd(c) => {
+                assert_eq!(
+                    c.rendered,
+                    format!("{}/bin/clang --version", expected_prefix)
+                );
+            }
+            other => panic!("expected Cmd, got {}", other),
+        }
+
+        // Binding `domain = debian` still forbids composing with Alpine (musl).
+        let cross_err = check_only(&format!(
+            r#"
+import debian from registry.debian {{ release = "trixie", arch = "x86_64" }}
+import alpine from registry.alpine {{ release = "3.21", arch = "x86_64" }}
+let llvm = archive {{ url = "https://example.com/llvm.tar.zst", sha256 = "{sha_x64}", domain = debian }}
+let bad = compose [alpine.busybox, llvm]
+"#
+        ))
+        .unwrap_err();
+        assert!(
+            cross_err.message.contains("ABI domain mismatch"),
+            "{}",
+            cross_err.message
+        );
+
+        // Missing arch key in per-arch map is rejected at check time.
+        let arch_err = check_only(&format!(
+            r#"
+import debian from registry.debian {{ release = "trixie", arch = "aarch64" }}
+let llvm = github {{
+  repo = "llvm/llvm-project",
+  tag = "llvmorg-23.1.3",
+  asset = {{ x86_64 = "LLVM-23.1.3-Linux-X64.tar.zst" }},
+  sha256 = {{ x86_64 = "{sha_x64}" }},
+  domain = debian,
+}}
+"#
+        ))
+        .unwrap_err();
+        assert!(
+            arch_err
+                .message
+                .contains("has no entry for architecture 'aarch64'"),
+            "{}",
+            arch_err.message
+        );
+
+        // Canonical AST hash ignores layout/comments and distinguishes field values.
+        let (_, out1) = check_and_eval(&format!(
+            "let a = archive {{ url = \"https://x/a.tar.zst\", sha256 = \"{sha_x64}\", strip = 1 }}\n"
+        ))
+        .unwrap();
+        let (_, out2) = check_and_eval(&format!(
+            "-- comment\nlet a = archive {{\n  strip = 1,\n  sha256 = \"{sha_x64}\",\n  url = \"https://x/a.tar.zst\",\n}}\n"
+        ))
+        .unwrap();
+        let (_, out3) = check_and_eval(&format!(
+            "let a = archive {{ url = \"https://x/a.tar.zst\", sha256 = \"{sha_arm}\", strip = 1 }}\n"
+        ))
+        .unwrap();
+        assert_eq!(out1.ast_hashes["a"], out2.ast_hashes["a"]);
+        assert_ne!(out1.ast_hashes["a"], out3.ast_hashes["a"]);
     }
 }

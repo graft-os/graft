@@ -1,5 +1,6 @@
 pub mod alpine;
 pub mod arch;
+pub mod archive;
 pub mod debian;
 pub mod nix;
 pub mod pkgbuild;
@@ -103,9 +104,33 @@ pub struct DownloadedFile {
     pub sha256: String,
 }
 
+/// Parses a local `file://` URL (`file:///abs/path` or `file://localhost/abs/path`) into a local
+/// filesystem path. Rejects non-local hosts and relative paths.
+pub fn parse_file_url(url: &str) -> Result<std::path::PathBuf, String> {
+    let rest = url
+        .strip_prefix("file://")
+        .ok_or_else(|| format!("not a file:// URL: {}", url))?;
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let path_str = if let Some(p) = rest.strip_prefix("localhost/") {
+        format!("/{}", p)
+    } else if rest.starts_with('/') {
+        rest.to_string()
+    } else {
+        return Err(format!(
+            "invalid file:// URL '{}' (must use an absolute path like file:///path/to/archive)",
+            url
+        ));
+    };
+    Ok(std::path::PathBuf::from(path_str))
+}
+
 /// HTTP GET with timeouts, pooled connections, and bounded retries for transient network / 5xx errors.
-/// Refuses all network requests immediately when `GRAFT_OFFLINE=1`.
+/// Also supports local `file://` URLs. Refuses network requests immediately when `GRAFT_OFFLINE=1`.
 pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
+    if url.starts_with("file://") {
+        let path = parse_file_url(url)?;
+        return fs::read(&path).map_err(|e| format!("failed reading {}: {}", path.display(), e));
+    }
     if is_offline() {
         return Err(format!(
             "offline mode (GRAFT_OFFLINE=1): refused network fetch for {}",
@@ -157,6 +182,39 @@ pub fn http_get_to_file_with_progress<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
+    if url.starts_with("file://") {
+        let src_path = parse_file_url(url)?;
+        let mut src = fs::File::open(&src_path)
+            .map_err(|e| format!("failed opening {}: {}", src_path.display(), e))?;
+        let total_expected = src.metadata().ok().map(|m| m.len());
+        on_progress(0, total_expected);
+
+        let mut dst = fs::File::create(dest)
+            .map_err(|e| format!("failed creating {}: {}", dest.display(), e))?;
+        let mut hasher = Sha256::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut written = 0u64;
+        loop {
+            let n = src
+                .read(&mut chunk)
+                .map_err(|e| format!("error reading {}: {}", src_path.display(), e))?;
+            if n == 0 {
+                break;
+            }
+            let slice = &chunk[..n];
+            hasher.update(slice);
+            dst.write_all(slice)
+                .map_err(|e| format!("error writing {}: {}", dest.display(), e))?;
+            written += n as u64;
+            on_progress(written, total_expected);
+        }
+        dst.flush()
+            .map_err(|e| format!("error flushing {}: {}", dest.display(), e))?;
+        return Ok(DownloadedFile {
+            bytes: written,
+            sha256: hex::encode(hasher.finalize()),
+        });
+    }
     if is_offline() {
         return Err(format!(
             "offline mode (GRAFT_OFFLINE=1): refused network fetch for {}",

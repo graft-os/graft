@@ -26,12 +26,40 @@ pub struct RecordLayer {
     pub closure_env: Env,
 }
 
+/// Specification for a direct remote binary archive (`archive { ... }` / `github { ... }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveSpec {
+    /// Direct download URL (`https://`, `http://`, or `file://`).
+    pub url: String,
+    /// Lowercase 64-char hex SHA-256 of the archive, or `""` (refused at fetch time with the
+    /// actual hash printed so the user can paste it into the recipe).
+    pub sha256: String,
+    /// Version label recorded in `graft.lock` (e.g. GitHub release tag, or `"archive"`).
+    pub version: String,
+    /// Number of leading directory components stripped on extraction (`tar --strip-components`).
+    pub strip: u32,
+    /// Optional detached OpenPGP signature URL (defaults to `<url>.sig` when `key_path` is set).
+    pub sig_url: Option<String>,
+    /// Optional canonicalized host path to pinned OpenPGP public key (`.asc` or `.gpg`).
+    pub key_path: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct PkgRef {
     pub domain: AbiDomain,
     pub name: String,
     pub version_req: Option<String>,
+    pub archive: Option<ArchiveSpec>,
+}
+
+impl PkgRef {
+    /// For remote archive packages, returns the deterministic rootfs prefix where the archive
+    /// tree is mounted (`/graft/pkg/<slug>`). Distro packages return `None`.
+    pub fn mount_prefix(&self) -> Option<String> {
+        let arch = self.archive.as_ref()?;
+        Some(crate::store::archive_mount_prefix(&self.name, &arch.sha256))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -142,9 +170,21 @@ impl AppSpec {
             .env
             .packages
             .iter()
-            .map(|p| match &p.version_req {
-                Some(v) => format!("{}@{}", p.name, v),
-                None => p.name.clone(),
+            .map(|p| {
+                let mut s = match &p.version_req {
+                    Some(v) => format!("{}@{}", p.name, v),
+                    None => p.name.clone(),
+                };
+                if let Some(ref a) = p.archive {
+                    s.push_str(&format!(
+                        "|url={}|sha={}|strip={}",
+                        a.url, a.sha256, a.strip
+                    ));
+                    if let Some(ref su) = a.sig_url {
+                        s.push_str(&format!("|sig={}", su));
+                    }
+                }
+                s
             })
             .collect();
         pkgs.sort();
@@ -589,6 +629,15 @@ impl Value {
                 "domain": p.domain.to_string(),
                 "name": p.name,
                 "version_req": p.version_req,
+                "archive": p.archive.as_ref().map(|a| json!({
+                    "url": a.url,
+                    "sha256": a.sha256,
+                    "version": a.version,
+                    "strip": a.strip,
+                    "prefix": p.mount_prefix(),
+                    "sig_url": a.sig_url,
+                    "key_path": a.key_path,
+                })),
             })),
             Value::Env(e) => Ok(json!({
                 "type": "Env",
@@ -692,6 +741,8 @@ impl Evaluator {
             "shell",
             "build",
             "pkgbuild",
+            "archive",
+            "github",
             "system",
             "home",
             "map",
@@ -923,6 +974,7 @@ impl Evaluator {
                 domain: domain.clone(),
                 name,
                 version_req: None,
+                archive: None,
             })
             .collect();
         let mut tc_domain = domain.clone();
@@ -986,6 +1038,327 @@ impl Evaluator {
             // makepkg downloads `source=()`; integrity comes from the recipe's checksums.
             network: true,
             source_dir: self.base_dir.clone(),
+        }))
+    }
+
+    /// Evaluates `archive { url, sha256, name?, version?, strip?, domain?, arch?, sig?, key? }`
+    /// or `github { repo, tag, asset, sha256, name?, strip?, domain?, arch?, sig?, key?, base_url? }`
+    /// into a `Value::Pkg(PkgRef)` carrying an `ArchiveSpec`.
+    fn eval_archive(
+        &self,
+        is_github: bool,
+        args: Vec<Value>,
+        span: Span,
+    ) -> Result<Value, Diagnostic> {
+        let fn_name = if is_github { "github" } else { "archive" };
+        let err = |msg: String| Diagnostic::new(DiagnosticKind::EvalError, msg, span);
+        let verr = |msg: String| Diagnostic::new(DiagnosticKind::ValidationError, msg, span);
+
+        let rec = match args.into_iter().next() {
+            Some(Value::Record(r)) => self.force_record_to_map(&r)?,
+            _ => return Err(err(format!("{} expects a record", fn_name))),
+        };
+
+        let allowed: &[&str] = if is_github {
+            &[
+                "repo", "tag", "asset", "sha256", "name", "strip", "domain", "arch", "sig", "key",
+                "base_url",
+            ]
+        } else {
+            &[
+                "url", "sha256", "name", "version", "strip", "domain", "arch", "sig", "key",
+            ]
+        };
+        for k in rec.keys() {
+            if !allowed.contains(&k.as_str()) {
+                return Err(err(format!(
+                    "{}: unknown field `{}` (allowed: {})",
+                    fn_name,
+                    k,
+                    allowed.join(", ")
+                )));
+            }
+        }
+
+        let explicit_arch = match rec.get("arch") {
+            None => None,
+            Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+            Some(other) => {
+                return Err(err(format!(
+                    "{}.arch must be a non-empty String, got {}",
+                    fn_name, other
+                )))
+            }
+        };
+
+        let domain = match rec.get("domain") {
+            Some(Value::Registry(d)) => {
+                if let Some(ref a) = explicit_arch {
+                    if a != &d.arch {
+                        return Err(verr(format!(
+                            "{}.arch ('{}') does not match domain architecture ('{}' from {})",
+                            fn_name, a, d.arch, d
+                        )));
+                    }
+                }
+                d.clone()
+            }
+            Some(other) => {
+                return Err(err(format!(
+                    "{}.domain must be a Registry (e.g. `domain = debian`), got {}",
+                    fn_name, other
+                )))
+            }
+            None => AbiDomain::new(
+                "archive",
+                "standalone",
+                explicit_arch.unwrap_or_else(|| default_arch().to_string()),
+            ),
+        };
+        let target_arch = domain.arch.clone();
+
+        let resolve_arch_str = |field: &str, val: &Value| -> Result<String, Diagnostic> {
+            match val {
+                Value::Str(s) => Ok(s.replace("$arch", &target_arch)),
+                Value::Record(r) => {
+                    let map = self.force_record_to_map(r)?;
+                    let alias = crate::lang::types::arch_alias(&target_arch);
+                    let entry = map
+                        .get(&target_arch)
+                        .or_else(|| alias.and_then(|a| map.get(a)));
+                    match entry {
+                        Some(Value::Str(s)) => Ok(s.replace("$arch", &target_arch)),
+                        Some(other) => Err(err(format!(
+                            "{}.{}.{} must be String, got {}",
+                            fn_name, field, target_arch, other
+                        ))),
+                        None => {
+                            let avail: Vec<&str> = map.keys().map(String::as_str).collect();
+                            Err(verr(format!(
+                                "{}.{} has no entry for architecture '{}' (available: {})",
+                                fn_name,
+                                field,
+                                target_arch,
+                                avail.join(", ")
+                            )))
+                        }
+                    }
+                }
+                other => Err(err(format!(
+                    "{}.{} must be String or per-arch record, got {}",
+                    fn_name, field, other
+                ))),
+            }
+        };
+
+        let (url, default_name, default_version, gh_base) = if is_github {
+            let repo = match rec.get("repo") {
+                Some(Value::Str(s)) => s.trim().to_string(),
+                _ => {
+                    return Err(err(
+                        "github.repo is required (e.g. \"llvm/llvm-project\")".into()
+                    ))
+                }
+            };
+            let parts: Vec<&str> = repo.split('/').collect();
+            if parts.len() != 2
+                || parts[0].is_empty()
+                || parts[1].is_empty()
+                || repo.contains("..")
+                || repo
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '?' | '#'))
+            {
+                return Err(verr(format!(
+                    "github.repo must be \"owner/repo\", got '{}'",
+                    repo
+                )));
+            }
+            let tag = match rec.get("tag") {
+                Some(Value::Str(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    return Err(err(
+                        "github.tag is required (e.g. \"llvmorg-23.1.3\")".into()
+                    ))
+                }
+            };
+            if tag.contains("..")
+                || tag
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '?' | '#'))
+            {
+                return Err(verr(format!("invalid github.tag '{}'", tag)));
+            }
+            let asset_val = rec.get("asset").ok_or_else(|| {
+                err("github.asset is required (filename or per-arch record)".into())
+            })?;
+            let asset = resolve_arch_str("asset", asset_val)?;
+            if asset.is_empty()
+                || asset.contains("..")
+                || asset.contains('/')
+                || asset
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '?' | '#'))
+            {
+                return Err(verr(format!("invalid github.asset '{}'", asset)));
+            }
+            let base = match rec.get("base_url") {
+                Some(Value::Str(s)) if !s.trim().is_empty() => {
+                    s.trim().trim_end_matches('/').to_string()
+                }
+                Some(other) => {
+                    return Err(err(format!(
+                        "github.base_url must be a non-empty String, got {}",
+                        other
+                    )))
+                }
+                None => std::env::var("GRAFT_GITHUB_BASE_URL")
+                    .ok()
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "https://github.com".to_string()),
+            };
+            let release_base = format!("{}/{}/releases/download/{}", base, repo, tag);
+            let full_url = format!("{}/{}", release_base, asset);
+            (full_url, parts[1].to_string(), tag, Some(release_base))
+        } else {
+            let url_val = rec.get("url").ok_or_else(|| {
+                err("archive.url is required (URL string or per-arch record)".into())
+            })?;
+            let url = resolve_arch_str("url", url_val)?;
+            let dname = crate::registry::archive::derive_archive_name(&url);
+            let dver = match rec.get("version") {
+                Some(Value::Str(s)) if !s.is_empty() => s.clone(),
+                Some(other) => {
+                    return Err(err(format!(
+                        "archive.version must be a non-empty String, got {}",
+                        other
+                    )))
+                }
+                None => "archive".to_string(),
+            };
+            (url, dname, dver, None)
+        };
+
+        if !(url.starts_with("https://")
+            || url.starts_with("http://")
+            || url.starts_with("file://"))
+        {
+            return Err(verr(format!(
+                "{}.url must start with https://, http://, or file:// (got '{}')",
+                fn_name, url
+            )));
+        }
+
+        let sha_val = rec.get("sha256").ok_or_else(|| {
+            err(format!(
+                "{}.sha256 is required (provide 64 hex chars, or \"\" to compute on fetch)",
+                fn_name
+            ))
+        })?;
+        let raw_sha = resolve_arch_str("sha256", sha_val)?;
+        let trimmed_sha = raw_sha.trim();
+        let norm_sha = trimmed_sha
+            .strip_prefix("sha256:")
+            .unwrap_or(trimmed_sha)
+            .to_ascii_lowercase();
+        if !norm_sha.is_empty()
+            && (norm_sha.len() != 64 || !norm_sha.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(verr(format!(
+                "{}.sha256 must be 64 hex characters (or \"\" to print the actual hash on first fetch), got '{}'",
+                fn_name, raw_sha
+            )));
+        }
+
+        let name = match rec.get("name") {
+            Some(Value::Str(s)) if !s.trim().is_empty() => s.trim().to_string(),
+            Some(other) => {
+                return Err(err(format!(
+                    "{}.name must be a non-empty String, got {}",
+                    fn_name, other
+                )))
+            }
+            None => default_name,
+        };
+
+        let strip = match rec.get("strip") {
+            None | Some(Value::Bool(false)) => 0u32,
+            Some(Value::Bool(true)) => 1u32,
+            Some(Value::Int(n)) if (0..=16).contains(n) => *n as u32,
+            Some(other) => {
+                return Err(verr(format!(
+                    "{}.strip must be Bool or Int in 0..=16, got {}",
+                    fn_name, other
+                )))
+            }
+        };
+
+        let key_path = match rec.get("key") {
+            None => None,
+            Some(Value::Path(p)) | Some(Value::Str(p)) => {
+                let resolved = resolve_import_path(self.base_dir.as_deref(), p);
+                let canon = fs::canonicalize(&resolved).map_err(|e| {
+                    err(format!(
+                        "{}.key '{}' is not readable: {}",
+                        fn_name,
+                        resolved.display(),
+                        e
+                    ))
+                })?;
+                Some(canon.to_string_lossy().into_owned())
+            }
+            Some(other) => {
+                return Err(err(format!(
+                    "{}.key must be a Path or String, got {}",
+                    fn_name, other
+                )))
+            }
+        };
+
+        let sig_url = match rec.get("sig") {
+            None => key_path.as_ref().map(|_| format!("{}.sig", url)),
+            Some(v) => {
+                if key_path.is_none() {
+                    return Err(verr(format!(
+                        "{}.sig requires `key` (path to the signer's OpenPGP public key)",
+                        fn_name
+                    )));
+                }
+                let raw_sig = resolve_arch_str("sig", v)?;
+                let full_sig = if raw_sig.starts_with("https://")
+                    || raw_sig.starts_with("http://")
+                    || raw_sig.starts_with("file://")
+                {
+                    raw_sig
+                } else if let Some(ref base) = gh_base {
+                    format!("{}/{}", base, raw_sig.trim_start_matches('/'))
+                } else {
+                    return Err(verr(format!(
+                        "{}.sig must start with https://, http://, or file:// (got '{}')",
+                        fn_name, raw_sig
+                    )));
+                };
+                Some(full_sig)
+            }
+        };
+
+        if let (Some(ref kp), Some(ref su)) = (&key_path, &sig_url) {
+            crate::registry::archive::register_archive_signature_policy(&url, Path::new(kp), su);
+        }
+
+        Ok(Value::Pkg(PkgRef {
+            domain,
+            name,
+            version_req: None,
+            archive: Some(ArchiveSpec {
+                url,
+                sha256: norm_sha,
+                version: default_version,
+                strip,
+                sig_url,
+                key_path,
+            }),
         }))
     }
 
@@ -1399,7 +1772,11 @@ impl Evaluator {
                             let v = self.eval_expr(e, env, self_rec, super_rec)?;
                             match v {
                                 Value::Pkg(pkg) => {
-                                    rendered.push_str(&format!("/usr/bin/{}", pkg.name));
+                                    if let Some(prefix) = pkg.mount_prefix() {
+                                        rendered.push_str(&prefix);
+                                    } else {
+                                        rendered.push_str(&format!("/usr/bin/{}", pkg.name));
+                                    }
                                     referenced_pkgs.push(pkg);
                                 }
                                 Value::Path(path) => {
@@ -1472,6 +1849,7 @@ impl Evaluator {
                         // and our lexer allows `-` in identifiers too!
                         name: field.clone(),
                         version_req: None,
+                        archive: None,
                     })),
                     Value::Record(rec) => self.eval_record_field(&rec, field, expr.span),
                     Value::Module(m) => m.get(field).cloned().ok_or_else(|| {
@@ -1498,6 +1876,7 @@ impl Evaluator {
                                 domain: domain.clone(),
                                 name: f.clone(),
                                 version_req: None,
+                                archive: None,
                             }));
                         }
                         Ok(Value::List(out))
@@ -1765,7 +2144,11 @@ impl Evaluator {
                     ));
                 }
                 for pkg in b.packages {
-                    if !a.packages.iter().any(|p| p.name == pkg.name) {
+                    if !a
+                        .packages
+                        .iter()
+                        .any(|p| p.name == pkg.name && p.archive == pkg.archive)
+                    {
                         a.packages.push(pkg);
                     }
                 }
@@ -2431,6 +2814,8 @@ impl Evaluator {
                 }))
             }
             "pkgbuild" => self.eval_pkgbuild(args, span),
+            "archive" => self.eval_archive(false, args, span),
+            "github" => self.eval_archive(true, args, span),
             "system" => {
                 let rec = match args.into_iter().next() {
                     Some(Value::Record(r)) => self.force_record_to_map(&r)?,
@@ -3542,7 +3927,9 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Path(x), Value::Path(y)) => x == y,
-        (Value::Pkg(x), Value::Pkg(y)) => x.domain == y.domain && x.name == y.name,
+        (Value::Pkg(x), Value::Pkg(y)) => {
+            x.domain == y.domain && x.name == y.name && x.archive == y.archive
+        }
         (Value::List(xs), Value::List(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| values_equal(x, y))
         }
@@ -3556,6 +3943,7 @@ fn value_to_plain_string(v: &Value) -> String {
         Value::Path(p) => p.clone(),
         Value::Int(n) => n.to_string(),
         Value::Bool(b) => b.to_string(),
+        Value::Pkg(p) => p.mount_prefix().unwrap_or_else(|| "/usr".to_string()),
         other => format!("{}", other),
     }
 }

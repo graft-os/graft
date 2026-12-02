@@ -278,16 +278,48 @@ fn resolve_dep_toolchain(
                 dep_key, dep.name
             ))
         } else {
-            let idx_reg = registry::load_registry_index(&tc.domain, &store.root, false)?;
-            let reqs: Vec<String> = tc.packages.iter().map(|p| p.name.clone()).collect();
-            let resolved = solver::resolve(&idx_reg, &reqs)?;
-            let pkgs = store.fetch_and_store_packages(&resolved.packages, 6)?;
+            let mut distro_reqs: Vec<String> = Vec::new();
+            let mut archive_pkgs = Vec::new();
+            for p in &tc.packages {
+                if p.archive.is_some() {
+                    archive_pkgs.push(p);
+                } else {
+                    distro_reqs.push(p.name.clone());
+                }
+            }
+            let mut roots = Vec::new();
+            let mut pkgs = if !distro_reqs.is_empty() {
+                let idx_reg = registry::load_registry_index(&tc.domain, &store.root, false)?;
+                let resolved = solver::resolve(&idx_reg, &distro_reqs)?;
+                roots.extend(resolved.roots);
+                store.fetch_and_store_packages(&resolved.packages, 6)?
+            } else {
+                Vec::new()
+            };
+            for p in archive_pkgs {
+                let spec = p.archive.as_ref().expect("checked is_some");
+                let fetch_spec = crate::store::ArchiveFetchSpec {
+                    name: &p.name,
+                    version: &spec.version,
+                    arch: &p.domain.arch,
+                    url: &spec.url,
+                    expected_sha256: &spec.sha256,
+                    strip: spec.strip,
+                    sig_url: spec.sig_url.as_deref(),
+                    key_path: spec.key_path.as_deref().map(Path::new),
+                };
+                let lp = store.fetch_and_store_archive(&fetch_spec)?;
+                if !roots.contains(&p.name) {
+                    roots.push(p.name.clone());
+                }
+                pkgs.push(lp);
+            }
             Ok(LockedEnv {
                 domain: tc.domain.to_string(),
                 provider: tc.domain.provider.clone(),
                 release: tc.domain.release.clone(),
                 arch: tc.domain.arch.clone(),
-                roots: resolved.roots,
+                roots,
                 packages: pkgs,
                 variant: None,
             })
@@ -958,8 +990,15 @@ fn run_bwrap_build(
             .arg("SSL_CERT_FILE")
             .arg("/etc/ssl/certs/ca-certificates.crt");
     }
+    let archive_ld = runtime::archive_ld_library_path(tc_rootfs, vars);
     for (k, v) in vars {
+        if k == "LD_LIBRARY_PATH" && archive_ld.is_some() {
+            continue;
+        }
         cmd.arg("--setenv").arg(k).arg(v);
+    }
+    if let Some(ld) = archive_ld {
+        cmd.arg("--setenv").arg("LD_LIBRARY_PATH").arg(ld);
     }
     cmd.arg("--")
         .arg("/bin/sh")
@@ -1057,8 +1096,15 @@ fn run_unshare_build(
     {
         cmd.env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt");
     }
+    let archive_ld = runtime::archive_ld_library_path(tc_rootfs, vars);
     for (k, v) in vars {
+        if k == "LD_LIBRARY_PATH" && archive_ld.is_some() {
+            continue;
+        }
         cmd.env(k, v);
+    }
+    if let Some(ld) = archive_ld {
+        cmd.env("LD_LIBRARY_PATH", ld);
     }
     cmd.status()
         .map_err(|e| format!("failed spawning unshare build sandbox: {}", e))

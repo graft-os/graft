@@ -373,6 +373,48 @@ pub struct GcReport {
     pub reclaimed_bytes: u64,
 }
 
+/// Specification for fetching and unpacking a direct remote binary archive into the CAS.
+#[derive(Debug, Clone)]
+pub struct ArchiveFetchSpec<'a> {
+    pub name: &'a str,
+    pub version: &'a str,
+    pub arch: &'a str,
+    pub url: &'a str,
+    /// Expected lowercase 64-char hex SHA-256, or `""` to refuse committing and print the actual hash.
+    pub expected_sha256: &'a str,
+    pub strip: u32,
+    pub sig_url: Option<&'a str>,
+    pub key_path: Option<&'a Path>,
+}
+
+/// Computes the deterministic rootfs mount prefix for a remote archive package.
+pub fn archive_mount_prefix(name: &str, sha256: &str) -> String {
+    let safe_name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let safe_name = safe_name.trim_matches(['-', '.']);
+    let label = if safe_name.is_empty() {
+        "archive"
+    } else {
+        safe_name
+    };
+    let tag = if sha256.len() >= 12 {
+        &sha256[..12]
+    } else if !sha256.is_empty() {
+        sha256
+    } else {
+        "unpinned"
+    };
+    format!("/graft/pkg/{}-{}", label, tag)
+}
+
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self, String> {
         for sub in ["objects", "packages", "envs", "builds", "indices"] {
@@ -393,12 +435,26 @@ impl Store {
     }
 
     pub fn package_dir(&self, sha256: &str) -> PathBuf {
-        self.root.join("packages").join(sha256)
+        self.package_dir_for(sha256, 0)
+    }
+
+    pub fn package_dir_for(&self, sha256: &str, strip: u32) -> PathBuf {
+        if strip == 0 {
+            self.root.join("packages").join(sha256)
+        } else {
+            self.root
+                .join("packages")
+                .join(format!("{}-strip{}", sha256, strip))
+        }
     }
 
     /// A package directory is usable only if it was fully committed by the current extraction format.
     pub fn package_ready(&self, sha256: &str) -> bool {
-        let dir = self.package_dir(sha256);
+        self.package_ready_for(sha256, 0)
+    }
+
+    pub fn package_ready_for(&self, sha256: &str, strip: u32) -> bool {
+        let dir = self.package_dir_for(sha256, strip);
         if !dir.join(".graft-complete").exists() {
             return false;
         }
@@ -418,7 +474,11 @@ impl Store {
     /// Useful for `graft run` to discover the main binary of a package whose binary name
     /// differs from the distro package name (e.g. `ripgrep` -> `rg`).
     pub fn list_package_bins(&self, sha256: &str) -> Vec<String> {
-        let pkg_dir = self.package_dir(sha256);
+        self.list_package_bins_for(sha256, 0)
+    }
+
+    pub fn list_package_bins_for(&self, sha256: &str, strip: u32) -> Vec<String> {
+        let pkg_dir = self.package_dir_for(sha256, strip);
         let mut bins = Vec::new();
         for sub in ["usr/bin", "bin", "usr/sbin", "sbin"] {
             let dir = pkg_dir.join(sub);
@@ -452,7 +512,7 @@ impl Store {
             let mut found_for_root = false;
             for lp in &locked.packages {
                 if &lp.name == root {
-                    for b in self.list_package_bins(&lp.sha256) {
+                    for b in self.list_package_bins_for(&lp.sha256, lp.strip) {
                         found_for_root = true;
                         if !bins.contains(&b) {
                             bins.push(b);
@@ -545,6 +605,9 @@ impl Store {
                     source: meta.source.clone(),
                     source_version: meta.source_version.clone(),
                     alternatives: meta.alternatives.clone(),
+                    strip: 0,
+                    prefix: None,
+                    sig_url: None,
                 });
             }
         }
@@ -627,6 +690,9 @@ impl Store {
                                     source: meta.source.clone(),
                                     source_version: meta.source_version.clone(),
                                     alternatives: meta.alternatives.clone(),
+                                    strip: 0,
+                                    prefix: None,
+                                    sig_url: None,
                                 },
                                 false,
                             ))
@@ -814,6 +880,154 @@ impl Store {
             source: meta.source.clone(),
             source_version: meta.source_version.clone(),
             alternatives: meta.alternatives.clone(),
+            strip: 0,
+            prefix: None,
+            sig_url: None,
+        })
+    }
+
+    /// Streams a remote binary archive (`.tar.zst`, `.tar.xz`, `.tar.gz`, `.tgz`, `.tar`) to disk,
+    /// verifies its required SHA-256 (printing the computed hash on missing/mismatched hashes
+    /// without unpacking into CAS), verifies an optional detached OpenPGP signature via `gpgv`,
+    /// and unpacks into the kernel-immutable CAS with optional `strip` of leading components.
+    pub fn fetch_and_store_archive(
+        &self,
+        spec: &ArchiveFetchSpec<'_>,
+    ) -> Result<LockedPackage, String> {
+        let expected_sha = spec.expected_sha256.trim().to_ascii_lowercase();
+        if !expected_sha.is_empty() && self.package_ready_for(&expected_sha, spec.strip) {
+            let pkg_dir = self.package_dir_for(&expected_sha, spec.strip);
+            let cached_size = fs::read_to_string(pkg_dir.join(".graft-size"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            return Ok(LockedPackage {
+                name: spec.name.to_string(),
+                version: spec.version.to_string(),
+                arch: spec.arch.to_string(),
+                url: spec.url.to_string(),
+                sha256: expected_sha.clone(),
+                upstream_checksum: expected_sha.clone(),
+                size: cached_size,
+                depends: Vec::new(),
+                source: None,
+                source_version: None,
+                alternatives: BTreeMap::new(),
+                strip: spec.strip,
+                prefix: Some(archive_mount_prefix(spec.name, &expected_sha)),
+                sig_url: spec.sig_url.map(str::to_string),
+            });
+        }
+
+        let progress = FetchProgress::new(1, 0);
+        progress.start_pkg(spec.name, spec.version, spec.url);
+
+        let dl_path = self
+            .root
+            .join("packages")
+            .join(format!(".tmp-archive-dl-{}", next_tmp_tag()));
+        let _dl_guard = TempFileGuard(dl_path.clone());
+
+        let mut last_seen = 0u64;
+        let downloaded = crate::registry::http_get_to_file_with_progress(
+            spec.url,
+            &dl_path,
+            |written, total| {
+                if let Some(t) = total {
+                    progress.total_bytes.store(t, Ordering::Relaxed);
+                }
+                if written < last_seen {
+                    progress.sub_bytes(last_seen - written);
+                } else if written > last_seen {
+                    progress.add_bytes(written - last_seen, spec.name);
+                }
+                last_seen = written;
+            },
+        )?;
+        progress.finish_pkg(spec.name);
+        progress.finish_all();
+
+        let actual_sha = downloaded.sha256;
+        if expected_sha.is_empty() {
+            return Err(format!(
+                "missing sha256 for archive '{}' ({}): refusing to unpack unverified archive.\n  \
+                 actual sha256: {}\n  \
+                 paste into your recipe: sha256 = \"{}\"",
+                spec.name, spec.url, actual_sha, actual_sha
+            ));
+        }
+        if expected_sha != actual_sha {
+            return Err(format!(
+                "SHA256 mismatch for archive '{}' ({}):\n  \
+                 expected: {}\n  \
+                 actual  : {}\n  \
+                 if this update is intended, set: sha256 = \"{}\"",
+                spec.name, spec.url, expected_sha, actual_sha, actual_sha
+            ));
+        }
+
+        if let Some(key_path) = spec.key_path {
+            let default_sig = format!("{}.sig", spec.url);
+            let sig_url = spec.sig_url.unwrap_or(&default_sig);
+            crate::registry::archive::verify_archive_signature(
+                spec.name,
+                spec.url,
+                sig_url,
+                key_path,
+                &dl_path,
+                &self.root.join("indices"),
+            )?;
+        }
+
+        let pkg_dir = self.package_dir_for(&actual_sha, spec.strip);
+        if !self.package_ready_for(&actual_sha, spec.strip) {
+            let tmp_dir = self.root.join("packages").join(format!(
+                ".tmp-archive-{}-{}",
+                &actual_sha[..16],
+                next_tmp_tag()
+            ));
+            if tmp_dir.exists() {
+                let _ = fs::remove_dir_all(&tmp_dir);
+            }
+            fs::create_dir_all(&tmp_dir)
+                .map_err(|e| format!("failed creating temp extract dir: {}", e))?;
+
+            self.extract_archive_file(spec.url, &dl_path, &tmp_dir, spec.strip)?;
+            fs::write(tmp_dir.join(".graft-format"), PACKAGE_FORMAT.to_string())
+                .map_err(|e| format!("failed writing format marker: {}", e))?;
+            fs::write(tmp_dir.join(".graft-size"), downloaded.bytes.to_string())
+                .map_err(|e| format!("failed writing size marker: {}", e))?;
+            fs::write(tmp_dir.join(".graft-complete"), &actual_sha)
+                .map_err(|e| format!("failed writing completion marker: {}", e))?;
+
+            if let Err(e) = fs::rename(&tmp_dir, &pkg_dir) {
+                if self.package_ready_for(&actual_sha, spec.strip) {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                } else {
+                    let _ = fs::remove_dir_all(&pkg_dir);
+                    fs::rename(&tmp_dir, &pkg_dir).map_err(|e2| {
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                        format!("failed committing CAS archive dir: {} ({})", e2, e)
+                    })?;
+                }
+            }
+        }
+
+        Ok(LockedPackage {
+            name: spec.name.to_string(),
+            version: spec.version.to_string(),
+            arch: spec.arch.to_string(),
+            url: spec.url.to_string(),
+            sha256: actual_sha.clone(),
+            upstream_checksum: actual_sha.clone(),
+            size: downloaded.bytes,
+            depends: Vec::new(),
+            source: None,
+            source_version: None,
+            alternatives: BTreeMap::new(),
+            strip: spec.strip,
+            prefix: Some(archive_mount_prefix(spec.name, &actual_sha)),
+            sig_url: spec.sig_url.map(str::to_string),
         })
     }
 
@@ -863,8 +1077,28 @@ impl Store {
 
     /// Ensure a `LockedPackage` is materialized in the CAS store (used for `--locked` offline replay).
     pub fn ensure_locked_package(&self, locked: &LockedPackage) -> Result<PathBuf, String> {
-        let pkg_dir = self.package_dir(&locked.sha256);
-        if self.package_ready(&locked.sha256) {
+        let pkg_dir = self.package_dir_for(&locked.sha256, locked.strip);
+        if self.package_ready_for(&locked.sha256, locked.strip) {
+            return Ok(pkg_dir);
+        }
+        if locked.prefix.is_some() || locked.strip > 0 || locked.sig_url.is_some() {
+            let policy = crate::registry::archive::lookup_archive_signature_policy(&locked.url);
+            let sig_url = locked
+                .sig_url
+                .as_deref()
+                .or_else(|| policy.as_ref().map(|p| p.sig_url.as_str()));
+            let key_path = policy.as_ref().map(|p| p.key_path.as_path());
+            let spec = ArchiveFetchSpec {
+                name: &locked.name,
+                version: &locked.version,
+                arch: &locked.arch,
+                url: &locked.url,
+                expected_sha256: &locked.sha256,
+                strip: locked.strip,
+                sig_url,
+                key_path,
+            };
+            self.fetch_and_store_archive(&spec)?;
             return Ok(pkg_dir);
         }
         let meta = PackageMeta {
@@ -889,6 +1123,64 @@ impl Store {
         };
         self.fetch_and_store_package(&meta, Some(&locked.sha256))?;
         Ok(pkg_dir)
+    }
+
+    /// Streams a remote tar archive (`.tar.zst`, `.tar.xz`, `.tar.gz`, `.tgz`, `.tar`) directly
+    /// from disk into `dest_dir`, stripping `strip` leading path components without buffering the
+    /// archive in memory.
+    pub fn extract_archive_file(
+        &self,
+        url: &str,
+        archive_path: &Path,
+        dest_dir: &Path,
+        strip: u32,
+    ) -> Result<(), String> {
+        let mut magic = [0u8; 8];
+        let magic_len = {
+            let mut f = fs::File::open(archive_path)
+                .map_err(|e| format!("open {}: {}", archive_path.display(), e))?;
+            f.read(&mut magic)
+                .map_err(|e| format!("read magic {}: {}", archive_path.display(), e))?
+        };
+        let magic = &magic[..magic_len];
+        let clean_url = url.split(['?', '#']).next().unwrap_or(url);
+
+        if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+            || clean_url.ends_with(".tar.zst")
+            || clean_url.ends_with(".tzst")
+        {
+            let file = fs::File::open(archive_path)
+                .map_err(|e| format!("open {}: {}", archive_path.display(), e))?;
+            let dec = StreamingDecoder::new(BufReader::new(file))
+                .map_err(|e| format!("zstd init error: {}", e))?;
+            self.extract_tar_reader_stripped(dec, dest_dir, strip)
+        } else if magic.starts_with(b"\xfd7zXZ\x00")
+            || clean_url.ends_with(".tar.xz")
+            || clean_url.ends_with(".txz")
+        {
+            let file = fs::File::open(archive_path)
+                .map_err(|e| format!("open {}: {}", archive_path.display(), e))?;
+            with_xz_stream(BufReader::new(file), |pipe| {
+                self.extract_tar_reader_stripped(pipe, dest_dir, strip)
+            })
+        } else if magic.starts_with(&[0x1f, 0x8b])
+            || clean_url.ends_with(".tar.gz")
+            || clean_url.ends_with(".tgz")
+        {
+            let file = fs::File::open(archive_path)
+                .map_err(|e| format!("open {}: {}", archive_path.display(), e))?;
+            let dec = GzDecoder::new(BufReader::new(file));
+            self.extract_tar_reader_stripped(dec, dest_dir, strip)
+        } else if clean_url.ends_with(".tar") {
+            let file = fs::File::open(archive_path)
+                .map_err(|e| format!("open {}: {}", archive_path.display(), e))?;
+            self.extract_tar_reader_stripped(BufReader::new(file), dest_dir, strip)
+        } else {
+            Err(format!(
+                "unsupported archive format for '{}' (supported: .tar.zst, .tar.xz, .tar.gz, .tgz, .tar)",
+                url
+            ))
+        }
     }
 
     /// Streams an archive file on disk directly into `dest_dir` (decompressing and hashing each
@@ -1440,6 +1732,15 @@ impl Store {
     }
 
     fn extract_tar_reader<R: Read>(&self, reader: R, dest_dir: &Path) -> Result<(), String> {
+        self.extract_tar_reader_stripped(reader, dest_dir, 0)
+    }
+
+    fn extract_tar_reader_stripped<R: Read>(
+        &self,
+        reader: R,
+        dest_dir: &Path,
+        strip: u32,
+    ) -> Result<(), String> {
         let mut archive = Archive::new(reader);
         let entries = archive
             .entries()
@@ -1455,7 +1756,7 @@ impl Store {
                 .map_err(|e| format!("tar path error: {}", e))?
                 .into_owned();
 
-            let Some(rel_path) = sanitize_rel_path(&raw_path) else {
+            let Some(rel_path) = sanitize_and_strip_rel_path(&raw_path, strip) else {
                 continue;
             };
 
@@ -1566,7 +1867,9 @@ impl Store {
                 }
                 EntryType::Link => {
                     if let Ok(Some(link_target)) = entry.link_name() {
-                        if let Some(link_rel) = sanitize_rel_path(link_target.as_ref()) {
+                        if let Some(link_rel) =
+                            sanitize_and_strip_rel_path(link_target.as_ref(), strip)
+                        {
                             let src = if has_symlink_ancestor(dest_dir, &link_rel) {
                                 match resolve_entry_in_root(dest_dir, &link_rel) {
                                     Some(p) => p,
@@ -1856,6 +2159,27 @@ impl Store {
                 }
             }
         }
+        // Include remote archive mount prefixes and strip counts when present.
+        let mut archive_pkgs: Vec<&LockedPackage> = packages
+            .iter()
+            .filter(|p| p.strip > 0 || p.prefix.is_some())
+            .collect();
+        if !archive_pkgs.is_empty() {
+            archive_pkgs.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.sha256.cmp(&b.sha256)));
+            hasher.update(b"GRAFT-ARCHIVES-V1\n");
+            for pkg in archive_pkgs {
+                hasher.update(pkg.name.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(pkg.sha256.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(pkg.strip.to_string().as_bytes());
+                hasher.update(b"\0");
+                if let Some(ref pref) = pkg.prefix {
+                    hasher.update(pref.as_bytes());
+                }
+                hasher.update(b"\n");
+            }
+        }
         let env_hash = hex::encode(hasher.finalize())[..24].to_string();
         let env_dir = self.root.join("envs").join(&env_hash);
         let rootfs = env_dir.join("rootfs");
@@ -1879,9 +2203,21 @@ impl Store {
         let tmp_rootfs = tmp_env.join("rootfs");
         fs::create_dir_all(&tmp_rootfs).map_err(|e| format!("mkdir rootfs: {}", e))?;
 
+        let mut archive_mounts: Vec<(PathBuf, PathBuf)> = Vec::new();
         for pkg in packages {
             let pkg_dir = self.ensure_locked_package(pkg)?;
-            link_tree(&pkg_dir, &tmp_rootfs, &tmp_rootfs)?;
+            if let Some(ref pref) = pkg.prefix {
+                let Some(pref_rel) = sanitize_rel_path(Path::new(pref)) else {
+                    return Err(format!("invalid archive prefix '{}'", pref));
+                };
+                let dst = tmp_rootfs.join(&pref_rel);
+                fs::create_dir_all(&dst)
+                    .map_err(|e| format!("mkdir archive prefix {}: {}", dst.display(), e))?;
+                link_tree(&pkg_dir, &dst, &tmp_rootfs)?;
+                archive_mounts.push((pref_rel, dst));
+            } else {
+                link_tree(&pkg_dir, &tmp_rootfs, &tmp_rootfs)?;
+            }
         }
 
         // Only create FHS dirs the packages didn't provide (as dirs *or* usrmerge symlinks)
@@ -1901,6 +2237,10 @@ impl Store {
             if p.symlink_metadata().is_err() {
                 fs::create_dir_all(&p).map_err(|e| format!("mkdir fhs {}: {}", dir, e))?;
             }
+        }
+
+        for (pref_rel, mounted_dir) in &archive_mounts {
+            link_archive_bins(&tmp_rootfs, pref_rel, mounted_dir)?;
         }
 
         apply_package_alternatives(&tmp_rootfs, packages);
@@ -2054,7 +2394,11 @@ impl Store {
         if let Ok(rd) = fs::read_dir(self.root.join("packages")) {
             for entry in rd.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') || live_pkg_shas.contains(&name) {
+                let is_live = live_pkg_shas.contains(&name)
+                    || name
+                        .split_once("-strip")
+                        .is_some_and(|(base, _)| live_pkg_shas.contains(base));
+                if name.starts_with('.') || is_live {
                     continue;
                 }
                 report.removed_packages += 1;
@@ -2902,14 +3246,80 @@ fn extract_control_tar(tar_bytes: &[u8], meta_dir: &Path) -> Result<(), String> 
     Ok(())
 }
 
+/// Exposes executables from a prefix-mounted remote archive (`<rootfs>/<pref_rel>/{bin,usr/bin,sbin,usr/sbin}`)
+/// inside `<rootfs>/usr/bin` using relative symlinks so they resolve identically both inside
+/// chroot/bwrap namespaces and on the host (`DirectLoader` / `graft env`), while keeping
+/// `/proc/self/exe` and ELF `$ORIGIN/../lib` pointing into the archive's own prefix tree.
+fn link_archive_bins(rootfs: &Path, pref_rel: &Path, mounted_dir: &Path) -> Result<(), String> {
+    let usr_bin_raw = rootfs.join("usr/bin");
+    let usr_bin = resolve_dir_in_root(rootfs, &usr_bin_raw);
+    if !usr_bin.starts_with(rootfs) {
+        return Ok(());
+    }
+    fs::create_dir_all(&usr_bin).map_err(|e| format!("mkdir {}: {}", usr_bin.display(), e))?;
+    let rel_usr_bin = usr_bin.strip_prefix(rootfs).unwrap_or(Path::new("usr/bin"));
+    let depth = rel_usr_bin.components().count();
+    let mut up = PathBuf::new();
+    for _ in 0..depth {
+        up.push("..");
+    }
+
+    for sub in ["bin", "usr/bin", "sbin", "usr/sbin"] {
+        let bin_dir = mounted_dir.join(sub);
+        let Ok(rd) = fs::read_dir(&bin_dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let Ok(meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
+                continue;
+            }
+            let fname = entry.file_name();
+            let dst = usr_bin.join(&fname);
+            if let Ok(dm) = dst.symlink_metadata() {
+                if dm.file_type().is_dir() {
+                    continue;
+                }
+                let _ = fs::remove_file(&dst);
+            }
+            let target = up.join(pref_rel).join(sub).join(&fname);
+            symlink(&target, &dst).map_err(|e| {
+                format!(
+                    "symlink archive bin {} -> {}: {}",
+                    dst.display(),
+                    target.display(),
+                    e
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn sanitize_rel_path(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
+    sanitize_and_strip_rel_path(path, 0)
+}
+
+fn sanitize_and_strip_rel_path(path: &Path, strip: u32) -> Option<PathBuf> {
+    let mut parts = Vec::new();
     for comp in path.components() {
         match comp {
-            Component::Normal(p) => out.push(p),
+            Component::Normal(p) => parts.push(p),
             Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
             Component::ParentDir => return None,
         }
+    }
+    let skip = strip as usize;
+    if parts.len() <= skip {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for p in &parts[skip..] {
+        out.push(p);
     }
     if out.as_os_str().is_empty() {
         None
@@ -3197,6 +3607,9 @@ mod tests {
             source: None,
             source_version: None,
             alternatives: alts,
+            strip: 0,
+            prefix: None,
+            sig_url: None,
         };
 
         // Pass `dash` before `bash` in the slice to prove deterministic name-sorted order (`bash`
@@ -3465,6 +3878,212 @@ mod tests {
             fs::read(dest.join("usr/share/doc/pkg/INSTALL")).unwrap(),
             b"doc-install"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Wraps `payload` in a valid RFC 8878 Zstandard frame using raw (uncompressed) blocks so
+    /// tests can exercise `ruzstd::StreamingDecoder` in pure Rust without shelling out to `zstd`.
+    fn wrap_zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 16);
+        out.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]); // Zstandard magic
+        out.push(0x00); // Frame_Header_Descriptor (no dict, no checksum, no FCS, window present)
+        out.push(0x00); // Window_Descriptor
+        const MAX_BLOCK: usize = 64 * 1024;
+        if payload.is_empty() {
+            let hdr: u32 = 1; // Last_Block = 1, Raw_Block = 0, Size = 0
+            out.extend_from_slice(&hdr.to_le_bytes()[..3]);
+            return out;
+        }
+        let chunks: Vec<&[u8]> = payload.chunks(MAX_BLOCK).collect();
+        for (i, ch) in chunks.iter().enumerate() {
+            let last: u32 = if i + 1 == chunks.len() { 1 } else { 0 };
+            let hdr: u32 = ((ch.len() as u32) << 3) | last;
+            out.extend_from_slice(&hdr.to_le_bytes()[..3]);
+            out.extend_from_slice(ch);
+        }
+        out
+    }
+
+    #[test]
+    fn fetch_and_store_archive_streams_zst_xz_gz_with_strip_hash_checks_and_prefix() {
+        let base = std::env::temp_dir().join(format!("graft-archive-test-{}", next_tmp_tag()));
+        let _ = fs::remove_dir_all(&base);
+        let store = Store::open(base.join("store")).unwrap();
+        let src_dir = base.join("dist");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        // Build a tar containing a top-level dir (`LLVM-23.1.3-Linux-X64/...`) with bin/, lib/,
+        // and a hardlink inside bin/.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            let add_file =
+                |b: &mut tar::Builder<&mut Vec<u8>>, path: &str, data: &[u8], mode: u32| {
+                    let mut hdr = tar::Header::new_gnu();
+                    hdr.set_size(data.len() as u64);
+                    hdr.set_mode(mode);
+                    hdr.set_cksum();
+                    b.append_data(&mut hdr, path, data).unwrap();
+                };
+            add_file(
+                &mut b,
+                "LLVM-23.1.3-Linux-X64/bin/clang",
+                b"#!/bin/sh\necho fake-clang-23\n",
+                0o755,
+            );
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(EntryType::Link);
+            link_hdr.set_size(0);
+            link_hdr.set_mode(0o755);
+            b.append_link(
+                &mut link_hdr,
+                "LLVM-23.1.3-Linux-X64/bin/clang++",
+                "LLVM-23.1.3-Linux-X64/bin/clang",
+            )
+            .unwrap();
+            add_file(
+                &mut b,
+                "LLVM-23.1.3-Linux-X64/lib/libLLVM.so.23.1",
+                b"FAKE-LLVM-SO-23.1",
+                0o644,
+            );
+            b.finish().unwrap();
+        }
+
+        // 1. Write .tar.zst, .tar.xz, and .tar.gz variants to local files.
+        let zst_bytes = wrap_zstd_raw_frame(&tar_bytes);
+        let zst_path = src_dir.join("LLVM-23.1.3-Linux-X64.tar.zst");
+        fs::write(&zst_path, &zst_bytes).unwrap();
+        let zst_sha = sha256_hex(&zst_bytes);
+        let zst_url = format!("file://{}", zst_path.display());
+
+        let mut xz_bytes = Vec::new();
+        lzma_rs::xz_compress(&mut Cursor::new(&tar_bytes), &mut xz_bytes).unwrap();
+        let xz_path = src_dir.join("LLVM-23.1.3-Linux-X64.tar.xz");
+        fs::write(&xz_path, &xz_bytes).unwrap();
+        let xz_sha = sha256_hex(&xz_bytes);
+        let xz_url = format!("file://{}", xz_path.display());
+
+        let mut gz_bytes = Vec::new();
+        {
+            let mut enc =
+                flate2::write::GzEncoder::new(&mut gz_bytes, flate2::Compression::default());
+            enc.write_all(&tar_bytes).unwrap();
+            enc.finish().unwrap();
+        }
+        let gz_path = src_dir.join("LLVM-23.1.3-Linux-X64.tar.gz");
+        fs::write(&gz_path, &gz_bytes).unwrap();
+        let gz_sha = sha256_hex(&gz_bytes);
+        let gz_url = format!("file://{}", gz_path.display());
+
+        // 2. Empty sha256 refuses to unpack and prints the actual hash to paste.
+        let err_empty = store
+            .fetch_and_store_archive(&ArchiveFetchSpec {
+                name: "llvm",
+                version: "llvmorg-23.1.3",
+                arch: "x86_64",
+                url: &zst_url,
+                expected_sha256: "",
+                strip: 1,
+                sig_url: None,
+                key_path: None,
+            })
+            .unwrap_err();
+        assert!(err_empty.contains(&zst_sha), "{}", err_empty);
+        assert!(!store.package_ready_for(&zst_sha, 1));
+
+        // 3. Mismatched sha256 refuses to unpack and prints expected + actual hash.
+        let wrong_sha = "0".repeat(64);
+        let err_wrong = store
+            .fetch_and_store_archive(&ArchiveFetchSpec {
+                name: "llvm",
+                version: "llvmorg-23.1.3",
+                arch: "x86_64",
+                url: &zst_url,
+                expected_sha256: &wrong_sha,
+                strip: 1,
+                sig_url: None,
+                key_path: None,
+            })
+            .unwrap_err();
+        assert!(
+            err_wrong.contains(&wrong_sha) && err_wrong.contains(&zst_sha),
+            "{}",
+            err_wrong
+        );
+        assert!(!store.package_ready_for(&zst_sha, 1));
+
+        // 4. Correct sha256 succeeds for .tar.zst, .tar.xz, and .tar.gz with CAS deduplication.
+        let lp_zst = store
+            .fetch_and_store_archive(&ArchiveFetchSpec {
+                name: "llvm",
+                version: "llvmorg-23.1.3",
+                arch: "x86_64",
+                url: &zst_url,
+                expected_sha256: &zst_sha,
+                strip: 1,
+                sig_url: None,
+                key_path: None,
+            })
+            .unwrap();
+        let lp_xz = store
+            .fetch_and_store_archive(&ArchiveFetchSpec {
+                name: "llvm-xz",
+                version: "llvmorg-23.1.3",
+                arch: "x86_64",
+                url: &xz_url,
+                expected_sha256: &xz_sha,
+                strip: 1,
+                sig_url: None,
+                key_path: None,
+            })
+            .unwrap();
+        let lp_gz = store
+            .fetch_and_store_archive(&ArchiveFetchSpec {
+                name: "llvm-gz",
+                version: "llvmorg-23.1.3",
+                arch: "x86_64",
+                url: &gz_url,
+                expected_sha256: &gz_sha,
+                strip: 1,
+                sig_url: None,
+                key_path: None,
+            })
+            .unwrap();
+
+        for lp in [&lp_zst, &lp_xz, &lp_gz] {
+            let pkg_dir = store.package_dir_for(&lp.sha256, 1);
+            assert!(pkg_dir.join("bin/clang").is_file());
+            assert!(pkg_dir.join("bin/clang++").is_file());
+            assert_eq!(
+                fs::read(pkg_dir.join("lib/libLLVM.so.23.1")).unwrap(),
+                b"FAKE-LLVM-SO-23.1"
+            );
+            // Kernel-immutable read-only mode (no write bits).
+            let mode = fs::metadata(pkg_dir.join("bin/clang"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o222, 0, "CAS blob must be read-only");
+        }
+
+        // All 3 archives hold identical file contents -> deduplicated to just 2 CAS objects!
+        assert_eq!(store.stats().object_count, 2);
+
+        // 5. Materialize into an FHS rootfs -> prefix mount + relative `usr/bin` symlinks.
+        let (_, rootfs) = store
+            .materialize_fhs_env("archive:standalone:x86_64", std::slice::from_ref(&lp_zst))
+            .unwrap();
+        let pref = lp_zst.prefix.as_deref().unwrap();
+        let pref_rel = pref.trim_start_matches('/');
+        assert!(rootfs.join(pref_rel).join("lib/libLLVM.so.23.1").is_file());
+        let clang_link = fs::read_link(rootfs.join("usr/bin/clang")).unwrap();
+        assert_eq!(
+            clang_link,
+            PathBuf::from(format!("../../{}/bin/clang", pref_rel))
+        );
+        assert!(rootfs.join("usr/bin/clang++").symlink_metadata().is_ok());
 
         let _ = fs::remove_dir_all(&base);
     }

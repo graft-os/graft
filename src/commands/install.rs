@@ -466,6 +466,7 @@ pub fn install_installable(
                         domain: domain.clone(),
                         name: pkg_name.clone(),
                         version_req: None,
+                        archive: None,
                     }],
                 };
                 let locked = resolve_and_fetch_env(&env, store, refresh)?;

@@ -131,7 +131,7 @@ Strings:
 
 Other: `assert(cond, "message")` fails evaluation with the message when `cond` is false.
 
-Package-level builtins: `compose`, `isolate`, `shell`, `build`, `pkgbuild`, `home` (graft) and
+Package-level builtins: `compose`, `isolate`, `sandbox`, `shell`, `build`, `pkgbuild`, `archive`, `github`, `home` (graft) and
 `system` (GraftOS). See the [README](../README.md) and the `examples/` directory for their fields.
 
 `shell { env?, tools?, vars?, hook?, scripts? }` declares a development shell with optional
@@ -187,6 +187,77 @@ vendored recipe (`graft pkgbuild fetch aur:<name>` / `arch:<name>`). Its toolcha
 CachyOS). Optional fields: `extra` (more toolchain packages), `exclude` (dependency names to
 drop, e.g. AUR-only ones), `check = true` (run `check()` with `checkdepends`), `main`, `vars`.
 `$OUT` holds the installed package tree and the built archives under `$OUT/.graft-pkg/`.
+
+### Remote binary archives (`archive` and `github`)
+
+`archive { url, sha256, ... }` and its GitHub Releases shorthand `github { repo, tag, asset, sha256, ... }`
+declare prebuilt binary tarballs (`.tar.zst`, `.tar.xz`, `.tar.gz`, `.tgz`, `.tar`) that stream
+directly to disk, verify SHA-256 (and optionally an OpenPGP detached `.sig`), unpack into the
+kernel-immutable CAS, and lock into `graft.lock` for offline replay:
+
+```ml
+import debian from registry.debian { release = "trixie", arch = "x86_64" }
+
+let llvm = github {
+  name = "llvm",
+  repo = "llvm/llvm-project",
+  tag = "llvmorg-23.1.3",
+  asset = {
+    x86_64 = "LLVM-23.1.3-Linux-X64.tar.zst",
+    aarch64 = "LLVM-23.1.3-Linux-ARM64.tar.zst",
+  },
+  sha256 = {
+    x86_64 = "0000000000000000000000000000000000000000000000000000000000000000",
+    aarch64 = "0000000000000000000000000000000000000000000000000000000000000000",
+  },
+  strip = 1,
+  domain = debian,
+  -- key = ./keys/llvm-release.asc,  -- optional: verify `<url>.sig` (or explicit `sig`) via `gpgv`
+}
+
+let dev = shell {
+  env = compose (debian.{ bash, coreutils, libc6-dev } ++ [llvm]),
+  vars = {
+    JIHOO_LLVM = "${llvm}/lib/libLLVM.so.23.1",
+  },
+}
+```
+
+Fields:
+
+- `url` (`archive`) / `repo`, `tag`, `asset`, optional `base_url` (`github`): `url`, `asset`, `sha256`,
+  and `sig` each accept either a `String` (with `$arch` expanded to `x86_64` or `aarch64`) or a
+  per-arch record `{ x86_64 = "...", aarch64 = "..." }`. `github` expands to
+  `<base_url>/<repo>/releases/download/<tag>/<asset>` (`base_url` defaults to `https://github.com`,
+  or `GRAFT_GITHUB_BASE_URL`).
+- `sha256` (required): 64-character hex SHA-256 of the archive (optional `sha256:` prefix accepted).
+  Omitting `sha256` is a compile-time error in `graft check`. Passing `sha256 = ""` (or a stale hash)
+  refuses to unpack into the CAS and prints the computed SHA-256 so you can paste it into the recipe.
+- `strip` (optional): `Int` (`0..=16`) or `Bool` (`true` = `1`), stripping leading directory
+  components from both archive entries and tar hardlink targets.
+- `key` / `sig` (optional): `key` is a path to an ASCII-armored (`.asc`) or binary (`.gpg`) OpenPGP
+  public key verified with `gpgv` against the detached signature at `sig` (defaults to `<url>.sig`
+  when `key` is set; for `github`, a bare filename resolves against the same release). Setting `sig`
+  without `key` is a compile-time error.
+- `name` / `version` / `arch` (optional): `name` defaults to the repo name (`github`) or archive stem
+  (`archive`); `version` defaults to `tag` (`github`) or `"archive"`; `arch` defaults to `domain.arch`
+  (when `domain` is given) or the host architecture.
+- **ABI domain typing (`domain`):** Prebuilt Linux tarballs do not carry distro dependency metadata,
+  and even "generic glibc" binaries depend on a minimum glibc/libstdc++ baseline (e.g. LLVM 23 runs
+  on Debian Trixie but not on Alpine musl or older glibc). Accordingly:
+  - **Without `domain`**: the archive has type `Pkg<archive:standalone:<arch>>`. It *cannot* join a
+    distro `compose` (compile-time ABI domain mismatch), keeping cross-libc mixing impossible by
+    default; self-contained or static tools can be wrapped with `isolate(tool)`.
+  - **With `domain = debian`** (any `Registry<D>`): the author explicitly asserts ABI compatibility
+    with that registry's domain and architecture, giving type `Pkg<D>`. It joins `compose` with
+    `debian.*` (and `build.toolchain`), inherits `debian`'s `arch`, and still fails to mix with
+    other domains such as `alpine` or `arch`.
+- **Rootfs layout & `${pkg}` interpolation:** An archive is mounted intact at `/graft/pkg/<name>-<sha12>`,
+  with its `bin/` executables exposed in `/usr/bin` via relative symlinks (preserving `/proc/self/exe`
+  and `$ORIGIN/../lib` RPATHs) and its `lib/` added to the sandbox `LD_LIBRARY_PATH` and loader
+  library search paths. Interpolating `"${llvm}/lib/libLLVM.so.23.1"` in a `String` or `cmd` expands
+  to the archive's mount prefix (`/graft/pkg/<name>-<sha12>/lib/libLLVM.so.23.1` inside sandboxes,
+  automatically rewritten to the host CAS rootfs path in `graft env` and the direct-loader fallback).
 
 ## Generating configuration from data
 

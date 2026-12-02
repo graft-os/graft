@@ -684,16 +684,48 @@ impl HomeManager {
 }
 
 fn resolve_and_fetch(env: &EnvSpec, store: &Store) -> Result<LockedEnv, String> {
-    let index = registry::load_registry_index(&env.domain, &store.root, false)?;
-    let requested: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
-    let resolved = solver::resolve(&index, &requested)?;
-    let locked_pkgs = store.fetch_and_store_packages(&resolved.packages, 6)?;
+    let mut distro_reqs: Vec<String> = Vec::new();
+    let mut archive_pkgs: Vec<&crate::lang::eval::PkgRef> = Vec::new();
+    for p in &env.packages {
+        if p.archive.is_some() {
+            archive_pkgs.push(p);
+        } else {
+            distro_reqs.push(p.name.clone());
+        }
+    }
+    let mut roots = Vec::new();
+    let mut locked_pkgs = if !distro_reqs.is_empty() {
+        let index = registry::load_registry_index(&env.domain, &store.root, false)?;
+        let resolved = solver::resolve(&index, &distro_reqs)?;
+        roots.extend(resolved.roots);
+        store.fetch_and_store_packages(&resolved.packages, 6)?
+    } else {
+        Vec::new()
+    };
+    for p in archive_pkgs {
+        let spec = p.archive.as_ref().expect("checked is_some");
+        let fetch_spec = crate::store::ArchiveFetchSpec {
+            name: &p.name,
+            version: &spec.version,
+            arch: &p.domain.arch,
+            url: &spec.url,
+            expected_sha256: &spec.sha256,
+            strip: spec.strip,
+            sig_url: spec.sig_url.as_deref(),
+            key_path: spec.key_path.as_deref().map(Path::new),
+        };
+        let lp = store.fetch_and_store_archive(&fetch_spec)?;
+        if !roots.contains(&p.name) {
+            roots.push(p.name.clone());
+        }
+        locked_pkgs.push(lp);
+    }
     Ok(LockedEnv {
         domain: env.domain.to_string(),
         provider: env.domain.provider.clone(),
         release: env.domain.release.clone(),
         arch: env.domain.arch.clone(),
-        roots: resolved.roots,
+        roots,
         packages: locked_pkgs,
         variant: None,
     })

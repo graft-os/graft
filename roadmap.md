@@ -133,10 +133,10 @@ In `src/registry/rpm.rs`:
   alternatives, systemd presets) and whether graft's rootfs assembly covers them.
 
 ### Replace external tools with pure Rust where reasonable
-Signature checks shell out to `gpgv` (apt, rpm) and `openssl` (Void), and degrade to warnings
-when those tools are missing. The `rsa` crate (with `sha2`, already a dependency) would make Void
+Signature checks shell out to `gpgv` (apt, rpm, remote `archive`/`github` `.sig` files) and `openssl` (Void), and degrade to warnings
+when those tools are missing (or error when an explicit `key` is pinned). The `rsa` crate (with `sha2`, already a dependency) would make Void
 verification self-contained. An OpenPGP crate could do the same for gpgv, at a much higher
-dependency cost.
+dependency cost. Follow-up for remote archives: optional Sigstore bundle (`.jsonl`) verification alongside detached OpenPGP `.sig` files.
 
 ### ~~Hand-written XML scanner~~ (hardened)
 `XmlScanner` in `src/registry/rpm.rs` now scans tags quote-aware (handling raw `>` inside quoted

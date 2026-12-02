@@ -204,6 +204,7 @@ pub fn augment_sandbox_env_with_report(
                 domain: env.domain.clone(),
                 name: pkg_name.to_string(),
                 version_req: None,
+                archive: None,
             });
         } else {
             missing.push(pkg_name);

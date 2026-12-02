@@ -700,7 +700,10 @@ pub fn packages_from_lockfile(
 ) -> Vec<AuditPackage> {
     let mut out = Vec::new();
     for (key, env) in &lf.environments {
-        let missing_source = env.packages.iter().any(|p| p.source.is_none())
+        let missing_source = env
+            .packages
+            .iter()
+            .any(|p| p.prefix.is_none() && p.source.is_none())
             && matches!(
                 env.provider.as_str(),
                 "debian" | "ubuntu" | "alpine" | "opensuse" | "fedora"
@@ -721,6 +724,18 @@ pub fn packages_from_lockfile(
             None
         };
         for p in &env.packages {
+            if p.prefix.is_some() || env.provider == "archive" {
+                out.push(AuditPackage {
+                    env: key.clone(),
+                    provider: "archive".into(),
+                    release: "direct".into(),
+                    name: p.name.clone(),
+                    version: p.version.clone(),
+                    source: None,
+                    source_version: None,
+                });
+                continue;
+            }
             let (source, source_version) = match (&p.source, &index) {
                 (Some(_), _) | (None, None) => (p.source.clone(), p.source_version.clone()),
                 (None, Some(idx)) => idx
@@ -983,6 +998,10 @@ pub fn audit(
             "nix" => report.skipped.push((
                 domain,
                 "Nix store paths have no per-path advisory feed; not audited".into(),
+            )),
+            "archive" => report.skipped.push((
+                domain,
+                "remote binary archives have no distro security advisory feed; not audited".into(),
             )),
             other => report.skipped.push((
                 domain,

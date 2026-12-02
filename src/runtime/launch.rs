@@ -133,9 +133,10 @@ pub struct LaunchSpec {
     pub binds: Vec<BindMount>,
 }
 
-/// Collects existing library directories inside `rootfs` (in canonical multiarch priority order).
+/// Collects existing library directories inside `rootfs` (in canonical multiarch priority order),
+/// plus any `lib/` / `lib64/` directories belonging to prefix-mounted remote archives (`/graft/pkg/*`).
 pub fn collect_lib_rels(rootfs: &Path) -> Vec<String> {
-    LIB_REL_DIRS
+    let mut dirs: Vec<String> = LIB_REL_DIRS
         .iter()
         .filter(|r| {
             rootfs
@@ -145,7 +146,9 @@ pub fn collect_lib_rels(rootfs: &Path) -> Vec<String> {
                 .unwrap_or(false)
         })
         .map(|r| (*r).to_string())
-        .collect()
+        .collect();
+    dirs.extend(super::collect_archive_lib_dirs(rootfs));
+    dirs
 }
 
 /// Collects minimal, non-polluting env defaults for Loader/Static/Script shims
@@ -534,7 +537,21 @@ fn build_script_launch_spec(
     script_rel: &str,
 ) -> Option<LaunchSpec> {
     let (interp_raw, interp_arg) = parse_shebang(bytes)?;
-    let interp_path = resolve_bin_in_rootfs(rootfs, &interp_raw)?;
+    let Some(interp_path) = resolve_bin_in_rootfs(rootfs, &interp_raw) else {
+        // Standalone archive rootfs without bundled `/bin/sh`: execute POSIX sh scripts directly.
+        if interp_raw == "/bin/sh" {
+            return Some(LaunchSpec {
+                argv0: bin_name.to_string(),
+                root_candidates: root_candidates.to_vec(),
+                mode: LaunchMode::StaticDirect {
+                    target_rel: script_rel.to_string(),
+                },
+                env_defaults: collect_loader_env_defaults(rootfs, bin_name),
+                binds: Vec::new(),
+            });
+        }
+        return None;
+    };
     let interp_rel = interp_path
         .strip_prefix(rootfs)
         .ok()?

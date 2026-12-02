@@ -322,19 +322,119 @@ pub fn materialize_host_dev_bins(
     }
 }
 
+/// Discovers `lib/` and `lib64/` directories inside prefix-mounted remote archives
+/// (`<rootfs>/graft/pkg/<slug>/{lib,lib64}`) as rootfs-relative paths.
+pub fn collect_archive_lib_dirs(rootfs: &Path) -> Vec<String> {
+    let pkg_root = rootfs.join("graft/pkg");
+    let Ok(rd) = fs::read_dir(&pkg_root) else {
+        return Vec::new();
+    };
+    let mut slugs: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    slugs.sort();
+    let mut out = Vec::new();
+    for slug in slugs {
+        for sub in ["lib", "lib64"] {
+            let rel = format!("graft/pkg/{}/{}", slug, sub);
+            if rootfs.join(&rel).is_dir() {
+                out.push(rel);
+            }
+        }
+    }
+    out
+}
+
+/// Computes the `LD_LIBRARY_PATH` value inside a chroot/bwrap namespace for any prefix-mounted
+/// remote archives in `rootfs`, preserving any user-supplied `LD_LIBRARY_PATH` ahead of it.
+pub fn archive_ld_library_path(
+    rootfs: &Path,
+    extra_vars: &BTreeMap<String, String>,
+) -> Option<String> {
+    let dirs = collect_archive_lib_dirs(rootfs);
+    if dirs.is_empty() {
+        return None;
+    }
+    let appended = dirs
+        .iter()
+        .map(|r| format!("/{}", r))
+        .collect::<Vec<_>>()
+        .join(":");
+    match extra_vars.get("LD_LIBRARY_PATH") {
+        Some(existing) if !existing.is_empty() => Some(format!("{}:{}", existing, appended)),
+        _ => Some(appended),
+    }
+}
+
+/// Rewrites virtual `/graft/pkg/<slug>` prefixes in `value` to their real host paths under
+/// `<rootfs>/graft/pkg/<slug>` for non-chroot execution modes (`DirectLoader`, `graft env`).
+pub fn rewrite_graft_pkg_path_str(value: &str, rootfs: &Path) -> String {
+    if !value.contains("/graft/pkg/") {
+        return value.to_string();
+    }
+    let pkg_root = rootfs.join("graft/pkg");
+    let Ok(rd) = fs::read_dir(&pkg_root) else {
+        return value.to_string();
+    };
+    let mut slugs: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    // Longest first so a shorter slug cannot partially match a longer one.
+    slugs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let mut out = value.to_string();
+    for slug in slugs {
+        let needle = format!("/graft/pkg/{}", slug);
+        if out.contains(&needle) {
+            let host_path = pkg_root.join(&slug).display().to_string();
+            out = out.replace(&needle, &host_path);
+        }
+    }
+    out
+}
+
+/// Rewrites `/graft/pkg/<slug>` prefixes across an entire environment variable map for host /
+/// `DirectLoader` execution.
+pub fn rewrite_graft_pkg_vars(vars: &mut BTreeMap<String, String>, rootfs: &Path) {
+    for val in vars.values_mut() {
+        if val.contains("/graft/pkg/") {
+            *val = rewrite_graft_pkg_path_str(val, rootfs);
+        }
+    }
+}
+
 /// Discovers existing `pkgconfig` directories inside a materialized FHS rootfs so
 /// host-overlay `graft env` automatically wires `PKG_CONFIG_PATH` for `-dev` libraries.
 pub fn collect_pkg_config_dirs(rootfs: &Path) -> Vec<PathBuf> {
-    let candidates = [
+    let mut candidates: Vec<String> = [
         "usr/lib/x86_64-linux-gnu/pkgconfig",
         "usr/lib/aarch64-linux-gnu/pkgconfig",
         "usr/lib64/pkgconfig",
         "usr/lib/pkgconfig",
         "usr/share/pkgconfig",
-    ];
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    if let Ok(rd) = fs::read_dir(rootfs.join("graft/pkg")) {
+        let mut slugs: Vec<String> = rd
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        slugs.sort();
+        for slug in slugs {
+            for sub in ["lib/pkgconfig", "lib64/pkgconfig", "share/pkgconfig"] {
+                candidates.push(format!("graft/pkg/{}/{}", slug, sub));
+            }
+        }
+    }
     let mut out = Vec::new();
     for rel in candidates {
-        let p = rootfs.join(rel);
+        let p = rootfs.join(&rel);
         if p.is_dir() {
             if let Ok(mut rd) = fs::read_dir(&p) {
                 if rd.any(|e| {
@@ -1522,8 +1622,15 @@ pub fn build_ergonomic_bwrap_args(
             "/etc/ssl/certs/ca-certificates.crt".into(),
         ]);
     }
+    let archive_ld = archive_ld_library_path(rootfs, extra_vars);
     for (k, v) in extra_vars {
+        if k == "LD_LIBRARY_PATH" && archive_ld.is_some() {
+            continue;
+        }
         args.extend(["--setenv".into(), k.into(), v.into()]);
+    }
+    if let Some(ld) = archive_ld {
+        args.extend(["--setenv".into(), "LD_LIBRARY_PATH".into(), ld.into()]);
     }
 
     args
@@ -1654,8 +1761,15 @@ fn exec_in_rootfs_internal(
                         .arg("SSL_CERT_FILE")
                         .arg("/etc/ssl/certs/ca-certificates.crt");
                 }
+                let archive_ld = archive_ld_library_path(rootfs, extra_vars);
                 for (k, v) in extra_vars {
+                    if k == "LD_LIBRARY_PATH" && archive_ld.is_some() {
+                        continue;
+                    }
                     cmd.arg("--setenv").arg(k).arg(v);
+                }
+                if let Some(ld) = archive_ld {
+                    cmd.arg("--setenv").arg("LD_LIBRARY_PATH").arg(ld);
                 }
             }
 
@@ -1893,8 +2007,15 @@ fn exec_via_unshare(
     {
         cmd.env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt");
     }
+    let archive_ld = archive_ld_library_path(rootfs, extra_vars);
     for (k, v) in extra_vars {
+        if k == "LD_LIBRARY_PATH" && archive_ld.is_some() {
+            continue;
+        }
         cmd.env(k, v);
+    }
+    if let Some(ld) = archive_ld {
+        cmd.env("LD_LIBRARY_PATH", ld);
     }
 
     cmd.status()
@@ -1957,6 +2078,15 @@ fn exec_via_direct_loader(
     scripts_dir: Option<&Path>,
     mounted_inputs: &[(String, PathBuf)],
 ) -> Result<ExitStatus, String> {
+    let mut rewritten_vars = extra_vars.clone();
+    rewrite_graft_pkg_vars(&mut rewritten_vars, rootfs);
+    let extra_vars = &rewritten_vars;
+    let rewritten_args: Vec<String> = args
+        .iter()
+        .map(|a| rewrite_graft_pkg_path_str(a, rootfs))
+        .collect();
+    let args = rewritten_args.as_slice();
+
     let lib_path = build_library_path(rootfs);
     let loader = find_dynamic_loader(rootfs);
     let loader_bin_dir = if let Some(ref ld) = loader {
@@ -2207,6 +2337,9 @@ fn build_library_path(rootfs: &Path) -> String {
         if p.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false) {
             dirs.push(p.display().to_string());
         }
+    }
+    for rel in collect_archive_lib_dirs(rootfs) {
+        dirs.push(rootfs.join(rel).display().to_string());
     }
     dirs.join(":")
 }

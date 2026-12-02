@@ -37,6 +37,7 @@ fn cli_check_passes_all_valid_examples_and_rejects_type_error() {
         "examples/build_dag.graft",
         "examples/override.graft",
         "examples/module_match.graft",
+        "examples/github_release.graft",
     ] {
         let out = Command::new(graft_bin())
             .arg("check")
@@ -2539,6 +2540,364 @@ fn mock_fedora_signed_rpm_verifies_and_tampered_payload_fails() {
         "PAYLOADDIGEST mismatch",
         "tampered payload under signed header",
     );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn wrap_zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 16);
+    out.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
+    out.push(0x00);
+    out.push(0x00);
+    for (i, ch) in payload.chunks(64 * 1024).enumerate() {
+        let last: u32 = if (i + 1) * 64 * 1024 >= payload.len() {
+            1
+        } else {
+            0
+        };
+        let hdr: u32 = ((ch.len() as u32) << 3) | last;
+        out.extend_from_slice(&hdr.to_le_bytes()[..3]);
+        out.extend_from_slice(ch);
+    }
+    out
+}
+
+#[test]
+fn cli_github_release_and_archive_local_file_offline_replay_build_and_sig() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = temp_dir("github-release");
+    let store = tmp.join("store");
+    let dist = tmp.join("dist");
+    let proj = tmp.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    // Build a small local `.tar.zst` release archive with a single top-level dir (`strip = 1`).
+    let mut tar_bytes = Vec::new();
+    {
+        let mut b = tar::Builder::new(&mut tar_bytes);
+        let add = |b: &mut tar::Builder<&mut Vec<u8>>, path: &str, data: &[u8], mode: u32| {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(mode);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, path, data).unwrap();
+        };
+        add(
+            &mut b,
+            "LLVM-23.1.3-Linux-X64/bin/fake-clang",
+            b"#!/bin/sh\necho \"fake-clang-23\"\nread -r line < \"$JIHOO_LLVM\"\necho \"$line\"\n",
+            0o755,
+        );
+        add(
+            &mut b,
+            "LLVM-23.1.3-Linux-X64/bin/sh",
+            b"#!/bin/sh\nexec /bin/sh \"$@\"\n",
+            0o755,
+        );
+        add(
+            &mut b,
+            "LLVM-23.1.3-Linux-X64/lib/libLLVM.so.23.1",
+            b"FAKE-LLVM-SO-23.1\n",
+            0o644,
+        );
+        b.finish().unwrap();
+    }
+    let zst_bytes = wrap_zstd_raw_frame(&tar_bytes);
+    let actual_sha = hex::encode(Sha256::digest(&zst_bytes));
+
+    let rel_dir = dist.join("llvm/llvm-project/releases/download/llvmorg-23.1.3");
+    fs::create_dir_all(&rel_dir).unwrap();
+    let arch = std::env::consts::ARCH;
+    let asset_name = if arch == "aarch64" {
+        "LLVM-23.1.3-Linux-ARM64.tar.zst"
+    } else {
+        "LLVM-23.1.3-Linux-X64.tar.zst"
+    };
+    let archive_file = rel_dir.join(asset_name);
+    fs::write(&archive_file, &zst_bytes).unwrap();
+
+    // 1. Empty sha256 refuses to unpack and prints the actual sha256 to paste.
+    let unpinned = proj.join("unpinned.graft");
+    fs::write(
+        &unpinned,
+        format!(
+            r#"
+let llvm = github {{
+  name = "llvm",
+  repo = "llvm/llvm-project",
+  tag = "llvmorg-23.1.3",
+  base_url = "file://{dist}",
+  asset = {{
+    x86_64 = "LLVM-23.1.3-Linux-X64.tar.zst",
+    aarch64 = "LLVM-23.1.3-Linux-ARM64.tar.zst",
+  }},
+  sha256 = "",
+  strip = 1,
+}}
+let default = shell {{
+  env = compose [llvm],
+}}
+"#,
+            dist = dist.display()
+        ),
+    )
+    .unwrap();
+    let lock_unpinned = Command::new(graft_bin())
+        .args(["lock"])
+        .arg(&unpinned)
+        .arg("-o")
+        .arg(proj.join("unpinned.lock"))
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(!lock_unpinned.status.success());
+    let stderr = String::from_utf8_lossy(&lock_unpinned.stderr);
+    assert!(
+        stderr.contains(&actual_sha),
+        "expected actual sha256 in error output, got:\n{}",
+        stderr
+    );
+
+    // 2. Pinned recipe with shell + build targets locks cleanly.
+    let recipe = proj.join("graft.graft");
+    fs::write(
+        &recipe,
+        format!(
+            r#"
+let llvm = github {{
+  name = "llvm",
+  repo = "llvm/llvm-project",
+  tag = "llvmorg-23.1.3",
+  base_url = "file://{dist}",
+  asset = {{
+    x86_64 = "LLVM-23.1.3-Linux-X64.tar.zst",
+    aarch64 = "LLVM-23.1.3-Linux-ARM64.tar.zst",
+  }},
+  sha256 = {{
+    x86_64 = "{sha}",
+    aarch64 = "{sha}",
+  }},
+  strip = 1,
+}}
+
+let dev = shell {{
+  env = compose [llvm],
+  vars = {{
+    JIHOO_LLVM = "${{llvm}}/lib/libLLVM.so.23.1",
+  }},
+}}
+
+let default = build {{
+  name = "llvm-check",
+  toolchain = compose [llvm],
+  vars = {{
+    JIHOO_LLVM = "${{llvm}}/lib/libLLVM.so.23.1",
+  }},
+  run = cmd "fake-clang > \"$OUT/report.txt\"",
+}}
+"#,
+            dist = dist.display(),
+            sha = actual_sha
+        ),
+    )
+    .unwrap();
+
+    // Lock the shell target (`dev`) and verify lockfile contents + `--check`.
+    let lock_file = proj.join("graft.lock");
+    let lock_out = Command::new(graft_bin())
+        .args(["lock"])
+        .arg(&recipe)
+        .args(["--target", "dev", "-o"])
+        .arg(&lock_file)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        lock_out.status.success(),
+        "graft lock failed:\n{}",
+        String::from_utf8_lossy(&lock_out.stderr)
+    );
+    let lock_text = fs::read_to_string(&lock_file).unwrap();
+    assert!(lock_text.contains("\"strip\": 1"), "{}", lock_text);
+    assert!(
+        lock_text.contains(&format!("/graft/pkg/llvm-{}", &actual_sha[..12])),
+        "{}",
+        lock_text
+    );
+
+    let check_lock = Command::new(graft_bin())
+        .args(["lock"])
+        .arg(&recipe)
+        .args(["--target", "dev", "--check", "-o"])
+        .arg(&lock_file)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        check_lock.status.success(),
+        "graft lock --check failed:\n{}",
+        String::from_utf8_lossy(&check_lock.stderr)
+    );
+
+    // 3. Delete the original archive file and verify 100% offline replay from CAS + graft.lock!
+    fs::remove_file(&archive_file).unwrap();
+
+    // `graft env --locked --shell json` exposes `fake-clang` and resolves `JIHOO_LLVM` to a real host file.
+    let env_out = Command::new(graft_bin())
+        .args(["env"])
+        .arg(&recipe)
+        .args(["--target", "dev", "--locked", "--shell", "json"])
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        env_out.status.success(),
+        "graft env failed:\n{}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    let env_json: serde_json::Value = serde_json::from_slice(&env_out.stdout).unwrap();
+    let llvm_so_path = env_json["vars"]["JIHOO_LLVM"].as_str().unwrap();
+    assert!(
+        std::path::Path::new(llvm_so_path).is_file(),
+        "JIHOO_LLVM should resolve to an existing file on host, got {}",
+        llvm_so_path
+    );
+    assert_eq!(
+        fs::read_to_string(llvm_so_path).unwrap(),
+        "FAKE-LLVM-SO-23.1\n"
+    );
+
+    // `graft develop --locked --backend loader -c fake-clang` executes bin/ and reads $JIHOO_LLVM offline!
+    let dev_out = Command::new(graft_bin())
+        .args(["develop"])
+        .arg(&recipe)
+        .args([
+            "--target",
+            "dev",
+            "--locked",
+            "--backend",
+            "loader",
+            "-c",
+            "fake-clang",
+        ])
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        dev_out.status.success(),
+        "graft develop failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dev_out.stdout),
+        String::from_utf8_lossy(&dev_out.stderr)
+    );
+    let dev_stdout = String::from_utf8_lossy(&dev_out.stdout);
+    assert!(dev_stdout.contains("fake-clang-23"), "{}", dev_stdout);
+    assert!(dev_stdout.contains("FAKE-LLVM-SO-23.1"), "{}", dev_stdout);
+
+    // `graft build --locked --backend loader` runs with the archive in `build.toolchain` offline!
+    let build_out = Command::new(graft_bin())
+        .args(["build"])
+        .arg(&recipe)
+        .args([
+            "--target",
+            "default",
+            "--locked",
+            "--backend",
+            "loader",
+            "-o",
+        ])
+        .arg(proj.join("result"))
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        build_out.status.success(),
+        "graft build failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let report = fs::read_to_string(proj.join("result/report.txt")).unwrap();
+    assert!(report.contains("fake-clang-23"), "{}", report);
+    assert!(report.contains("FAKE-LLVM-SO-23.1"), "{}", report);
+
+    // 4. Detached OpenPGP `.sig` verification via `gpgv` (valid passes, tampered fails).
+    if let Some(gpg) = mock_http::GpgKeys::generate(&tmp) {
+        fs::write(&archive_file, &zst_bytes).unwrap();
+        let sig_bytes = gpg.sign(&zst_bytes, "llvm-zst");
+        let sig_file = rel_dir.join(format!("{}.sig", asset_name));
+        fs::write(&sig_file, &sig_bytes).unwrap();
+        let key_dst = proj.join("llvm-pub.asc");
+        fs::copy(&gpg.pub_asc, &key_dst).unwrap();
+
+        let signed_recipe = proj.join("signed.graft");
+        fs::write(
+            &signed_recipe,
+            format!(
+                r#"
+let llvm = github {{
+  name = "llvm",
+  repo = "llvm/llvm-project",
+  tag = "llvmorg-23.1.3",
+  base_url = "file://{dist}",
+  asset = {{
+    x86_64 = "LLVM-23.1.3-Linux-X64.tar.zst",
+    aarch64 = "LLVM-23.1.3-Linux-ARM64.tar.zst",
+  }},
+  sha256 = "{sha}",
+  strip = 1,
+  key = ./llvm-pub.asc,
+}}
+let default = shell {{ env = compose [llvm] }}
+"#,
+                dist = dist.display(),
+                sha = actual_sha
+            ),
+        )
+        .unwrap();
+
+        let store_sig_ok = tmp.join("store-sig-ok");
+        let sig_ok = Command::new(graft_bin())
+            .args(["lock"])
+            .arg(&signed_recipe)
+            .arg("-o")
+            .arg(proj.join("signed.lock"))
+            .env("GRAFT_STORE", &store_sig_ok)
+            .output()
+            .unwrap();
+        assert!(
+            sig_ok.status.success(),
+            "signed archive lock failed:\n{}",
+            String::from_utf8_lossy(&sig_ok.stderr)
+        );
+        let signed_lock_text = fs::read_to_string(proj.join("signed.lock")).unwrap();
+        assert!(
+            signed_lock_text.contains(".tar.zst.sig"),
+            "{}",
+            signed_lock_text
+        );
+
+        // Tamper with the `.sig` file and lock into a fresh store -> must reject!
+        fs::write(&sig_file, b"corrupted-signature").unwrap();
+        let store_sig_bad = tmp.join("store-sig-bad");
+        let sig_bad = Command::new(graft_bin())
+            .args(["lock"])
+            .arg(&signed_recipe)
+            .arg("-o")
+            .arg(proj.join("signed-bad.lock"))
+            .env("GRAFT_STORE", &store_sig_bad)
+            .output()
+            .unwrap();
+        assert!(!sig_bad.status.success());
+        let bad_err = String::from_utf8_lossy(&sig_bad.stderr);
+        assert!(
+            bad_err.contains("signature verification FAILED"),
+            "expected signature verification failure, got:\n{}",
+            bad_err
+        );
+    }
+
     let _ = fs::remove_dir_all(&tmp);
 }
 

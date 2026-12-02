@@ -24,6 +24,10 @@ pub struct LockedEnv {
     pub variant: Option<String>,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LockedPackage {
     pub name: String,
@@ -42,6 +46,16 @@ pub struct LockedPackage {
     /// Declarative alternatives symlinks (Void XBPS `alternatives`: group -> `link:target` list).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub alternatives: BTreeMap<String, Vec<String>>,
+    /// Leading path components stripped on extraction (`tar --strip-components=N`) for remote archives.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub strip: u32,
+    /// Rootfs mount prefix for remote archive packages (e.g. `/graft/pkg/llvm-abcdef012345`).
+    /// `None` for normal distribution packages that merge directly into `/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Detached OpenPGP signature URL recorded for remote archives with signature verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig_url: Option<String>,
 }
 
 impl Default for Lockfile {
@@ -88,6 +102,21 @@ impl Lockfile {
                         env_key,
                         pkg.sha256
                     ));
+                }
+                if let Some(ref pref) = pkg.prefix {
+                    if !pref.starts_with("/graft/pkg/")
+                        || pref.len() <= "/graft/pkg/".len()
+                        || pref.contains("..")
+                        || pref.contains('\0')
+                    {
+                        return Err(format!(
+                            "corrupt lockfile {}: package '{}' in '{}' has invalid prefix '{}'",
+                            path.display(),
+                            pkg.name,
+                            env_key,
+                            pref
+                        ));
+                    }
                 }
             }
         }
@@ -211,6 +240,9 @@ mod tests {
             source: None,
             source_version: None,
             alternatives: BTreeMap::new(),
+            strip: 0,
+            prefix: None,
+            sig_url: None,
         };
         let mut old_lf = Lockfile::new();
         old_lf.environments.insert(
@@ -242,5 +274,73 @@ mod tests {
         assert!(diff.contains("~ jq 1.7-1 -> 1.7-2"), "{}", diff);
         assert!(diff.contains("+ newlib 2.0"), "{}", diff);
         assert!(diff.contains("- oldlib 1.0"), "{}", diff);
+    }
+
+    #[test]
+    fn archive_fields_round_trip_and_validate_prefix() {
+        let tmp =
+            std::env::temp_dir().join(format!("graft-lf-archive-{}.lock", std::process::id()));
+        let mut lf = Lockfile::new();
+        lf.environments.insert(
+            "primary".into(),
+            LockedEnv {
+                domain: "debian:trixie:x86_64".into(),
+                provider: "debian".into(),
+                release: "trixie".into(),
+                arch: "x86_64".into(),
+                roots: vec!["bash".into(), "llvm".into()],
+                packages: vec![
+                    LockedPackage {
+                        name: "bash".into(),
+                        version: "5.2".into(),
+                        arch: "amd64".into(),
+                        url: "https://deb.debian.org/bash.deb".into(),
+                        sha256: "b".repeat(64),
+                        upstream_checksum: "b".repeat(64),
+                        size: 100,
+                        depends: vec![],
+                        source: Some("bash".into()),
+                        source_version: Some("5.2".into()),
+                        alternatives: BTreeMap::new(),
+                        strip: 0,
+                        prefix: None,
+                        sig_url: None,
+                    },
+                    LockedPackage {
+                        name: "llvm".into(),
+                        version: "llvmorg-23.1.3".into(),
+                        arch: "x86_64".into(),
+                        url: "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.3/LLVM-23.1.3-Linux-X64.tar.zst".into(),
+                        sha256: "c".repeat(64),
+                        upstream_checksum: "c".repeat(64),
+                        size: 987_654_321,
+                        depends: vec![],
+                        source: None,
+                        source_version: None,
+                        alternatives: BTreeMap::new(),
+                        strip: 1,
+                        prefix: Some("/graft/pkg/llvm-cccccccccccc".into()),
+                        sig_url: Some("https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.3/LLVM-23.1.3-Linux-X64.tar.zst.sig".into()),
+                    },
+                ],
+                variant: None,
+            },
+        );
+        lf.save(&tmp).unwrap();
+        let raw = fs::read_to_string(&tmp).unwrap();
+        // Regular distro packages omit archive-only fields.
+        assert!(!raw.contains("\"strip\": 0"), "{}", raw);
+        let loaded = Lockfile::load(&tmp).unwrap();
+        let llvm = &loaded.environments["primary"].packages[1];
+        assert_eq!(llvm.strip, 1);
+        assert_eq!(llvm.prefix.as_deref(), Some("/graft/pkg/llvm-cccccccccccc"));
+        assert!(llvm.sig_url.as_deref().unwrap().ends_with(".sig"));
+
+        // Corrupt traversal prefix is rejected on load.
+        let bad = raw.replace("/graft/pkg/llvm-cccccccccccc", "/graft/pkg/../escape");
+        fs::write(&tmp, bad).unwrap();
+        let err = Lockfile::load(&tmp).unwrap_err();
+        assert!(err.contains("invalid prefix"), "{}", err);
+        let _ = fs::remove_file(&tmp);
     }
 }

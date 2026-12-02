@@ -474,6 +474,7 @@ pub fn collect_installable_envs(
                             domain: domain.clone(),
                             name,
                             version_req: None,
+                            archive: None,
                         })
                         .collect(),
                 },
@@ -541,25 +542,71 @@ pub fn run_tree(
     let mut json_envs = Vec::new();
     for (label, env) in envs {
         let dkey = env.domain.index_key();
-        if !index_cache.contains_key(&dkey) {
-            let idx = registry::load_registry_index(&env.domain, &store.root, refresh)?;
-            index_cache.insert(dkey.clone(), idx);
+        let mut distro_reqs: Vec<String> = Vec::new();
+        let mut archive_pkgs: Vec<&PkgRef> = Vec::new();
+        for p in &env.packages {
+            if p.archive.is_some() {
+                archive_pkgs.push(p);
+            } else {
+                distro_reqs.push(p.name.clone());
+            }
         }
-        let idx = &index_cache[&dkey];
-        let reqs: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
-        let resolved = solver::resolve_with_options(
-            idx,
-            &reqs,
-            &solver::ResolveOptions {
-                include_recommends: recommends,
-            },
-        )?;
+        let (mut resolved, scheme) = if !distro_reqs.is_empty() {
+            if !index_cache.contains_key(&dkey) {
+                let idx = registry::load_registry_index(&env.domain, &store.root, refresh)?;
+                index_cache.insert(dkey.clone(), idx);
+            }
+            let idx = &index_cache[&dkey];
+            let r = solver::resolve_with_options(
+                idx,
+                &distro_reqs,
+                &solver::ResolveOptions {
+                    include_recommends: recommends,
+                },
+            )?;
+            (r, idx.scheme())
+        } else {
+            (
+                solver::ResolvedGraph {
+                    packages: Vec::new(),
+                    roots: Vec::new(),
+                },
+                registry::version::Scheme::for_provider(&env.domain.provider),
+            )
+        };
+        for p in archive_pkgs {
+            if let Some(ref spec) = p.archive {
+                if !resolved.roots.contains(&p.name) {
+                    resolved.roots.push(p.name.clone());
+                }
+                resolved.packages.push(registry::PackageMeta {
+                    name: p.name.clone(),
+                    version: spec.version.clone(),
+                    arch: p.domain.arch.clone(),
+                    description: format!("remote archive {}", spec.url),
+                    license: String::new(),
+                    size: 0,
+                    installed_size: 0,
+                    upstream_checksum: spec.sha256.clone(),
+                    download_url: spec.url.clone(),
+                    depends: Vec::new(),
+                    recommends: Vec::new(),
+                    provides: Vec::new(),
+                    provider_priority: 0,
+                    conflicts: Vec::new(),
+                    essential: false,
+                    source: None,
+                    source_version: None,
+                    alternatives: BTreeMap::new(),
+                });
+            }
+        }
         let dl_bytes: u64 = resolved.packages.iter().map(|p| p.size).sum();
         let inst_bytes: u64 = resolved.packages.iter().map(|p| p.installed_size).sum();
         let gpu_pkgs = solver::detect_gpu_abi_packages(resolved.packages.iter().map(|p| &p.name));
 
         if let Some(why_pkg) = why {
-            let paths = solver::explain_dependency_paths(&resolved, why_pkg, 8, idx.scheme());
+            let paths = solver::explain_dependency_paths(&resolved, why_pkg, 8, scheme);
             if json {
                 json_envs.push(serde_json::json!({
                     "label": label,
@@ -779,17 +826,40 @@ pub fn run_audit(args: &AuditArgs) -> Result<std::process::ExitCode, String> {
         let mut out = Vec::new();
         let mut index_cache: BTreeMap<String, registry::RegistryIndex> = BTreeMap::new();
         for (label, env) in envs {
-            if env.domain.provider == "nix" {
-                // Nothing to match against; do not spend Hydra lookups on it.
+            if env.domain.provider == "nix" || env.domain.provider == "archive" {
                 out.push(AuditPackage {
                     env: label,
-                    provider: "nix".into(),
+                    provider: env.domain.provider.clone(),
                     release: env.domain.release.clone(),
                     name: String::new(),
                     version: String::new(),
                     source: None,
                     source_version: None,
                 });
+                continue;
+            }
+            let distro_reqs: Vec<String> = env
+                .packages
+                .iter()
+                .filter(|p| p.archive.is_none())
+                .map(|p| p.name.clone())
+                .collect();
+            for p in env.packages.iter().filter(|p| p.archive.is_some()) {
+                out.push(AuditPackage {
+                    env: label.clone(),
+                    provider: "archive".into(),
+                    release: "direct".into(),
+                    name: p.name.clone(),
+                    version: p
+                        .archive
+                        .as_ref()
+                        .map(|a| a.version.clone())
+                        .unwrap_or_default(),
+                    source: None,
+                    source_version: None,
+                });
+            }
+            if distro_reqs.is_empty() {
                 continue;
             }
             let key = env.domain.index_key();
@@ -799,8 +869,7 @@ pub fn run_audit(args: &AuditArgs) -> Result<std::process::ExitCode, String> {
                     registry::load_registry_index(&env.domain, &store.root, args.refresh)?,
                 );
             }
-            let reqs: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
-            let resolved = solver::resolve(&index_cache[&key], &reqs)?;
+            let resolved = solver::resolve(&index_cache[&key], &distro_reqs)?;
             for m in resolved.packages {
                 out.push(AuditPackage {
                     env: label.clone(),

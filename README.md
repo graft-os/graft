@@ -16,7 +16,7 @@ Nix proved that purely functional, declarative environments are the right founda
 **Graft** takes a different approach:
 - **Modern statically typed functional DSL.** Structural types, lazy self-referential open records (`self` / `super`), one unified deep-merge operator (`&`), local module imports, `match` pattern matching, data-last `|>` pipelines, dedented multiline `"""..."""` strings, first-class `cmd "..."` templates, string/list/record builtins (`map`, `filter`, `any`, `all`, `foldl`, `range`, `optionals`, `sort`, `reverse`, `head`, `tail`, `unique`, `flatten`, `contains`, `has`, `getOr`, `keys`, `values`, `fromEntries`, `mapValues`, `split`, `join`, `replace`, `trim`, `upper`, `lower`), call-site checking of unannotated lambdas (`map(\x -> x + 1, ["a"])` is a compile-time error), multi-error `graft check`, and Unison-style canonical AST hashing.
 - **Debian-first binary siphoning (no recompiling the world).** Pull prebuilt binaries from **Debian 13 (`trixie`)** (with automatic `-updates` & `-security` support, plus **Arch Linux**, **Alpine Linux**, **Fedora**, **openSUSE**, and **Void Linux** providers) into a kernel-enforced read-only, file-level deduplicated CAS store pinned by `graft.lock`.
-- **Borrow from every ecosystem, still without rebuilding it.** Third-party apt repositories (Docker, VS Code, NVIDIA, PPAs) and pacman repositories (Chaotic-AUR) layer onto a registry with `repos = [...]` (signature-verified with the vendor's key); **Ubuntu** and **CachyOS** (x86-64-v3/v4 optimized, over Arch) are first-class registries; **`registry.nix`** siphons signed prebuilt store paths from cache.nixos.org *without Nix installed*; and **`pkgbuild { ... }`** builds vendored AUR or official Arch `PKGBUILD`s with `makepkg` in a sandboxed toolchain resolved from their `.SRCINFO`.
+- **Borrow from every ecosystem, still without rebuilding it.** Third-party apt repositories (Docker, VS Code, NVIDIA, PPAs) and pacman repositories (Chaotic-AUR) layer onto a registry with `repos = [...]` (signature-verified with the vendor's key); **Ubuntu** and **CachyOS** (x86-64-v3/v4 optimized, over Arch) are first-class registries; **`registry.nix`** siphons signed prebuilt store paths from cache.nixos.org *without Nix installed*; **`pkgbuild { ... }`** builds vendored AUR or official Arch `PKGBUILD`s with `makepkg` in a sandboxed toolchain resolved from their `.SRCINFO`; and **`archive { ... }` / `github { ... }`** stream-fetch SHA-256-pinned (and optional `gpgv`-signed) prebuilt `.tar.zst`/`.tar.xz`/`.tar.gz` release tarballs straight into the CAS.
 - **Compile-time ABI Domain Safety (`Pkg<Domain>`).** Mixing incompatible ecosystems (e.g., Debian `glibc` + Arch `glibc` or Alpine `musl`) in the same FHS environment (`compose [...]`) is rejected **at type-check time**. Wrapping foreign CLI tools with `isolate(...)` produces a domain-erased `App` shim so CLI tools run side-by-side with **zero `patchelf`** (for GPU/Mesa/GUI apps, stay within your primary ABI domain or build with your primary toolchain).
 
 📖 **Language reference:** [docs/language.md](docs/language.md) — syntax, types, records/`self`/`super`, every builtin, and tooling.
@@ -112,6 +112,17 @@ let default = shell {
 
 -- `graft pkgbuild fetch aur:yay-bin` vendors the recipe into ./pkgbuilds/yay-bin
 let yay = pkgbuild { src = ./pkgbuilds/yay-bin, registry = arch, main = "yay" }
+
+-- Prebuilt GitHub Release tarball (e.g. LLVM 23) composed with Debian Trixie
+let llvm = github {
+  name = "llvm",
+  repo = "llvm/llvm-project",
+  tag = "llvmorg-23.1.3",
+  asset = { x86_64 = "LLVM-23.1.3-Linux-X64.tar.zst", aarch64 = "LLVM-23.1.3-Linux-ARM64.tar.zst" },
+  sha256 = { x86_64 = "<sha256>", aarch64 = "<sha256>" },
+  strip = 1,
+  domain = debian,
+}
 ```
 
 ### 5. Data-last Pipelines (`|>`)

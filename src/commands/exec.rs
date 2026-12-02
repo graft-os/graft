@@ -136,6 +136,7 @@ pub fn run_develop(
                         domain: domain.clone(),
                         name,
                         version_req: None,
+                        archive: None,
                     })
                     .collect(),
             };
@@ -325,8 +326,6 @@ pub fn run_develop(
                 return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
             }
 
-            let scripts_dir = runtime::materialize_shell_scripts(&store.root, &scripts)?;
-
             let primary_domain = lockfile
                 .environments
                 .get("primary")
@@ -341,6 +340,13 @@ pub fn run_develop(
 
             let (primary_rootfs, shim_dir) =
                 materialize_env_and_shims_opts(&lockfile, &store, active_backend, quiet)?;
+
+            if active_backend == IsolationBackend::DirectLoader {
+                for sc in scripts.values_mut() {
+                    sc.exec = runtime::rewrite_graft_pkg_path_str(&sc.exec, &primary_rootfs);
+                }
+            }
+            let scripts_dir = runtime::materialize_shell_scripts(&store.root, &scripts)?;
 
             if command.is_empty() && !quiet {
                 print_develop_banner(
@@ -547,11 +553,7 @@ fn prepare_host_dev_env(
         }
     }
 
-    let scripts_dir = runtime::materialize_shell_scripts(&store.root, &scripts)?;
-    if let Some(ref scdir) = scripts_dir {
-        path_dirs.push(scdir.clone());
-    }
-
+    let mut scripts_dir = None;
     let mut primary_rootfs: Option<PathBuf> = None;
     let mut pkg_config_dirs: Vec<PathBuf> = Vec::new();
     let mut primary_hash_opt: Option<String> = None;
@@ -584,8 +586,20 @@ fn prepare_host_dev_env(
             }
         }
         pkg_config_dirs = runtime::collect_pkg_config_dirs(&rootfs);
+        runtime::rewrite_graft_pkg_vars(&mut vars, &rootfs);
+        if let Some(ref mut h) = hook {
+            *h = runtime::rewrite_graft_pkg_path_str(h, &rootfs);
+        }
+        for sc in scripts.values_mut() {
+            sc.exec = runtime::rewrite_graft_pkg_path_str(&sc.exec, &rootfs);
+        }
         primary_rootfs = Some(rootfs);
         primary_hash_opt = Some(phash);
+    }
+
+    if let Some(scdir) = runtime::materialize_shell_scripts(&store.root, &scripts)? {
+        path_dirs.insert(0, scdir.clone());
+        scripts_dir = Some(scdir);
     }
 
     // Materialize isolated cross-domain `shell.tools` shims (already host-runnable!)
@@ -993,6 +1007,7 @@ pub fn run_env(
                         domain: domain.clone(),
                         name: name.clone(),
                         version_req: None,
+                        archive: None,
                     })
                     .collect(),
             };
@@ -1249,6 +1264,7 @@ pub fn run_installable(
                         domain: domain.clone(),
                         name: name.clone(),
                         version_req: None,
+                        archive: None,
                     })
                     .collect(),
             };
@@ -1727,6 +1743,9 @@ mod tests {
             source: None,
             source_version: None,
             alternatives: std::collections::BTreeMap::new(),
+            strip: 0,
+            prefix: None,
+            sig_url: None,
         }
     }
 

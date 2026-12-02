@@ -166,6 +166,25 @@ pub fn env_matches_locked(env: &EnvSpec, locked: &LockedEnv) -> bool {
     if locked.domain != env.domain.to_string() {
         return false;
     }
+    // Every remote archive in `env` must match its locked URL, SHA-256, strip count, and mount prefix.
+    for p in &env.packages {
+        if let Some(ref spec) = p.archive {
+            if spec.sha256.is_empty() {
+                return false;
+            }
+            let expected_prefix = p.mount_prefix();
+            let matched = locked.packages.iter().any(|lp| {
+                lp.name == p.name
+                    && lp.url == spec.url
+                    && lp.sha256.eq_ignore_ascii_case(&spec.sha256)
+                    && lp.strip == spec.strip
+                    && lp.prefix == expected_prefix
+            });
+            if !matched {
+                return false;
+            }
+        }
+    }
     let mut want: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
     let mut have: Vec<String> = locked.roots.clone();
     want.sort();
@@ -385,23 +404,57 @@ pub fn resolve_and_fetch_env_opts(
     refresh: bool,
     recommends: bool,
 ) -> Result<LockedEnv, String> {
-    let index = registry::load_registry_index(&env.domain, &store.root, refresh)?;
-    let requested: Vec<String> = env.packages.iter().map(|p| p.name.clone()).collect();
-    let resolved = solver::resolve_with_options(
-        &index,
-        &requested,
-        &solver::ResolveOptions {
-            include_recommends: recommends,
-        },
-    )?;
-    let locked_pkgs = store.fetch_and_store_packages(&resolved.packages, 6)?;
+    let mut distro_reqs: Vec<String> = Vec::new();
+    let mut archive_pkgs: Vec<&graft::lang::eval::PkgRef> = Vec::new();
+    for p in &env.packages {
+        if p.archive.is_some() {
+            archive_pkgs.push(p);
+        } else {
+            distro_reqs.push(p.name.clone());
+        }
+    }
+
+    let mut roots: Vec<String> = Vec::new();
+    let mut locked_pkgs = if !distro_reqs.is_empty() {
+        let index = registry::load_registry_index(&env.domain, &store.root, refresh)?;
+        let resolved = solver::resolve_with_options(
+            &index,
+            &distro_reqs,
+            &solver::ResolveOptions {
+                include_recommends: recommends,
+            },
+        )?;
+        roots.extend(resolved.roots);
+        store.fetch_and_store_packages(&resolved.packages, 6)?
+    } else {
+        Vec::new()
+    };
+
+    for p in archive_pkgs {
+        let spec = p.archive.as_ref().expect("checked is_some");
+        let fetch_spec = graft::store::ArchiveFetchSpec {
+            name: &p.name,
+            version: &spec.version,
+            arch: &p.domain.arch,
+            url: &spec.url,
+            expected_sha256: &spec.sha256,
+            strip: spec.strip,
+            sig_url: spec.sig_url.as_deref(),
+            key_path: spec.key_path.as_deref().map(Path::new),
+        };
+        let lp = store.fetch_and_store_archive(&fetch_spec)?;
+        if !roots.contains(&p.name) {
+            roots.push(p.name.clone());
+        }
+        locked_pkgs.push(lp);
+    }
 
     Ok(LockedEnv {
         domain: env.domain.to_string(),
         provider: env.domain.provider.clone(),
         release: env.domain.release.clone(),
         arch: env.domain.arch.clone(),
-        roots: resolved.roots,
+        roots,
         packages: locked_pkgs,
         variant: None,
     })
