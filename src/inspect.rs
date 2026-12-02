@@ -504,6 +504,9 @@ pub fn collect_installable_envs(
                         let k = format!("tool-{}-{}", i, t.primary_pkg.as_deref().unwrap_or("app"));
                         envs.push((k, t.env));
                     }
+                    for (i, b) in sh.inputs.iter().enumerate() {
+                        collect_build_toolchains(b, &format!("input-{}-{}", i, b.name), &mut envs);
+                    }
                 }
                 Value::Home(h) => {
                     if let Some(e) = h.env {
@@ -812,9 +815,13 @@ pub fn run_audit(args: &AuditArgs) -> Result<std::process::ExitCode, String> {
 
     let lock_path = args.lock.clone().or_else(|| match &args.installable {
         Some(i) if i.ends_with(".lock") => Some(PathBuf::from(i)),
-        None if args.target.is_none() && Path::new("graft.lock").is_file() => {
-            Some(PathBuf::from("graft.lock"))
-        }
+        _ if args.target.is_none() => match parse_installable(args.installable.as_deref(), None) {
+            Ok(InstallableRef::File { path, target: None }) => {
+                let candidate = crate::commands::default_lock_path(&path);
+                candidate.is_file().then_some(candidate)
+            }
+            _ => None,
+        },
         _ => None,
     });
     let pkgs: Vec<AuditPackage> = if let Some(lock) = &lock_path {

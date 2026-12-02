@@ -102,9 +102,9 @@ pub enum Commands {
         /// Target binding name (defaults to `default` or first Env/Shell/Build)
         #[arg(short, long)]
         target: Option<String>,
-        /// Output lockfile path
-        #[arg(short, long, default_value = "graft.lock")]
-        output: PathBuf,
+        /// Output lockfile path (defaults to `graft.lock` in the recipe's directory)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
         /// Force refresh of cached upstream registry indices
         #[arg(long)]
         refresh: bool,
@@ -365,7 +365,7 @@ pub enum Commands {
     /// `provider#pkg` (Debian/Ubuntu/Alpine via OSV, Arch/CachyOS via the Arch security tracker)
     Audit {
         /// `graft.lock`, a .graft file (`file.graft#target`), or `debian#openssl`
-        /// (default: `./graft.lock` if present, else `./graft.graft`)
+        /// (defaults to `graft.lock` in the recipe's directory if present, else resolves the `.graft` file)
         installable: Option<String>,
         /// Target binding name
         #[arg(short, long)]

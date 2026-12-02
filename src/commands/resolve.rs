@@ -1,4 +1,4 @@
-use crate::commands::{eval_target_with_priority, TargetMode};
+use crate::commands::{default_lock_path, eval_target_with_priority, TargetMode};
 use crate::inspect::collect_build_toolchains;
 use graft::lang::eval::{AppSpec, EnvSpec, Value};
 use graft::registry::{self, solver};
@@ -12,21 +12,22 @@ use std::process::ExitCode;
 pub fn cmd_lock(
     file: PathBuf,
     target: Option<String>,
-    output: PathBuf,
+    output: Option<PathBuf>,
     refresh: bool,
     recommends: bool,
     check: bool,
 ) -> Result<ExitCode, String> {
     let (name, val) = eval_target_with_priority(&file, target.as_deref(), TargetMode::Lock)?;
+    let output_explicit = output.is_some();
+    let output = output.unwrap_or_else(|| default_lock_path(&file));
+    let rerun_hint = if output_explicit {
+        format!("graft lock {} -o {}", file.display(), output.display())
+    } else {
+        format!("graft lock {}", file.display())
+    };
     if check {
-        let existing = Lockfile::load(&output).map_err(|e| {
-            format!(
-                "lockfile check failed: {} (run `graft lock {} -o {}`)",
-                e,
-                file.display(),
-                output.display()
-            )
-        })?;
+        let existing = Lockfile::load(&output)
+            .map_err(|e| format!("lockfile check failed: {} (run `{}`)", e, rerun_hint))?;
         if lockfile_matches_value(&existing, &val) {
             println!(
                 "OK: {} matches {} ({} environment(s)).",
@@ -37,11 +38,10 @@ pub fn cmd_lock(
             return Ok(ExitCode::SUCCESS);
         } else {
             return Err(format!(
-                "lockfile {} is out of date with {} (run `graft lock {} -o {}`)",
+                "lockfile {} is out of date with {} (run `{}`)",
                 output.display(),
                 file.display(),
-                file.display(),
-                output.display()
+                rerun_hint
             ));
         }
     }
@@ -104,6 +104,14 @@ pub fn resolve_and_lock_value_opts(
                     tool.primary_pkg.as_deref().unwrap_or("app")
                 );
                 lock.environments.insert(key, locked);
+            }
+            for (idx, dep) in shell.inputs.iter().enumerate() {
+                let mut tcs = Vec::new();
+                collect_build_toolchains(dep, &format!("input-{}-{}", idx, dep.name), &mut tcs);
+                for (key, tc) in tcs {
+                    let locked = resolve_and_fetch_env_opts(&tc, store, refresh, recommends)?;
+                    lock.environments.insert(key, locked);
+                }
             }
         }
         Value::Build(b) => {
@@ -279,6 +287,25 @@ pub fn lockfile_matches_value(lock: &Lockfile, val: &Value) -> bool {
                     return false;
                 }
             }
+            let mut input_tcs: BTreeMap<String, EnvSpec> = BTreeMap::new();
+            for (idx, dep) in sh.inputs.iter().enumerate() {
+                let mut tcs = Vec::new();
+                collect_build_toolchains(dep, &format!("input-{}-{}", idx, dep.name), &mut tcs);
+                for (k, tc) in tcs {
+                    input_tcs.insert(k, tc);
+                }
+            }
+            for (key, tc) in &input_tcs {
+                expected_count += 1;
+                if !lock
+                    .environments
+                    .get(key)
+                    .map(|le| env_matches_locked(tc, le))
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+            }
             lock.environments.len() == expected_count
         }
         Value::Home(h) => {
@@ -345,8 +372,9 @@ pub fn load_or_resolve_lockfile_opts(
     refresh: bool,
     quiet: bool,
 ) -> Result<Lockfile, String> {
-    // Host-overlay shells with no `env` and no `tools` have zero packages to lock.
-    if matches!(val, Value::Shell(sh) if sh.env.is_none() && sh.tools.is_empty()) {
+    // Host-overlay shells with no `env`, `tools`, or `inputs` have zero packages to lock.
+    if matches!(val, Value::Shell(sh) if sh.env.is_none() && sh.tools.is_empty() && sh.inputs.is_empty())
+    {
         return Ok(Lockfile::new());
     }
     if strict_locked {

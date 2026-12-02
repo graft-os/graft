@@ -38,6 +38,7 @@ fn cli_check_passes_all_valid_examples_and_rejects_type_error() {
         "examples/override.graft",
         "examples/module_match.graft",
         "examples/github_release.graft",
+        "examples/llvm_shared.graft",
     ] {
         let out = Command::new(graft_bin())
             .arg("check")
@@ -2562,6 +2563,56 @@ fn wrap_zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn cli_archive_rejects_malformed_sha256_of_any_arch_before_fetching() {
+    let tmp = temp_dir("archive-bad-sha");
+    let recipe = tmp.join("graft.graft");
+    // One character too many in the entry for the architecture this machine does not use: the
+    // error must name it, and nothing is fetched (the URL does not exist).
+    let good = "a".repeat(64);
+    let bad = "b".repeat(65);
+    let (x86, arm) = if std::env::consts::ARCH == "aarch64" {
+        (bad.as_str(), good.as_str())
+    } else {
+        (good.as_str(), bad.as_str())
+    };
+    let other = if std::env::consts::ARCH == "aarch64" {
+        "x86_64"
+    } else {
+        "aarch64"
+    };
+    fs::write(
+        &recipe,
+        format!(
+            r#"
+let tool = archive {{
+  url = "file://{missing}/tool-$arch.tar.zst",
+  sha256 = {{ x86_64 = "{x86}", aarch64 = "{arm}" }},
+}}
+let default = shell {{
+  env = compose [tool],
+}}
+"#,
+            missing = tmp.join("missing").display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(graft_bin())
+        .arg("lock")
+        .arg(&recipe)
+        .env("GRAFT_STORE", tmp.join("store"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!("sha256.{} must be 64 hex characters", other)),
+        "expected the malformed {} hash to be reported, got:\n{}",
+        other,
+        stderr
+    );
+}
+
+#[test]
 fn cli_github_release_and_archive_local_file_offline_replay_build_and_sig() {
     use sha2::{Digest, Sha256};
 
@@ -3384,4 +3435,176 @@ fn tmp_sign_dir() -> Option<PathBuf> {
     let dir = temp_dir("mock-void-signing");
     fs::create_dir_all(&dir).ok()?;
     Some(dir)
+}
+
+#[test]
+fn test_lock_defaults_to_recipe_dir_and_commands_find_it() {
+    let tmp = temp_dir("lock-default-dir");
+    let store = tmp.join("store");
+    let dist = tmp.join("dist");
+    let recipes_dir = tmp.join("recipes/sub");
+    let work_cwd = tmp.join("other-cwd");
+    fs::create_dir_all(&store).unwrap();
+    fs::create_dir_all(&dist).unwrap();
+    fs::create_dir_all(&recipes_dir).unwrap();
+    fs::create_dir_all(&work_cwd).unwrap();
+
+    let script = b"#!/bin/sh\necho \"LOCK-PATH-OK\"\n";
+    let tgz_bytes = make_targz(&[("demo-1.0/bin/demo", 0o755, script)]);
+    let sha = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&tgz_bytes))
+    };
+    let archive_path = dist.join("demo-1.0.tar.gz");
+    fs::write(&archive_path, &tgz_bytes).unwrap();
+
+    let recipe_path = recipes_dir.join("demo.graft");
+    fs::write(
+        &recipe_path,
+        format!(
+            r#"
+let demo = archive {{
+  name = "demo",
+  url = "file://{archive}",
+  sha256 = "{sha}",
+  strip = 1,
+}}
+
+let default = shell {{
+  tools = [isolate demo],
+  vars = {{
+    DEMO_BIN = "${{demo}}/bin/demo",
+  }},
+  scripts = {{
+    greet = "demo",
+  }},
+}}
+"#,
+            archive = archive_path.display(),
+            sha = sha,
+        ),
+    )
+    .unwrap();
+
+    let rel_recipe = "../recipes/sub/demo.graft";
+    let expected_lock = recipes_dir.join("graft.lock");
+    let stray_cwd_lock = work_cwd.join("graft.lock");
+
+    // 1. `graft lock <sub/recipe.graft>` from another cwd writes `<sub/graft.lock>`, NOT `./graft.lock`.
+    let lock_out = Command::new(graft_bin())
+        .args(["lock", rel_recipe])
+        .current_dir(&work_cwd)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        lock_out.status.success(),
+        "graft lock failed:\n{}",
+        String::from_utf8_lossy(&lock_out.stderr)
+    );
+    assert!(
+        expected_lock.is_file(),
+        "expected lockfile next to recipe at {}",
+        expected_lock.display()
+    );
+    assert!(
+        !stray_cwd_lock.exists(),
+        "graft lock must not write stray lockfile into cwd ({})",
+        stray_cwd_lock.display()
+    );
+
+    // 2. `graft lock --check` without `-o` checks `<sub/graft.lock>`.
+    let check_out = Command::new(graft_bin())
+        .args(["lock", rel_recipe, "--check"])
+        .current_dir(&work_cwd)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        check_out.status.success(),
+        "graft lock --check failed:\n{}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    // 3. Explicit `-o` still wins.
+    let explicit_lock = work_cwd.join("custom.lock");
+    let custom_out = Command::new(graft_bin())
+        .args(["lock", rel_recipe, "-o", "custom.lock"])
+        .current_dir(&work_cwd)
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(
+        custom_out.status.success(),
+        "graft lock -o custom.lock failed:\n{}",
+        String::from_utf8_lossy(&custom_out.stderr)
+    );
+    assert!(explicit_lock.is_file(), "explicit -o lockfile should exist");
+
+    // Remove source archive to ensure `--locked` replays strictly from CAS + recipe-dir lockfile.
+    fs::remove_file(&archive_path).unwrap();
+
+    // 4. `graft task -f <sub/recipe.graft> --locked` finds `<sub/graft.lock>` from another cwd.
+    let task_out = Command::new(graft_bin())
+        .args(["task", "-f", rel_recipe, "--locked", "greet"])
+        .current_dir(&work_cwd)
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        task_out.status.success(),
+        "graft task --locked failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&task_out.stdout),
+        String::from_utf8_lossy(&task_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&task_out.stdout).contains("LOCK-PATH-OK"),
+        "unexpected task stdout: {}",
+        String::from_utf8_lossy(&task_out.stdout)
+    );
+
+    // 5. `graft env <sub/recipe.graft> --locked` finds `<sub/graft.lock>` from another cwd.
+    let env_out = Command::new(graft_bin())
+        .args(["env", rel_recipe, "--locked"])
+        .current_dir(&work_cwd)
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        env_out.status.success(),
+        "graft env --locked failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&env_out.stdout),
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    let env_stdout = String::from_utf8_lossy(&env_out.stdout);
+    assert!(
+        env_stdout.contains("DEMO_BIN="),
+        "expected DEMO_BIN in graft env output:\n{}",
+        env_stdout
+    );
+
+    // 6. `graft audit <sub/recipe.graft>` also picks up `<sub/graft.lock>`.
+    let audit_out = Command::new(graft_bin())
+        .args(["audit", rel_recipe])
+        .current_dir(&work_cwd)
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        audit_out.status.success(),
+        "graft audit failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&audit_out.stdout),
+        String::from_utf8_lossy(&audit_out.stderr)
+    );
+    let audit_stderr = String::from_utf8_lossy(&audit_out.stderr);
+    assert!(
+        audit_stderr.contains("../recipes/sub/graft.lock"),
+        "expected audit to load ../recipes/sub/graft.lock, got stderr:\n{}",
+        audit_stderr
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
 }

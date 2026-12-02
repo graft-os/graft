@@ -1,6 +1,6 @@
 use crate::cli::{parse_installable, HomeAction, InstallableRef, ProfileAction, StoreAction};
-use crate::commands::read_source;
 use crate::commands::resolve::{resolve_and_fetch_app_opts, resolve_and_fetch_env};
+use crate::commands::{default_lock_path, read_source};
 use graft::builder;
 use graft::home::HomeManager;
 use graft::lang;
@@ -159,7 +159,7 @@ pub fn cmd_home(action: HomeAction) -> Result<ExitCode, String> {
             };
             let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
             let lock_opt = if locked {
-                Some(Lockfile::load(&base_dir.join("graft.lock"))?)
+                Some(Lockfile::load(&default_lock_path(&file))?)
             } else {
                 None
             };
@@ -554,7 +554,7 @@ pub fn install_installable(
 
             let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
             let lock_opt = if locked_mode {
-                Some(Lockfile::load(&base_dir.join("graft.lock"))?)
+                Some(Lockfile::load(&default_lock_path(&file))?)
             } else {
                 None
             };
@@ -564,6 +564,13 @@ pub fn install_installable(
                     let tc_locked = if let Some(ref lf) = lock_opt {
                         lf.environments
                             .get("toolchain")
+                            .or_else(|| {
+                                spec.toolchain.as_ref().and_then(|tc| {
+                                    lf.environments.values().find(|le| {
+                                        crate::commands::resolve::env_matches_locked(tc, le)
+                                    })
+                                })
+                            })
                             .or_else(|| lf.environments.values().next())
                             .cloned()
                             .ok_or("no toolchain environment found in graft.lock")?

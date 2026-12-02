@@ -5,9 +5,11 @@ use crate::commands::resolve::{
     load_or_resolve_lockfile, load_or_resolve_lockfile_opts, resolve_and_fetch_app_opts,
     resolve_and_fetch_env,
 };
-use crate::commands::{create_out_link, eval_target, eval_target_with_priority, TargetMode};
+use crate::commands::{
+    create_out_link, default_lock_path, eval_target, eval_target_with_priority, TargetMode,
+};
 use graft::builder;
-use graft::lang::eval::{EnvSpec, PkgRef, ShellScript, ShellSpec, Value};
+use graft::lang::eval::{BuildSpec, EnvSpec, PkgRef, ShellScript, ShellSpec, Value};
 use graft::registry::solver;
 use graft::runtime::{self, DevShellOptions, IsolationBackend};
 use graft::store::lockfile::{LockedEnv, Lockfile};
@@ -38,10 +40,7 @@ pub fn cmd_build(
         }
     };
     let store = Store::open(Store::default_root())?;
-    let lock_path = file
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("graft.lock");
+    let lock_path = default_lock_path(&file);
     let lock_opt = if locked {
         Some(Lockfile::load(&lock_path)?)
     } else {
@@ -50,6 +49,13 @@ pub fn cmd_build(
     let tc_locked = if let Some(ref lf) = lock_opt {
         lf.environments
             .get("toolchain")
+            .or_else(|| {
+                spec.toolchain.as_ref().and_then(|tc| {
+                    lf.environments
+                        .values()
+                        .find(|le| crate::commands::resolve::env_matches_locked(tc, le))
+                })
+            })
             .or_else(|| lf.environments.values().next())
             .cloned()
             .ok_or("no toolchain environment found in graft.lock")?
@@ -199,10 +205,7 @@ pub fn run_develop(
         InstallableRef::File { path, target } => {
             let (name, val) =
                 eval_target_with_priority(&path, target.as_deref(), TargetMode::Develop)?;
-            let lock_path = path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("graft.lock");
+            let lock_path = default_lock_path(&path);
 
             let lockfile = load_or_resolve_lockfile_opts(
                 &lock_path, &name, &val, &store, locked, refresh, quiet,
@@ -218,6 +221,7 @@ pub fn run_develop(
             match &val {
                 Value::Shell(ShellSpec {
                     env,
+                    inputs,
                     vars: sv,
                     hook: sh_hook,
                     scripts: sh_scripts,
@@ -227,6 +231,25 @@ pub fn run_develop(
                     vars = sv.clone();
                     hook = sh_hook.clone();
                     scripts = sh_scripts.clone();
+                    if has_primary_env && !inputs.is_empty() {
+                        let base_dir = path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        let dep_results =
+                            build_shell_inputs(inputs, &lockfile, base_dir, &store, force_backend)?;
+                        for dep in dep_results {
+                            let safe_dir = builder::sanitize_input_dir(&dep.name);
+                            let env_key =
+                                format!("INPUT_{}", builder::sanitize_env_ident(&dep.name));
+                            if active_backend == IsolationBackend::DirectLoader {
+                                vars.insert(env_key, dep.output_dir.display().to_string());
+                            } else {
+                                vars.insert(env_key, format!("/inputs/{}", safe_dir));
+                            }
+                            mounted_inputs.push((safe_dir, dep.output_dir));
+                        }
+                    }
                 }
                 Value::Build(spec) => {
                     dev_label = spec.name.clone();
@@ -343,7 +366,16 @@ pub fn run_develop(
 
             if active_backend == IsolationBackend::DirectLoader {
                 for sc in scripts.values_mut() {
-                    sc.exec = runtime::rewrite_graft_pkg_path_str(&sc.exec, &primary_rootfs);
+                    sc.exec = runtime::rewrite_input_path_str(
+                        &runtime::rewrite_graft_pkg_path_str(&sc.exec, &primary_rootfs),
+                        &mounted_inputs,
+                    );
+                }
+                if let Some(ref mut h) = hook {
+                    *h = runtime::rewrite_input_path_str(
+                        &runtime::rewrite_graft_pkg_path_str(h, &primary_rootfs),
+                        &mounted_inputs,
+                    );
                 }
             }
             let scripts_dir = runtime::materialize_shell_scripts(&store.root, &scripts)?;
@@ -500,9 +532,11 @@ fn prepare_host_dev_env(
     let mut dev_label = label.to_string();
     let mut path_dirs: Vec<PathBuf> = Vec::new();
     let mut exposed_bins: Vec<String> = Vec::new();
+    let mut mounted_inputs: Vec<(String, PathBuf)> = Vec::new();
 
     match val {
         Value::Shell(ShellSpec {
+            inputs,
             vars: sv,
             hook: sh_hook,
             scripts: sh_scripts,
@@ -511,6 +545,24 @@ fn prepare_host_dev_env(
             vars = sv.clone();
             hook = sh_hook.clone();
             scripts = sh_scripts.clone();
+            if !inputs.is_empty() {
+                let base_dir = lock_path
+                    .and_then(|p| p.parent())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let dep_results =
+                    build_shell_inputs(inputs, lockfile, base_dir, store, force_backend)?;
+                for dep in dep_results {
+                    let safe_dir = builder::sanitize_input_dir(&dep.name);
+                    let env_key = format!("INPUT_{}", builder::sanitize_env_ident(&dep.name));
+                    vars.insert(env_key, dep.output_dir.display().to_string());
+                    let bin_dir = dep.output_dir.join("bin");
+                    if bin_dir.is_dir() {
+                        path_dirs.push(bin_dir);
+                    }
+                    mounted_inputs.push((safe_dir, dep.output_dir));
+                }
+            }
         }
         Value::Build(spec) => {
             dev_label = spec.name.clone();
@@ -524,6 +576,7 @@ fn prepare_host_dev_env(
                 {
                     let base_dir = lock_path
                         .and_then(|p| p.parent())
+                        .filter(|p| !p.as_os_str().is_empty())
                         .unwrap_or_else(|| Path::new("."));
                     let dep_results = builder::build_dep_inputs(
                         spec,
@@ -534,12 +587,14 @@ fn prepare_host_dev_env(
                         force_backend,
                     )?;
                     for dep in dep_results {
+                        let safe_dir = builder::sanitize_input_dir(&dep.name);
                         let env_key = format!("INPUT_{}", builder::sanitize_env_ident(&dep.name));
                         vars.insert(env_key, dep.output_dir.display().to_string());
                         let bin_dir = dep.output_dir.join("bin");
                         if bin_dir.is_dir() {
                             path_dirs.push(bin_dir);
                         }
+                        mounted_inputs.push((safe_dir, dep.output_dir));
                     }
                 }
             }
@@ -595,6 +650,16 @@ fn prepare_host_dev_env(
         }
         primary_rootfs = Some(rootfs);
         primary_hash_opt = Some(phash);
+    }
+
+    if !mounted_inputs.is_empty() {
+        runtime::rewrite_input_vars(&mut vars, &mounted_inputs);
+        if let Some(ref mut h) = hook {
+            *h = runtime::rewrite_input_path_str(h, &mounted_inputs);
+        }
+        for sc in scripts.values_mut() {
+            sc.exec = runtime::rewrite_input_path_str(&sc.exec, &mounted_inputs);
+        }
     }
 
     if let Some(scdir) = runtime::materialize_shell_scripts(&store.root, &scripts)? {
@@ -950,11 +1015,7 @@ pub fn render_direnv_snippet(
     let watch_lines = match parse_installable(installable, target) {
         Ok(InstallableRef::File { path, .. }) => {
             let clean_path = path.strip_prefix(".").unwrap_or(&path);
-            let lock = clean_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| p.join("graft.lock"))
-                .unwrap_or_else(|| PathBuf::from("graft.lock"));
+            let lock = default_lock_path(clean_path);
             format!(
                 "watch_file {}\nwatch_file {}\n",
                 sh_quote_if_needed(&clean_path.display().to_string()),
@@ -1021,10 +1082,7 @@ pub fn run_env(
         InstallableRef::File { path, target } => {
             let (name, val) =
                 eval_target_with_priority(&path, target.as_deref(), TargetMode::Develop)?;
-            let lock_path = path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("graft.lock");
+            let lock_path = default_lock_path(&path);
             let lockfile = load_or_resolve_lockfile_opts(
                 &lock_path, &name, &val, &store, locked, refresh, false,
             )?;
@@ -1138,10 +1196,7 @@ pub fn run_task(
     }
 
     let store = Store::open(Store::default_root())?;
-    let lock_path = path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("graft.lock");
+    let lock_path = default_lock_path(&path);
     let force_backend = parse_backend(backend)?;
 
     // Run on host when `--host` is passed or when the shell has no primary `env` (host-overlay shell).
@@ -1195,18 +1250,47 @@ pub fn run_task(
     let (primary_rootfs, shim_dir) =
         materialize_env_and_shims_opts(&lockfile, &store, active_backend, true)?;
 
+    let mut vars = sh.vars.clone();
+    vars.entry("GRAFT_DEV_SHELL".to_string())
+        .or_insert_with(|| binding_name.clone());
+    let mut mounted_inputs: Vec<(String, PathBuf)> = Vec::new();
+    if !sh.inputs.is_empty() {
+        let base_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dep_results =
+            build_shell_inputs(&sh.inputs, &lockfile, base_dir, &store, force_backend)?;
+        for dep in dep_results {
+            let safe_dir = builder::sanitize_input_dir(&dep.name);
+            let env_key = format!("INPUT_{}", builder::sanitize_env_ident(&dep.name));
+            if active_backend == IsolationBackend::DirectLoader {
+                vars.insert(env_key, dep.output_dir.display().to_string());
+            } else {
+                vars.insert(env_key, format!("/inputs/{}", safe_dir));
+            }
+            mounted_inputs.push((safe_dir, dep.output_dir));
+        }
+    }
+
     let mut scripts = sh.scripts.clone();
+    let mut hook = sh.hook.clone();
     if active_backend == IsolationBackend::DirectLoader {
         for sc in scripts.values_mut() {
-            sc.exec = runtime::rewrite_graft_pkg_path_str(&sc.exec, &primary_rootfs);
+            sc.exec = runtime::rewrite_input_path_str(
+                &runtime::rewrite_graft_pkg_path_str(&sc.exec, &primary_rootfs),
+                &mounted_inputs,
+            );
+        }
+        if let Some(ref mut h) = hook {
+            *h = runtime::rewrite_input_path_str(
+                &runtime::rewrite_graft_pkg_path_str(h, &primary_rootfs),
+                &mounted_inputs,
+            );
         }
     }
     let scripts_dir = runtime::materialize_shell_scripts(&store.root, &scripts)?
         .ok_or("scripts directory was not materialized")?;
-
-    let mut vars = sh.vars.clone();
-    vars.entry("GRAFT_DEV_SHELL".to_string())
-        .or_insert_with(|| binding_name.clone());
 
     // Invoke the materialized task wrapper by its exact path inside the active backend so a
     // `shell.hook` modifying `PATH` or a system utility like `/usr/bin/test` can never shadow it.
@@ -1232,8 +1316,8 @@ pub fn run_task(
         args,
         &vars,
         shim_dir.as_deref(),
-        &[],
-        sh.hook.as_deref(),
+        &mounted_inputs,
+        hook.as_deref(),
         &opts,
         force_backend,
     )?;
@@ -1300,10 +1384,7 @@ pub fn run_installable(
         }
         InstallableRef::File { path, target } => {
             let (name, val) = eval_target_with_priority(&path, target.as_deref(), TargetMode::Run)?;
-            let lock_path = path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("graft.lock");
+            let lock_path = default_lock_path(&path);
 
             match val {
                 Value::Build(spec) => {
@@ -1315,6 +1396,13 @@ pub fn run_installable(
                     let tc_locked = if let Some(ref lf) = lock_opt {
                         lf.environments
                             .get("toolchain")
+                            .or_else(|| {
+                                spec.toolchain.as_ref().and_then(|tc| {
+                                    lf.environments.values().find(|le| {
+                                        crate::commands::resolve::env_matches_locked(tc, le)
+                                    })
+                                })
+                            })
                             .or_else(|| lf.environments.values().next())
                             .cloned()
                             .ok_or("no toolchain environment found in graft.lock")?
@@ -1485,7 +1573,9 @@ pub fn run_installable(
                         load_or_resolve_lockfile(&lock_path, &name, &val, &store, locked, refresh)?;
                     let mut vars = BTreeMap::new();
                     let mut hook: Option<String> = None;
+                    let mut mounted_inputs: Vec<(String, PathBuf)> = Vec::new();
                     if let Value::Shell(ShellSpec {
+                        inputs,
                         vars: sv,
                         hook: sh_hook,
                         ..
@@ -1493,6 +1583,30 @@ pub fn run_installable(
                     {
                         vars = sv.clone();
                         hook = sh_hook.clone();
+                        if !inputs.is_empty() {
+                            let base_dir = path
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or_else(|| Path::new("."));
+                            let dep_results = build_shell_inputs(
+                                inputs,
+                                &lockfile,
+                                base_dir,
+                                &store,
+                                force_backend,
+                            )?;
+                            for dep in dep_results {
+                                let safe_dir = builder::sanitize_input_dir(&dep.name);
+                                let env_key =
+                                    format!("INPUT_{}", builder::sanitize_env_ident(&dep.name));
+                                if active_backend == IsolationBackend::DirectLoader {
+                                    vars.insert(env_key, dep.output_dir.display().to_string());
+                                } else {
+                                    vars.insert(env_key, format!("/inputs/{}", safe_dir));
+                                }
+                                mounted_inputs.push((safe_dir, dep.output_dir));
+                            }
+                        }
                     }
                     vars.entry("PS1".to_string())
                         .or_insert_with(|| "(graft) $ ".to_string());
@@ -1502,12 +1616,21 @@ pub fn run_installable(
 
                     let (primary_rootfs, shim_dir) =
                         materialize_env_and_shims(&lockfile, &store, active_backend)?;
-                    let status = runtime::exec_in_rootfs_with_hook(
+                    if active_backend == IsolationBackend::DirectLoader {
+                        if let Some(ref mut h) = hook {
+                            *h = runtime::rewrite_input_path_str(
+                                &runtime::rewrite_graft_pkg_path_str(h, &primary_rootfs),
+                                &mounted_inputs,
+                            );
+                        }
+                    }
+                    let status = runtime::exec_in_rootfs_with_inputs(
                         &primary_rootfs,
                         &args[0],
                         &args[1..],
                         &vars,
                         shim_dir.as_deref(),
+                        &mounted_inputs,
                         hook.as_deref(),
                         force_backend,
                     )?;
@@ -1520,6 +1643,38 @@ pub fn run_installable(
             }
         }
     }
+}
+
+fn build_shell_inputs(
+    inputs: &[BuildSpec],
+    lockfile: &Lockfile,
+    base_dir: &Path,
+    store: &Store,
+    force_backend: Option<IsolationBackend>,
+) -> Result<Vec<builder::BuildResult>, String> {
+    let mut results = Vec::with_capacity(inputs.len());
+    for (idx, dep) in inputs.iter().enumerate() {
+        let key = format!("input-{}-{}", idx, dep.name);
+        let tc_locked = if let Some(le) = lockfile.environments.get(&key) {
+            le.clone()
+        } else {
+            let tc = dep
+                .toolchain
+                .as_ref()
+                .ok_or_else(|| format!("build input '{}' is missing a `toolchain`", dep.name))?;
+            resolve_and_fetch_env(tc, store, false)?
+        };
+        let res = builder::run_build_with_lock(
+            dep,
+            &tc_locked,
+            Some(lockfile),
+            base_dir,
+            store,
+            force_backend,
+        )?;
+        results.push(res);
+    }
+    Ok(results)
 }
 
 pub fn materialize_env_and_shims(

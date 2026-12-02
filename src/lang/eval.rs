@@ -207,6 +207,7 @@ pub struct ShellScript {
 pub struct ShellSpec {
     pub env: Option<EnvSpec>,
     pub tools: Vec<AppSpec>,
+    pub inputs: Vec<BuildSpec>,
     pub vars: BTreeMap<String, String>,
     pub hook: Option<String>,
     pub scripts: BTreeMap<String, ShellScript>,
@@ -663,6 +664,7 @@ impl Value {
                     "primary_pkg": a.primary_pkg,
                     "packages": a.env.packages.iter().map(|p| &p.name).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
+                "inputs": s.inputs.iter().map(|b| &b.name).collect::<Vec<_>>(),
                 "vars": s.vars,
                 "hook": s.hook,
                 "scripts": s.scripts,
@@ -1256,20 +1258,33 @@ impl Evaluator {
                 fn_name
             ))
         })?;
-        let raw_sha = resolve_arch_str("sha256", sha_val)?;
-        let trimmed_sha = raw_sha.trim();
-        let norm_sha = trimmed_sha
-            .strip_prefix("sha256:")
-            .unwrap_or(trimmed_sha)
-            .to_ascii_lowercase();
-        if !norm_sha.is_empty()
-            && (norm_sha.len() != 64 || !norm_sha.chars().all(|c| c.is_ascii_hexdigit()))
-        {
-            return Err(verr(format!(
-                "{}.sha256 must be 64 hex characters (or \"\" to print the actual hash on first fetch), got '{}'",
-                fn_name, raw_sha
-            )));
+        let normalize_sha = |field: &str, raw: &str| -> Result<String, Diagnostic> {
+            let trimmed = raw.trim();
+            let norm = trimmed
+                .strip_prefix("sha256:")
+                .unwrap_or(trimmed)
+                .to_ascii_lowercase();
+            if !norm.is_empty()
+                && (norm.len() != 64 || !norm.chars().all(|c| c.is_ascii_hexdigit()))
+            {
+                return Err(verr(format!(
+                    "{}.{} must be 64 hex characters (or \"\" to print the actual hash on first fetch), got '{}'",
+                    fn_name, field, raw
+                )));
+            }
+            Ok(norm)
+        };
+        // Check every architecture's hash, not only this machine's, so a typo in another
+        // architecture's entry fails here instead of on that machine.
+        if let Value::Record(r) = sha_val {
+            for (arch, v) in self.force_record_to_map(r)? {
+                if let Value::Str(s) = v {
+                    normalize_sha(&format!("sha256.{}", arch), &s)?;
+                }
+            }
         }
+        let raw_sha = resolve_arch_str("sha256", sha_val)?;
+        let norm_sha = normalize_sha("sha256", &raw_sha)?;
 
         let name = match rec.get("name") {
             Some(Value::Str(s)) if !s.trim().is_empty() => s.trim().to_string(),
@@ -2179,6 +2194,13 @@ impl Evaluator {
                         }
                     }
                 }
+                if let Some(Value::List(inps)) = map.get("inputs") {
+                    for inp in inps {
+                        if let Value::Build(dep) = inp {
+                            sh.inputs.push(dep.clone());
+                        }
+                    }
+                }
                 if let Some(Value::Record(vr)) = map.get("vars") {
                     for (k, v) in self.force_record_to_map(vr)? {
                         sh.vars.insert(k, value_to_plain_string(&v));
@@ -2723,6 +2745,21 @@ impl Evaluator {
                         }
                     }
                 }
+                let mut inputs = Vec::new();
+                if let Some(Value::List(items)) = rec.get("inputs") {
+                    for it in items {
+                        match it {
+                            Value::Build(dep) => inputs.push(dep.clone()),
+                            other => {
+                                return Err(Diagnostic::new(
+                                    DiagnosticKind::EvalError,
+                                    format!("shell.inputs item must be Build, got {}", other),
+                                    span,
+                                ))
+                            }
+                        }
+                    }
+                }
                 let mut vars = BTreeMap::new();
                 if let Some(Value::Record(vr)) = rec.get("vars") {
                     for (k, v) in self.force_record_to_map(vr)? {
@@ -2743,6 +2780,7 @@ impl Evaluator {
                 Ok(Value::Shell(ShellSpec {
                     env,
                     tools,
+                    inputs,
                     vars,
                     hook,
                     scripts,
@@ -3944,6 +3982,7 @@ fn value_to_plain_string(v: &Value) -> String {
         Value::Int(n) => n.to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Pkg(p) => p.mount_prefix().unwrap_or_else(|| "/usr".to_string()),
+        Value::Build(b) => format!("/inputs/{}", crate::builder::sanitize_input_dir(&b.name)),
         other => format!("{}", other),
     }
 }
