@@ -2560,6 +2560,7 @@ fn ensure_fhs_compat_symlinks(rootfs: &Path) {
         "graft-envs",
         "graft-scripts",
         "graft-out",
+        "graft-host",
         "nix/store",
     ] {
         let p = rootfs.join(d);
@@ -2576,7 +2577,13 @@ fn ensure_fhs_compat_symlinks(rootfs: &Path) {
                 let _ = fs::write(&p, b"");
             }
         }
+        // `/dev/pts` (bind target for the host's devpts, so `tty`/`ttyname` work) and `ptmx`.
+        let pts = rootfs.join("dev/pts");
+        if pts.symlink_metadata().is_err() {
+            let _ = fs::create_dir_all(&pts);
+        }
         for (name, target) in [
+            ("ptmx", "pts/ptmx"),
             ("fd", "/proc/self/fd"),
             ("stdin", "/proc/self/fd/0"),
             ("stdout", "/proc/self/fd/1"),

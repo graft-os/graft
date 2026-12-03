@@ -3439,8 +3439,8 @@ let default = shell {{
             );
         }
 
-        // Non-pure unshare devshells map namespace root back to the caller's uid (#4), with an
-        // `/etc/passwd` entry, so tools like Bundler do not see root. Only sh builtins here.
+        // Non-pure unshare devshells map namespace root back to the caller's uid (#4) and use the
+        // host's `/etc/passwd`, so tools like Bundler do not see root. Only sh builtins here.
         if backend == "unshare" {
             let host_uid = host_uid();
             let id_out = Command::new(graft_bin())
@@ -3453,7 +3453,6 @@ let default = shell {{
                 )
                 .env("GRAFT_STORE", &store)
                 .env("GRAFT_OFFLINE", "1")
-                .env("USER", "graftuser")
                 .output()
                 .unwrap();
             let id_stdout = String::from_utf8_lossy(&id_out.stdout);
@@ -3467,13 +3466,63 @@ let default = shell {{
                     id_stdout.contains(&format!("UID:{host_uid}\n")),
                     "expected caller uid {host_uid}: {id_stdout}"
                 );
+                let host_has_entry = fs::read_to_string("/etc/passwd")
+                    .unwrap_or_default()
+                    .lines()
+                    .any(|l| l.split(':').nth(2) == Some(&host_uid.to_string()));
+                if host_has_entry {
+                    assert!(
+                        id_stdout.lines().any(|l| l.starts_with("PW:")
+                            && l.split(':').nth(3) == Some(&host_uid.to_string())),
+                        "expected the host passwd entry for {host_uid}: {id_stdout}"
+                    );
+                }
+
+                // Commands the env lacks (only `sh` is installed) run on the host (`uname`),
+                // in the host's view of the working directory.
+                let pass_out = Command::new(graft_bin())
+                    .args(["develop"])
+                    .arg(&composed_recipe)
+                    .args(["--locked", "--backend", backend, "-c", "/bin/sh", "-c"])
+                    .arg("uname -s && pwd")
+                    .current_dir(&proj)
+                    .env("GRAFT_STORE", &store)
+                    .env("GRAFT_OFFLINE", "1")
+                    .output()
+                    .unwrap();
+                let pass_stdout = String::from_utf8_lossy(&pass_out.stdout);
                 assert!(
-                    id_stdout.contains(&format!("PW:graftuser:x:{host_uid}:")),
-                    "expected synthesized passwd entry: {id_stdout}"
+                    pass_out.status.success() && pass_stdout.starts_with("Linux\n"),
+                    "host passthrough failed:\n{pass_stdout}\n{}",
+                    String::from_utf8_lossy(&pass_out.stderr)
                 );
             } else {
                 assert!(id_stdout.contains("UID:0\n"), "{id_stdout}");
             }
+
+            // `--pure` stays fully isolated: no host fallback.
+            let pure_out = Command::new(graft_bin())
+                .args(["develop"])
+                .arg(&composed_recipe)
+                .args([
+                    "--locked",
+                    "--pure",
+                    "--backend",
+                    backend,
+                    "-c",
+                    "/bin/sh",
+                    "-c",
+                ])
+                .arg("uname -s")
+                .env("GRAFT_STORE", &store)
+                .env("GRAFT_OFFLINE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                !pure_out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&pure_out.stdout)
+            );
         }
 
         // Ergonomic bwrap keeps user dirs exported on the caller's PATH, after the FHS ones (#2).
