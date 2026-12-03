@@ -39,9 +39,8 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "codex",
         detect: &["~/.codex/packages"],
-        // The standalone installer's URL is not known here: record it with
-        // `graft adopt codex --installer '<command>'`.
-        installer: "",
+        // The standalone installer from the openai/codex README (Quickstart, Mac or Linux).
+        installer: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
         uninstall: "",
         owns: &["~/.local/bin/codex", "~/.codex/packages"],
         data: &["~/.codex"],
@@ -49,7 +48,8 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "agy",
         detect: &["~/.local/bin/agy"],
-        installer: "",
+        // Antigravity CLI's native installer (antigravity.google/docs/cli/install).
+        installer: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
         uninstall: "",
         owns: &["~/.local/bin/agy"],
         data: &[
