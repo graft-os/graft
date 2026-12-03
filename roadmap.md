@@ -112,7 +112,8 @@ under `/lib` or `/usr/lib` and maps musl Void hosts to `void:musl:<arch>`.
   recording their `origin` would make one file describe the whole machine.
 - `graft adopt` knows four tools (`rustup`, `claude`, `codex`, `agy`); `codex` and `agy` have no
   recorded installer yet.
-- npm flags that take a value (`--registry URL`) are read as package names by the shim.
+- npm options given to `npm install -g` (`--registry`, ...) apply to that install but are not
+  kept in the world record, so `graft apply` does not repeat them.
 - `graft home status` knows owners from a hand-written catalog (`src/world/catalog.rs`); importing
   a community database such as xdg-ninja's would cover far more programs.
 - The trash lives in the graft store, so cleaning only frees space after `graft home empty-trash`,

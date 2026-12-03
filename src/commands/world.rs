@@ -1125,15 +1125,97 @@ const NPM_UPDATE: &[&str] = &["update", "up", "upgrade", "udpate"];
 const NPM_LIST: &[&str] = &["ls", "list", "la", "ll"];
 
 /// Splits npm arguments into (subcommand, package operands), skipping flags.
-pub fn split_npm_args(args: &[String]) -> (Option<String>, Vec<String>) {
-    let mut operands = args.iter().filter(|a| !a.starts_with('-')).cloned();
-    let sub = operands.next();
-    (sub, operands.collect())
+/// npm options that take a value as the next argument (`--registry URL`).
+const NPM_VALUE_FLAGS: &[&str] = &[
+    "registry",
+    "prefix",
+    "cache",
+    "userconfig",
+    "globalconfig",
+    "tag",
+    "loglevel",
+    "otp",
+    "workspace",
+    "w",
+    "scope",
+    "before",
+    "omit",
+    "include",
+    "install-strategy",
+    "location",
+    "cafile",
+    "ca",
+    "proxy",
+    "https-proxy",
+    "noproxy",
+    "fetch-timeout",
+    "fetch-retries",
+    "node-options",
+    "script-shell",
+];
+
+/// npm arguments split into the subcommand, the package operands, and the options as npm config
+/// settings (`--registry X` -> `("registry", "X")`, `--save-exact` -> `("save-exact", "true")`).
+/// `-g` / `--global` / `--location=global` are dropped: they are what brought npm here.
+pub struct NpmArgs {
+    pub sub: Option<String>,
+    pub operands: Vec<String>,
+    pub config: Vec<(String, String)>,
+}
+
+pub fn split_npm_args(args: &[String]) -> NpmArgs {
+    let mut out = NpmArgs {
+        sub: None,
+        operands: Vec::new(),
+        config: Vec::new(),
+    };
+    let mut it = args.iter().peekable();
+    while let Some(a) = it.next() {
+        if a == "--" {
+            out.operands.extend(it.by_ref().cloned());
+            break;
+        }
+        let Some(flag) = a.strip_prefix("--").or_else(|| a.strip_prefix('-')) else {
+            if out.sub.is_none() {
+                out.sub = Some(a.clone());
+            } else {
+                out.operands.push(a.clone());
+            }
+            continue;
+        };
+        if matches!(flag, "g" | "global" | "location=global") {
+            continue;
+        }
+        let (key, value) = match flag.split_once('=') {
+            Some((k, v)) => (k.to_string(), v.to_string()),
+            None if NPM_VALUE_FLAGS.contains(&flag) => {
+                (flag.to_string(), it.next().cloned().unwrap_or_default())
+            }
+            None => match flag.strip_prefix("no-") {
+                Some(k) => (k.to_string(), "false".to_string()),
+                None => (flag.to_string(), "true".to_string()),
+            },
+        };
+        out.config.push((key, value));
+    }
+    out
+}
+
+/// Hands npm options to the npm graft runs, as `npm_config_<key>` environment variables.
+fn export_npm_config(config: &[(String, String)]) {
+    for (k, v) in config {
+        if k.len() == 1 || matches!(k.as_str(), "prefix" | "location") {
+            continue; // short flags are ambiguous; the prefix is graft's to choose
+        }
+        std::env::set_var(format!("npm_config_{}", k.replace('-', "_")), v);
+    }
 }
 
 pub fn cmd_npm_global(args: &[String]) -> Result<ExitCode, String> {
-    let (sub, pkgs) = split_npm_args(args);
-    let sub = sub.unwrap_or_default();
+    let parsed = split_npm_args(args);
+    export_npm_config(&parsed.config);
+    let pkgs = parsed.operands;
+    let sub = parsed.sub.unwrap_or_default();
     let s = sub.as_str();
     if NPM_INSTALL.contains(&s) {
         if pkgs.is_empty() {
@@ -1231,12 +1313,49 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (sub, pkgs) = split_npm_args(&args);
-        assert_eq!(sub.as_deref(), Some("install"));
-        assert_eq!(pkgs, vec!["pnpm".to_string(), "@scope/x@1".to_string()]);
-        let (sub, pkgs) = split_npm_args(&["-g".to_string(), "ls".to_string()]);
-        assert_eq!(sub.as_deref(), Some("ls"));
-        assert!(pkgs.is_empty());
+        let a = split_npm_args(&args);
+        assert_eq!(a.sub.as_deref(), Some("install"));
+        assert_eq!(
+            a.operands,
+            vec!["pnpm".to_string(), "@scope/x@1".to_string()]
+        );
+        assert_eq!(
+            a.config,
+            vec![("save-exact".to_string(), "true".to_string())]
+        );
+        let a = split_npm_args(&["-g".to_string(), "ls".to_string()]);
+        assert_eq!(a.sub.as_deref(), Some("ls"));
+        assert!(a.operands.is_empty() && a.config.is_empty());
+
+        let args: Vec<String> = [
+            "i",
+            "--registry",
+            "https://registry.example.invalid",
+            "--location=global",
+            "typescript",
+            "--no-audit",
+            "--tag=next",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let a = split_npm_args(&args);
+        assert_eq!(
+            a.operands,
+            vec!["typescript".to_string()],
+            "the URL is not a package"
+        );
+        assert_eq!(
+            a.config,
+            vec![
+                (
+                    "registry".to_string(),
+                    "https://registry.example.invalid".to_string()
+                ),
+                ("audit".to_string(), "false".to_string()),
+                ("tag".to_string(), "next".to_string()),
+            ]
+        );
     }
 
     #[test]
