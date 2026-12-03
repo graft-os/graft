@@ -2692,7 +2692,9 @@ fn ensure_fhs_compat_symlinks(rootfs: &Path) {
     }
 
     // Standard Debian alternative symlinks (normally created by `update-alternatives` postinst)
-    // so compilers (`cc`/`c++`), `awk`, `vim`/`vi`, and `pager` work out of the box.
+    // so compilers (`cc`/`c++`), `awk`, `vim`/`vi`, `pager`, and `which` work out of the box.
+    // Debian's `debianutils` ships only `/usr/bin/which.debianutils`; tools such as Ruby's
+    // `extconf.rb` shell out to a bare `which`.
     for (link_name, candidates) in [
         ("cc", &["gcc", "clang"][..]),
         ("c++", &["g++", "clang++"][..]),
@@ -2700,6 +2702,7 @@ fn ensure_fhs_compat_symlinks(rootfs: &Path) {
         ("vim", &["vim.basic", "vim.nox", "vim.gtk3", "vim.tiny"][..]),
         ("vi", &["vim", "vim.basic", "vim.tiny", "nvi"][..]),
         ("pager", &["less", "more"][..]),
+        ("which", &["which.debianutils"][..]),
     ] {
         let dst = rootfs.join("usr/bin").join(link_name);
         if dst.symlink_metadata().is_err() && rootfs.join("usr/bin").is_dir() {
@@ -3545,6 +3548,7 @@ mod tests {
         fs::write(base.join("usr/bin/gcc"), b"elf").unwrap();
         fs::write(base.join("usr/bin/mawk"), b"elf").unwrap();
         fs::write(base.join("usr/bin/vim.basic"), b"elf").unwrap();
+        fs::write(base.join("usr/bin/which.debianutils"), b"elf").unwrap();
         fs::write(
             base.join("usr/share/ca-certificates/mozilla/a.crt"),
             b"-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n",
@@ -3574,6 +3578,10 @@ mod tests {
             fs::read_link(base.join("usr/bin/vi")).unwrap(),
             Path::new("vim")
         );
+        assert_eq!(
+            fs::read_link(base.join("usr/bin/which")).unwrap(),
+            Path::new("which.debianutils")
+        );
 
         let bundle = fs::read_to_string(base.join("etc/ssl/certs/ca-certificates.crt")).unwrap();
         assert!(bundle.contains("AAA") && bundle.contains("BBB"));
@@ -3584,6 +3592,46 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fhs_compat_which_link_is_runnable_by_path_lookup_and_keeps_existing() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("graft-fhs-which-{}", next_tmp_tag()));
+        let _ = fs::remove_dir_all(&base);
+        let bin = base.join("usr/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let provider = bin.join("which.debianutils");
+        fs::write(&provider, b"#!/bin/sh\necho \"which-debianutils:$1\"\n").unwrap();
+        fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Already-materialized environments get the link when re-entered (idempotent).
+        ensure_fhs_compat_symlinks(&base);
+        ensure_fhs_compat_symlinks(&base);
+
+        // A subprocess resolving a bare `which` through $PATH, like `ruby -e '`which make`'`.
+        let out = std::process::Command::new("which")
+            .arg("make")
+            .env_clear()
+            .env("PATH", &bin)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "which-debianutils:make\n"
+        );
+
+        // An existing `which` (e.g. GNU which shipped as the real command) is never replaced.
+        let other = std::env::temp_dir().join(format!("graft-fhs-which2-{}", next_tmp_tag()));
+        let _ = fs::remove_dir_all(&other);
+        fs::create_dir_all(other.join("usr/bin")).unwrap();
+        fs::write(other.join("usr/bin/which"), b"gnu").unwrap();
+        fs::write(other.join("usr/bin/which.debianutils"), b"deb").unwrap();
+        ensure_fhs_compat_symlinks(&other);
+        assert_eq!(fs::read(other.join("usr/bin/which")).unwrap(), b"gnu");
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&other);
     }
 
     #[test]
