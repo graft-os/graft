@@ -280,6 +280,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             print!("{}", render_completions(&shell)?);
             Ok(ExitCode::SUCCESS)
         }
+        Commands::HostExec { argv } => Ok(ExitCode::from(graft::runtime::hostexec::client_main(
+            &argv,
+        ) as u8)),
         Commands::ExecRootfs {
             rootfs,
             program,

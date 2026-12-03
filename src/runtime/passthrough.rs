@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::{find_host_binary, sh_quote, unshare_supports_map_user};
+use super::{find_host_binary, sh_quote};
 
 /// Where the host's root directory is mounted inside an ergonomic devshell.
 pub const HOST_ROOT_MOUNT: &str = "/graft-host";
@@ -214,25 +214,15 @@ pub fn real_path_binds_script(binds: &RealPathBinds) -> String {
     s
 }
 
-/// The dispatcher script every host-command wrapper links to. It maps `/work` back to the host
-/// working directory, restores the host `$PATH`, and enters the host root (`HOST_ROOT_MOUNT`) in
-/// a nested user namespace with `unshare`, started through the host's loader.
-pub fn dispatcher_script(loader: &HostLoader, unshare: &Path, map_flag: &str) -> String {
+/// The dispatcher script every host-command wrapper links to: it runs `graft __host-exec <name>`
+/// (the host's graft, through the host's loader), which asks the devshell's broker outside the
+/// sandbox to run the command on the host (see `runtime::hostexec`).
+pub fn dispatcher_script(loader: &HostLoader, graft_exe: &Path) -> String {
     format!(
         "#!/bin/sh\n\
          # graft: run a host command that the devshell env does not provide.\n\
-         n=${{0##*/}}\n\
-         case \"$PWD\" in\n\
-           /work|/work/*) wd=\"${{GRAFT_HOST_CWD:-/}}${{PWD#/work}}\" ;;\n\
-           *) wd=\"$PWD\" ;;\n\
-         esac\n\
-         [ -d \"{root}$wd\" ] || wd=\"${{HOME:-/}}\"\n\
-         if [ -n \"${{GRAFT_HOST_PATH+x}}\" ]; then PATH=$GRAFT_HOST_PATH; export PATH; fi\n\
-         if [ -n \"${{GRAFT_HOST_LD_LIBRARY_PATH+x}}\" ]; then LD_LIBRARY_PATH=$GRAFT_HOST_LD_LIBRARY_PATH; export LD_LIBRARY_PATH; else unset LD_LIBRARY_PATH; fi\n\
-         exec {unshare} --user {map_flag} --root={root} --wd=\"$wd\" -- \"$n\" \"$@\"\n",
-        root = HOST_ROOT_MOUNT,
-        unshare = loader.command(unshare),
-        map_flag = map_flag,
+         exec {graft} __host-exec \"${{0##*/}}\" \"$@\"\n",
+        graft = loader.command(graft_exe),
     )
 }
 
@@ -313,21 +303,15 @@ fn dir_commands(dir: &Path, cache: Option<&Path>) -> Vec<String> {
 }
 
 /// Materializes (once per distinct content) a directory of wrappers, one per host command,
-/// under `store_root/host-bin/`, and returns its host path. `None` when the host lacks what the
-/// wrappers need (`unshare` with `--map-user`, a known dynamic loader).
-pub fn prepare_host_bin_dir(store_root: &Path, identity_mapped: bool) -> Option<PathBuf> {
-    if !unshare_supports_map_user() {
-        return None;
-    }
+/// under `store_root/host-bin/`, and returns its host path. `None` when the host's dynamic loader
+/// is not one graft knows.
+pub fn prepare_host_bin_dir(store_root: &Path) -> Option<PathBuf> {
     let loader = host_loader()?;
-    let unshare = host_tool("unshare")?;
+    let graft_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| fs::canonicalize(p).ok())?;
     let host_path = std::env::var_os("PATH")?;
-    let map_flag = if identity_mapped {
-        "--map-current-user"
-    } else {
-        "--map-root-user"
-    };
-    let script = dispatcher_script(&loader, &unshare, map_flag);
+    let script = dispatcher_script(&loader, &graft_exe);
     let base = store_root.join("host-bin");
     let names = host_path_commands(&host_path, Some(&base.join(".scan")));
 
@@ -423,15 +407,13 @@ mod tests {
     }
 
     #[test]
-    fn dispatcher_maps_work_and_restores_host_path() {
+    fn dispatcher_runs_host_graft_through_host_loader() {
         let loader = HostLoader {
             loader: "/graft-host/usr/lib/ld.so".into(),
             library_path: "/graft-host/usr/lib".into(),
         };
-        let s = dispatcher_script(&loader, Path::new("/usr/bin/unshare"), "--map-current-user");
-        assert!(s.contains("'/graft-host/usr/lib/ld.so' --library-path '/graft-host/usr/lib' '/graft-host/usr/bin/unshare' --user --map-current-user --root=/graft-host"));
-        assert!(s.contains("PATH=$GRAFT_HOST_PATH"));
-        assert!(s.contains("${PWD#/work}"));
+        let s = dispatcher_script(&loader, Path::new("/home/u/.graft/bin/graft"));
+        assert!(s.contains("exec '/graft-host/usr/lib/ld.so' --library-path '/graft-host/usr/lib' '/graft-host/home/u/.graft/bin/graft' __host-exec \"${0##*/}\" \"$@\""), "{s}");
     }
 
     #[test]
