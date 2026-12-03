@@ -3525,16 +3525,24 @@ let default = shell {{
             );
         }
 
-        // Ergonomic bwrap keeps user dirs exported on the caller's PATH, after the FHS ones (#2).
+        // Ergonomic bwrap: a command in the caller's `~/.local/bin` (#2) and a host-only command
+        // run inside the devshell (host fallback after the env's own `/usr/bin`, or, without
+        // host passthrough, the inherited `$HOME` PATH entry).
         if backend == "bwrap" {
             let fake_home = tmp.join("home");
             let user_bin = fake_home.join(".local/bin");
             fs::create_dir_all(&user_bin).unwrap();
+            let hello = user_bin.join("hello-graft");
+            fs::write(&hello, b"#!/bin/sh\necho HELLO-USER\n").unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&hello, fs::Permissions::from_mode(0o755)).unwrap();
+            }
             let path_out = Command::new(graft_bin())
                 .args(["develop"])
                 .arg(&composed_recipe)
                 .args(["--locked", "--backend", backend, "-c", "/bin/sh", "-c"])
-                .arg("echo \"PATH=$PATH\"")
+                .arg("echo \"PATH=$PATH\"; hello-graft; uname -s || echo NO-HOST")
                 .env("GRAFT_STORE", &store)
                 .env("GRAFT_OFFLINE", "1")
                 .env("HOME", &fake_home)
@@ -3544,20 +3552,32 @@ let default = shell {{
                 )
                 .output()
                 .unwrap();
-            let path_stdout = String::from_utf8_lossy(&path_out.stdout);
-            let path_line = path_stdout
+            let out = String::from_utf8_lossy(&path_out.stdout);
+            let err = String::from_utf8_lossy(&path_out.stderr);
+            let path_line = out
                 .lines()
                 .find_map(|l| l.strip_prefix("PATH="))
                 .unwrap_or_default();
             let entries: Vec<&str> = path_line.split(':').collect();
+            let usr_bin_pos = entries.iter().position(|e| *e == "/usr/bin");
+            let host_bin_pos = entries
+                .iter()
+                .position(|e| e.starts_with("/graft-host/") && e.contains("/host-bin/"));
             let user_pos = entries
                 .iter()
                 .position(|e| *e == user_bin.to_str().unwrap());
-            let usr_bin_pos = entries.iter().position(|e| *e == "/usr/bin");
+            let fallback_pos = host_bin_pos.or(user_pos);
             assert!(
-                matches!((user_pos, usr_bin_pos), (Some(u), Some(b)) if u > b),
-                "user PATH entry should follow /usr/bin: {path_line}"
+                matches!((fallback_pos, usr_bin_pos), (Some(f), Some(b)) if f > b),
+                "host fallback should follow /usr/bin: {path_line}"
             );
+            assert!(out.contains("HELLO-USER\n"), "{out}\n{err}");
+            if host_bin_pos.is_some() {
+                assert!(
+                    out.contains("Linux\n"),
+                    "host `uname` via fallback: {out}\n{err}"
+                );
+            }
         }
     }
 
