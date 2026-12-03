@@ -282,8 +282,16 @@ pub fn cmd_status(json: bool) -> Result<ExitCode, String> {
         .cloned()
         .collect();
 
+    let home = home_summary();
     if json {
         let out = serde_json::json!({
+            "home": {
+                "entries": home.entries,
+                "unknown": home.unknown,
+                "orphans": home.orphans,
+                "tracked": home.tracked,
+                "drifted": home.drifted,
+            },
             "world_file": ctx.path,
             "world": ctx.world,
             "installed": {
@@ -385,7 +393,54 @@ pub fn cmd_status(json: bool) -> Result<ExitCode, String> {
             println!("  {:<8} {}", kind, what);
         }
     }
+    println!();
+    let mut parts = vec![format!("{} entries", home.entries)];
+    if home.unknown > 0 {
+        parts.push(format!("{} unknown", home.unknown));
+    }
+    if home.orphans > 0 {
+        parts.push(format!("{} orphaned", home.orphans));
+    }
+    if home.tracked > 0 {
+        parts.push(if home.drifted > 0 {
+            format!(
+                "{} tracked dotfiles ({} drifted)",
+                home.tracked, home.drifted
+            )
+        } else {
+            format!("{} tracked dotfiles", home.tracked)
+        });
+    }
+    println!("Home files: {}  -> graft home status", parts.join(", "));
     Ok(ExitCode::SUCCESS)
+}
+
+struct HomeSummary {
+    entries: usize,
+    unknown: usize,
+    orphans: usize,
+    tracked: usize,
+    drifted: usize,
+}
+
+fn home_summary() -> HomeSummary {
+    use graft::world::dotfiles::Owner;
+    use graft::world::track;
+    let entries = super::home_files::scan(false)
+        .map(|(_, es)| es)
+        .unwrap_or_default();
+    let record = world::load(&world::world_path()).unwrap_or_default();
+    let tracked = track::tracked_paths(&record.dotfiles);
+    HomeSummary {
+        entries: entries.len(),
+        unknown: entries.iter().filter(|e| e.owner == Owner::Unknown).count(),
+        orphans: entries.iter().filter(|e| e.orphan).count(),
+        drifted: tracked
+            .iter()
+            .filter(|p| track::state(p) != track::State::Linked)
+            .count(),
+        tracked: tracked.len(),
+    }
 }
 
 // ---------------------------------------------------------------- add
