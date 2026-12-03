@@ -228,6 +228,9 @@ pub fn cmd_home(action: HomeAction) -> Result<ExitCode, String> {
     let store = Store::open(Store::default_root())?;
     let hm = HomeManager::open(&store)?;
     match action {
+        HomeAction::Status { all, json, no_size } => {
+            return super::home_files::cmd_home_status(all, json, !no_size);
+        }
         HomeAction::Switch {
             file,
             target,

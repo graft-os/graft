@@ -225,6 +225,7 @@ cargo run -- add node@24 npm:pnpm        # nodejs.org build + isolated global np
 npm install -g typescript                # the graft-managed npm records this as `graft add npm:typescript`
 cargo run -- remove claude               # run its uninstaller or delete the paths it owns
 cargo run -- apply --dry-run             # what a new machine would install from the record
+cargo run -- home status                 # who owns every dotfile in ~, ~/.config, ~/.local, ~/.cache (docs/home-files.md)
 
 # 9b. Other ecosystems: Nix binary cache, CachyOS, Ubuntu, extra repos, PKGBUILDs
 cargo run -- run nix#jq -- --version            # cache.nixos.org, no Nix required

@@ -28,7 +28,13 @@ pub const PRESETS: &[Preset] = &[
         installer: "curl -fsSL https://claude.ai/install.sh | bash",
         uninstall: "",
         owns: &["~/.local/bin/claude", "~/.local/share/claude"],
-        data: &["~/.claude", "~/.claude.json"],
+        data: &[
+            "~/.claude",
+            "~/.claude.json",
+            "~/.cache/claude",
+            "~/.cache/claude-cli-nodejs",
+            "~/.local/state/claude",
+        ],
     },
     Preset {
         name: "codex",
@@ -46,7 +52,11 @@ pub const PRESETS: &[Preset] = &[
         installer: "",
         uninstall: "",
         owns: &["~/.local/bin/agy"],
-        data: &["~/.gemini/antigravity-cli"],
+        data: &[
+            "~/.gemini/antigravity-cli",
+            "~/.config/antigravity",
+            "~/.cache/antigravity",
+        ],
     },
 ];
 

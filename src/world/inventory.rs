@@ -97,7 +97,7 @@ impl Inventory {
 
 // ---------------------------------------------------------------- apt
 
-fn dpkg_installed() -> BTreeSet<String> {
+pub fn dpkg_installed() -> BTreeSet<String> {
     let Ok(out) = Command::new("dpkg-query")
         .args(["-W", "-f", "${Package}\t${db:Status-Abbrev}\n"])
         .output()
@@ -126,6 +126,11 @@ fn apt_manual() -> BTreeSet<String> {
 
 /// Packages explicitly requested through apt (oldest log first), minus those removed later.
 fn apt_history_requested() -> BTreeSet<String> {
+    parse_apt_history(&apt_history_text())
+}
+
+/// All of apt's history logs concatenated, oldest first.
+pub fn apt_history_text() -> String {
     let dir = Path::new("/var/log/apt");
     let mut logs: Vec<(u32, PathBuf)> = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
@@ -150,7 +155,35 @@ fn apt_history_requested() -> BTreeSet<String> {
             text.push('\n');
         }
     }
-    parse_apt_history(&text)
+    text
+}
+
+/// When each user-requested package was first installed, as `(package, "YYYY-MM-DD  HH:MM:SS")`
+/// in the host's local time (apt's `Start-Date`), skipping the Debian installer's blocks.
+pub fn parse_apt_install_dates(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for block in text.split("\n\n") {
+        let mut date = None;
+        let mut from_installer = false;
+        let mut installs = Vec::new();
+        for line in block.lines() {
+            if let Some(d) = line.strip_prefix("Start-Date:") {
+                date = Some(d.trim().to_string());
+            } else if let Some(cmd) = line.strip_prefix("Commandline:") {
+                from_installer = cmd.contains("APT::Status-Fd");
+            } else if let Some(list) = line.strip_prefix("Install:") {
+                installs.extend(parse_pkg_list(list));
+            }
+        }
+        if let (Some(d), false) = (date, from_installer) {
+            for (name, automatic) in installs {
+                if !automatic {
+                    out.entry(name).or_insert_with(|| d.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 fn read_maybe_gz(path: &Path) -> Option<String> {

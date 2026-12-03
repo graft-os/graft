@@ -1,4 +1,5 @@
 pub mod exec;
+pub mod home_files;
 pub mod install;
 pub mod lang_tools;
 pub mod resolve;

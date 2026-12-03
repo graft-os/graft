@@ -564,6 +564,18 @@ pub enum ProfileAction {
 
 #[derive(Subcommand)]
 pub enum HomeAction {
+    /// Show who owns each dotfile and XDG directory in `$HOME` (known, orphaned, unknown, caches)
+    Status {
+        /// List every entry of every owner instead of the first few
+        #[arg(long)]
+        all: bool,
+        /// Emit every entry as machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Skip measuring disk usage (faster)
+        #[arg(long)]
+        no_size: bool,
+    },
     /// Build and atomically switch to a declarative `home { ... }` generation
     Switch {
         file: PathBuf,

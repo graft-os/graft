@@ -7,6 +7,8 @@
 //! plain graft (`let world = { ... }`), so it can be read, edited by hand, kept in git, and
 //! replayed on another machine with `graft apply`.
 
+pub mod catalog;
+pub mod dotfiles;
 pub mod inventory;
 pub mod node;
 pub mod presets;
@@ -36,6 +38,11 @@ pub struct WorldRecord {
     /// how to install them and which paths they own, and leaves their updates to them.
     #[serde(default)]
     pub vendor: BTreeMap<String, VendorEntry>,
+    /// Owners of files in `$HOME` that graft cannot work out by itself (`graft home claim`):
+    /// path (`~/` allowed) -> owner label. A label naming a tool (`claude`) or `apt:<pkg>` makes
+    /// the file an orphan once that is uninstalled; any other label (`keep`, `me`) never does.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +205,13 @@ impl WorldRecord {
                 render_list(&mut out, "owns", &v.owns, 3);
                 render_list(&mut out, "data", &v.data, 3);
                 out.push_str("    },\n");
+            }
+            out.push_str("  },\n");
+        }
+        if !self.files.is_empty() {
+            out.push_str("  files = {\n");
+            for (path, owner) in &self.files {
+                out.push_str(&format!("    {} = {},\n", quote(path), quote(owner)));
             }
             out.push_str("  },\n");
         }
@@ -389,6 +403,12 @@ mod tests {
             cargo: vec![],
             apt: vec!["gh".into(), "curl".into()],
             vendor: BTreeMap::new(),
+            files: [
+                ("~/.xinputrc".to_string(), "keep".to_string()),
+                ("~/.config/some dir".to_string(), "apt:foo".to_string()),
+            ]
+            .into_iter()
+            .collect(),
         };
         w.vendor.insert(
             "claude".into(),
