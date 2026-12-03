@@ -88,6 +88,81 @@ impl Ctx {
     }
 }
 
+/// `graft install` origins in the active profile: origin -> profile entry name.
+fn profile_origins(profile: &ProfileManager) -> BTreeMap<String, String> {
+    profile
+        .load_current_manifest()
+        .installed
+        .values()
+        .filter_map(|e| e.origin.clone().map(|o| (o, e.name.clone())))
+        .collect()
+}
+
+fn install_origin(ctx: &Ctx, origin: &str) -> Result<(), String> {
+    let store = Store::open(Store::default_root())?;
+    super::install::install_installable(
+        Some(origin),
+        None,
+        false,
+        false,
+        false,
+        &store,
+        &ctx.profile,
+    )
+}
+
+/// After `graft install`: records the origins it added or changed (and drops replaced ones).
+pub fn record_profile_install(before: &graft::profile::ProfileManifest) {
+    let res = (|| -> Result<(), String> {
+        let mut ctx = Ctx::open(true)?;
+        let after = ctx.profile.load_current_manifest();
+        let mut changed = false;
+        for (name, entry) in &after.installed {
+            let Some(ref origin) = entry.origin else {
+                continue;
+            };
+            let old = before.installed.get(name).and_then(|e| e.origin.clone());
+            if old.as_deref() == Some(origin.as_str()) && ctx.world.install.contains(origin) {
+                continue;
+            }
+            if let Some(old) = old.filter(|o| o != origin) {
+                changed |= ctx.world.remove(&Spec::Install(old));
+            }
+            changed |= ctx.world.insert(&Spec::Install(origin.clone()));
+        }
+        if changed {
+            world::save(&ctx.path, &ctx.world)?;
+            println!("  recorded in {}", contract_home(&ctx.path));
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        eprintln!("warning: could not update the world record: {}", e);
+    }
+}
+
+/// After `graft remove <profile package>`: drops its origin from the record.
+pub fn forget_profile_origin(origin: Option<&str>) {
+    let Some(origin) = origin else {
+        return;
+    };
+    let res = (|| -> Result<(), String> {
+        let mut ctx = Ctx::open(true)?;
+        if ctx.world.remove(&Spec::Install(origin.to_string())) {
+            world::save(&ctx.path, &ctx.world)?;
+            println!(
+                "  removed install:{} from {}",
+                origin,
+                contract_home(&ctx.path)
+            );
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        eprintln!("warning: could not update the world record: {}", e);
+    }
+}
+
 // ---------------------------------------------------------------- helpers
 
 fn is_root() -> bool {
@@ -207,6 +282,22 @@ fn build_report(ctx: &Ctx, inv: &Inventory) -> Report {
         }
     }
 
+    let origins = profile_origins(&ctx.profile);
+    for origin in origins.keys() {
+        if !w.install.contains(origin) {
+            untracked.push((
+                "install".into(),
+                origin.clone(),
+                format!("graft adopt install:{}", origin),
+            ));
+        }
+    }
+    for origin in &w.install {
+        if !origins.contains_key(origin) {
+            missing.push(("install".into(), origin.clone()));
+        }
+    }
+
     for p in &inv.host_npm_global {
         untracked.push((
             "npm -g".into(),
@@ -277,9 +368,9 @@ pub fn cmd_status(json: bool) -> Result<ExitCode, String> {
         .profile
         .load_current_manifest()
         .installed
-        .keys()
-        .filter(|k| *k != "node" && !k.starts_with("npm:"))
-        .cloned()
+        .values()
+        .filter(|e| e.name != "node" && !e.name.starts_with("npm:") && e.origin.is_none())
+        .map(|e| e.name.clone())
         .collect();
 
     let home = home_summary();
@@ -360,10 +451,16 @@ pub fn cmd_status(json: bool) -> Result<ExitCode, String> {
             .collect::<Vec<_>>()
             .join(", "),
     );
+    if !w.install.is_empty() {
+        row("install", w.install.join(", "));
+    }
     if !profile_extra.is_empty() {
         row(
             "profile",
-            format!("{} (graft install)", profile_extra.join(", ")),
+            format!(
+                "{} (installed without a recorded origin; `graft apply` cannot repeat it)",
+                profile_extra.join(", ")
+            ),
         );
     }
 
@@ -484,6 +581,10 @@ pub fn cmd_add(raw: &[String]) -> Result<ExitCode, String> {
                 ctx.record(spec)?;
             }
             Spec::Npm(s) => add_npm(&mut ctx, s)?,
+            Spec::Install(o) => {
+                install_origin(&ctx, o)?;
+                ctx.record(spec)?;
+            }
             Spec::Cargo(s) => {
                 run(
                     Command::new("cargo").arg("install").arg(s),
@@ -655,6 +756,7 @@ pub fn cmd_adopt(raw: &[String], all: bool, opts: AdoptOpts) -> Result<ExitCode,
             match kind.as_str() {
                 "apt" => specs.push(Spec::Apt(item.clone())),
                 "cargo" => specs.push(Spec::Cargo(item.clone())),
+                "install" => specs.push(Spec::Install(item.clone())),
                 "tool" => specs.push(Spec::Vendor(
                     item.split(' ').next().unwrap_or(item).to_string(),
                 )),
@@ -687,6 +789,16 @@ pub fn cmd_adopt(raw: &[String], all: bool, opts: AdoptOpts) -> Result<ExitCode,
                     return Err(format!("apt package '{}' is not installed (use `graft add apt:{}`)", p, p));
                 }
                 println!("ADOPTED apt:{}", p);
+                ctx.record(spec)?;
+            }
+            Spec::Install(o) => {
+                if !profile_origins(&ctx.profile).contains_key(o) {
+                    return Err(format!(
+                        "nothing in the graft profile was installed from '{}' (see `graft profile list`)",
+                        o
+                    ));
+                }
+                println!("ADOPTED install:{}", o);
                 ctx.record(spec)?;
             }
             Spec::Cargo(c) => {
@@ -758,6 +870,20 @@ pub fn cmd_remove(raw: &str, yes: bool, purge: bool) -> Result<ExitCode, String>
     let spec = Spec::parse(raw)?;
     let mut ctx = Ctx::open(true)?;
     match &spec {
+        Spec::Install(o) => {
+            let origins = profile_origins(&ctx.profile);
+            match origins.get(o) {
+                Some(name) => {
+                    let (gen, bins) = ctx.profile.remove_package(name)?;
+                    println!(
+                        "REMOVED '{}' -> profile generation #{} (removed bins: {:?})",
+                        name, gen, bins
+                    );
+                }
+                None if ctx.world.contains(&spec) => {}
+                None => return Err(format!("nothing was installed from '{}'", o)),
+            }
+        }
         Spec::Node(_) => {
             node::remove_node(&ctx.dirs, &ctx.profile, &mut ctx.state);
             println!(
@@ -1011,6 +1137,13 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
         .filter(|p| !inv.apt_installed.contains(*p))
         .cloned()
         .collect();
+    let origins = profile_origins(&ctx.profile);
+    let install_todo: Vec<String> = w
+        .install
+        .iter()
+        .filter(|o| !origins.contains_key(*o))
+        .cloned()
+        .collect();
     let cargo_todo: Vec<String> = w
         .cargo
         .iter()
@@ -1047,6 +1180,11 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
         plan.push(format!("install  apt: {}", apt_todo.join(" ")));
     }
     plan.extend(cargo_todo.iter().map(|s| format!("install  cargo:{}", s)));
+    plan.extend(
+        install_todo
+            .iter()
+            .map(|o| format!("install  {} (graft install)", o)),
+    );
     for (n, v) in &vendor_todo {
         if v.installer.is_empty() {
             plan.push(format!(
@@ -1145,6 +1283,9 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
     }
     if !apt_todo.is_empty() {
         apt("install", &apt_todo)?;
+    }
+    for o in &install_todo {
+        install_origin(&ctx, o)?;
     }
     for c in &cargo_todo {
         run(

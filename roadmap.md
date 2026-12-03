@@ -108,8 +108,6 @@ under `/lib` or `/usr/lib` and maps musl Void hosts to `void:musl:<arch>`.
 - Node.js releases and npm prefixes live under `~/.graft/world`, outside the CAS, and `graft gc`
   does not know them (unused Node.js releases are pruned by the world commands instead).
 - Rolling back a profile generation can bring back shims whose npm prefix was deleted.
-- `graft install` packages are not in the world record, so `graft apply` does not replay them;
-  recording their `origin` would make one file describe the whole machine.
 - `graft adopt` knows four tools (`rustup`, `claude`, `codex`, `agy`); `codex` and `agy` have no
   recorded installer yet.
 - npm options given to `npm install -g` (`--registry`, ...) apply to that install but are not

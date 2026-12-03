@@ -51,7 +51,9 @@ let world = {
 }
 ```
 
-Set `GRAFT_WORLD` to use another path (for example a dotfiles repository).
+Set `GRAFT_WORLD` to use another path (for example a dotfiles repository). With `GRAFT_STORE` set
+to a separate store and no `GRAFT_WORLD`, the record is `<store>/world.graft`: it belongs to that
+store's profile, and a test or sandbox store never touches your own record.
 
 ## What each kind of entry means
 
@@ -61,6 +63,7 @@ Set `GRAFT_WORLD` to use another path (for example a dotfiles repository).
 | `npm` | graft | Each tool gets its own prefix under `~/.graft/world/npm/<name>` and stays pinned to the Node.js release it was installed with, so changing the default Node.js never breaks it. Its executables are linked into the profile. |
 | `cargo` | `cargo install` | graft runs `cargo install` / `cargo uninstall` and records the crate. |
 | `apt` | apt | graft runs `sudo apt install` / `apt remove` and records the package. |
+| `install` | `graft install` | Every `graft install debian#jq` (or `file.graft#target`) records its origin; `graft remove` drops it, and `graft apply` installs what is missing. Origins pointing at a local `.graft` file only replay where that file exists. |
 | `vendor` | the tool's own installer | For tools that install and update themselves (rustup, Claude Code, Codex, ...). graft records how to install them and which paths they own, leaves updates to them, and can remove them cleanly. |
 
 ### Tools that update themselves

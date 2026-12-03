@@ -195,7 +195,13 @@ pub fn cmd_profile(action: ProfileAction) -> Result<ExitCode, String> {
             run_upgrade(name.as_deref(), &store, &profile)?;
         }
         ProfileAction::Remove { name } => {
+            let origin = profile
+                .load_current_manifest()
+                .installed
+                .get(&name)
+                .and_then(|e| e.origin.clone());
             let (gen, bins) = profile.remove_package(&name)?;
+            super::world::forget_profile_origin(origin.as_deref());
             println!(
                 "REMOVED '{}' -> profile generation #{} (removed bins: {:?})",
                 name, gen, bins

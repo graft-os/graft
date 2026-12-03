@@ -969,6 +969,9 @@ fn cli_mock_http_e2e_lock_verify_offline_install_and_gc() {
         String::from_utf8_lossy(&inst_out.stdout),
         String::from_utf8_lossy(&inst_out.stderr)
     );
+    // The install is recorded in the world file of this store, not in the user's own.
+    let world = fs::read_to_string(store.join("world.graft")).expect("world.graft in the store");
+    assert!(world.contains("graft.graft"), "{}", world);
 
     // 6. `graft profile list --json` records the installed package and `graft gc` preserves it
     let plist = Command::new(graft_bin())

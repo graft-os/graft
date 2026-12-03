@@ -168,6 +168,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         } => {
             let store = Store::open(Store::default_root())?;
             let profile = ProfileManager::open(&store)?;
+            let before = profile.load_current_manifest();
             install::install_installable(
                 installable.as_deref(),
                 target.as_deref(),
@@ -177,6 +178,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 &store,
                 &profile,
             )?;
+            world::record_profile_install(&before);
             Ok(ExitCode::SUCCESS)
         }
         Commands::Upgrade { name } => {
@@ -191,7 +193,13 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Commands::Remove { name, .. } => {
             let store = Store::open(Store::default_root())?;
             let profile = ProfileManager::open(&store)?;
+            let origin = profile
+                .load_current_manifest()
+                .installed
+                .get(&name)
+                .and_then(|e| e.origin.clone());
             let (gen, bins) = profile.remove_package(&name)?;
+            world::forget_profile_origin(origin.as_deref());
             println!(
                 "REMOVED '{}' -> profile generation #{} (removed bins: {:?})",
                 name, gen, bins

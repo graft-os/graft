@@ -36,6 +36,10 @@ pub struct WorldRecord {
     /// Debian packages installed with apt.
     #[serde(default)]
     pub apt: Vec<String>,
+    /// Packages and builds installed with `graft install`, by origin (`debian:trixie:x86_64#jq`,
+    /// `/path/app.graft#default`), so `graft apply` can install them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub install: Vec<String>,
     /// Tools with their own installer and self-updater (rustup, claude, codex, ...): graft records
     /// how to install them and which paths they own, and leaves their updates to them.
     #[serde(default)]
@@ -74,6 +78,8 @@ pub enum Spec {
     Npm(String),
     Cargo(String),
     Apt(String),
+    /// A `graft install` origin.
+    Install(String),
     Vendor(String),
 }
 
@@ -104,6 +110,7 @@ impl Spec {
                 "npm" => Ok(Spec::Npm(rest.into())),
                 "cargo" => Ok(Spec::Cargo(rest.into())),
                 "apt" | "debian" => Ok(Spec::Apt(rest.into())),
+                "install" => Ok(Spec::Install(rest.into())),
                 other => Err(format!(
                     "unknown kind `{}:` in '{}' (expected npm:, cargo:, apt:, node@<ver>, or a tool name)",
                     other, raw
@@ -125,6 +132,7 @@ impl Spec {
             Spec::Npm(p) => format!("npm:{}", p),
             Spec::Cargo(c) => format!("cargo:{}", c),
             Spec::Apt(p) => format!("apt:{}", p),
+            Spec::Install(o) => format!("install:{}", o),
             Spec::Vendor(n) => n.clone(),
         }
     }
@@ -153,6 +161,7 @@ impl WorldRecord {
             Spec::Npm(s) => upsert(&mut self.npm, s, npm_name),
             Spec::Cargo(s) => upsert(&mut self.cargo, s, cargo_name),
             Spec::Apt(s) => upsert(&mut self.apt, s, |x| x),
+            Spec::Install(o) => upsert(&mut self.install, o, |x| x),
             Spec::Vendor(n) => {
                 self.vendor.entry(n.clone()).or_default();
             }
@@ -167,6 +176,7 @@ impl WorldRecord {
             Spec::Npm(s) => remove_by(&mut self.npm, npm_name(s), npm_name),
             Spec::Cargo(s) => remove_by(&mut self.cargo, cargo_name(s), cargo_name),
             Spec::Apt(s) => remove_by(&mut self.apt, s, |x| x),
+            Spec::Install(o) => remove_by(&mut self.install, o, |x| x),
             Spec::Vendor(n) => self.vendor.remove(n).is_some(),
         }
     }
@@ -177,6 +187,7 @@ impl WorldRecord {
             Spec::Npm(s) => self.npm.iter().any(|e| npm_name(e) == npm_name(s)),
             Spec::Cargo(s) => self.cargo.iter().any(|e| cargo_name(e) == cargo_name(s)),
             Spec::Apt(s) => self.apt.iter().any(|e| e == s),
+            Spec::Install(o) => self.install.contains(o),
             Spec::Vendor(n) => self.vendor.contains_key(n),
         }
     }
@@ -200,6 +211,9 @@ impl WorldRecord {
         render_list(&mut out, "npm", &self.npm, 1);
         render_list(&mut out, "cargo", &self.cargo, 1);
         render_list(&mut out, "apt", &self.apt, 1);
+        if !self.install.is_empty() {
+            render_list(&mut out, "install", &self.install, 1);
+        }
         if self.vendor.is_empty() {
             out.push_str("  vendor = {},\n");
         } else {
@@ -327,11 +341,16 @@ pub fn contract_home(p: &Path) -> String {
     }
 }
 
-/// Location of the world file: `$GRAFT_WORLD`, else `$XDG_CONFIG_HOME/graft/world.graft`,
+/// Location of the world file: `$GRAFT_WORLD`; else `<store>/world.graft` when `$GRAFT_STORE`
+/// names a separate store (its profile is what the record's `install` entries describe, and tests
+/// and sandboxes must not touch the user's record); else `$XDG_CONFIG_HOME/graft/world.graft`,
 /// else `~/.config/graft/world.graft`.
 pub fn world_path() -> PathBuf {
     if let Some(p) = std::env::var_os("GRAFT_WORLD").filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
+    }
+    if let Some(store) = std::env::var_os("GRAFT_STORE").filter(|p| !p.is_empty()) {
+        return PathBuf::from(store).join("world.graft");
     }
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|p| !p.is_empty())
@@ -373,6 +392,10 @@ mod tests {
         );
         assert_eq!(Spec::parse("apt:htop").unwrap(), Spec::Apt("htop".into()));
         assert_eq!(
+            Spec::parse("install:debian:trixie:x86_64#jq").unwrap(),
+            Spec::Install("debian:trixie:x86_64#jq".into())
+        );
+        assert_eq!(
             Spec::parse("claude").unwrap(),
             Spec::Vendor("claude".into())
         );
@@ -411,6 +434,7 @@ mod tests {
             npm: vec!["@biomejs/biome".into(), "pnpm@9".into()],
             cargo: vec![],
             apt: vec!["gh".into(), "curl".into()],
+            install: vec!["debian:trixie:x86_64#jq".into()],
             vendor: BTreeMap::new(),
             dotfiles: vec!["~/.config/nvim".into(), "~/.gitconfig".into()],
             files: [
