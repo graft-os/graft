@@ -318,6 +318,16 @@ impl ProfileManager {
         }
     }
 
+    /// `source_hash` of `pkg_name` in the active generation, if installed.
+    pub fn installed_source_hash(&self, pkg_name: &str) -> Option<String> {
+        let gen = self.current_generation()?;
+        let manifest = self.load_manifest(gen).ok()?;
+        manifest
+            .installed
+            .get(pkg_name)
+            .map(|e| e.source_hash.clone())
+    }
+
     /// Install a single executable binary directly into the CAS store and link it into the active profile.
     /// Used by `graft self-install` so `graft` can install itself!
     pub fn install_single_binary(

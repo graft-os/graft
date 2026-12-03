@@ -14,24 +14,59 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+/// `graft self-install`: put a `graft` binary into the CAS and the active profile.
+///
+/// The binary installed is:
+/// - with `--release`, or when run from an already-installed copy inside a graft source checkout:
+///   a fresh `cargo build --release` of that checkout (so a stale installed `graft` never just
+///   reinstalls itself);
+/// - otherwise the running executable (e.g. `cargo run -- self-install`).
+///
+/// When the result is byte-identical to the installed `graft`, no new generation is created.
 pub fn cmd_self_install(release: bool) -> Result<ExitCode, String> {
     let store = Store::open(Store::default_root())?;
     let profile = ProfileManager::open(&store)?;
 
-    let binary_path = if release {
-        eprintln!("==> Building optimized release binary (`cargo build --release`)...");
-        let st = Command::new("cargo")
-            .args(["build", "--release"])
-            .status()
-            .map_err(|e| format!("failed running cargo build --release: {}", e))?;
-        if !st.success() {
-            return Err("cargo build --release failed".to_string());
-        }
-        PathBuf::from("target/release/graft")
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("failed locating current graft binary: {}", e))?;
+    let running_installed = is_under(&current_exe, &store.root);
+    let checkout = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| find_graft_checkout(&cwd));
+
+    let build_from_source = release || (running_installed && checkout.is_some());
+    let binary_path = if build_from_source {
+        let dir = checkout.ok_or_else(|| {
+            "`--release` builds graft from source: run it inside a graft source checkout"
+                .to_string()
+        })?;
+        eprintln!(
+            "==> Building graft from {} (`cargo build --release`)...",
+            dir.display()
+        );
+        cargo_build_release_graft(&dir)?
     } else {
-        std::env::current_exe()
-            .map_err(|e| format!("failed locating current graft binary: {}", e))?
+        current_exe
     };
+
+    let bytes = fs::read(&binary_path)
+        .map_err(|e| format!("failed reading binary {}: {}", binary_path.display(), e))?;
+    let new_hash = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(&bytes))
+    };
+    if profile.installed_source_hash("graft").as_deref() == Some(new_hash.as_str()) {
+        println!(
+            "graft is already installed and up to date [sha256:{}]",
+            &new_hash[..16]
+        );
+        if running_installed && !build_from_source {
+            println!(
+                "  This is the installed copy itself. To install newer source, run `graft self-install` inside a graft checkout (or `cargo run --release -- self-install` there)."
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
 
     let (gen, hash, installed_link) =
         profile.install_single_binary(&store, "graft", &binary_path)?;
@@ -46,6 +81,72 @@ pub fn cmd_self_install(release: bool) -> Result<ExitCode, String> {
         profile.active_bin_dir().display()
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// Whether `path` lies under `root`, comparing canonical paths when they resolve.
+fn is_under(path: &Path, root: &Path) -> bool {
+    let p = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let r = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    p.starts_with(&r)
+}
+
+/// The nearest ancestor of `start` (itself included) that is the graft source tree: a
+/// `Cargo.toml` declaring the `graft` package next to `src/main.rs`.
+pub fn find_graft_checkout(start: &Path) -> Option<PathBuf> {
+    start.ancestors().find_map(|dir| {
+        let manifest = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+        let is_graft = manifest_package_name(&manifest).as_deref() == Some("graft");
+        (is_graft && dir.join("src/main.rs").is_file()).then(|| dir.to_path_buf())
+    })
+}
+
+/// `name` of the `[package]` table in a `Cargo.toml`.
+fn manifest_package_name(manifest: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name") {
+            let value = rest.trim_start().strip_prefix('=')?.trim();
+            return Some(value.trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+/// Builds the `graft` binary of the checkout at `dir` in release mode and returns its path, as
+/// cargo reports it (so `CARGO_TARGET_DIR` and build config are honored).
+fn cargo_build_release_graft(dir: &Path) -> Result<PathBuf, String> {
+    let out = Command::new("cargo")
+        .args(["build", "--release", "--bin", "graft"])
+        .arg("--manifest-path")
+        .arg(dir.join("Cargo.toml"))
+        .arg("--message-format=json-render-diagnostics")
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|e| format!("failed running cargo build --release: {}", e))?;
+    if !out.status.success() {
+        return Err("cargo build --release failed".to_string());
+    }
+    graft_executable_from_cargo_messages(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| "cargo build --release did not report a `graft` executable".to_string())
+}
+
+/// The `graft` executable path from `cargo build --message-format=json` output.
+fn graft_executable_from_cargo_messages(stdout: &str) -> Option<PathBuf> {
+    stdout
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "graft")
+        .filter_map(|m| m["executable"].as_str().map(PathBuf::from))
+        .next()
 }
 
 pub fn cmd_profile(action: ProfileAction) -> Result<ExitCode, String> {
@@ -838,4 +939,48 @@ pub fn install_installable(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod self_install_tests {
+    use super::*;
+
+    #[test]
+    fn manifest_package_name_reads_package_table_only() {
+        let m =
+            "[workspace]\nmembers = [\".\"]\n\n[package]\nname = \"graft\"\nversion = \"0.2.0\"\n";
+        assert_eq!(manifest_package_name(m).as_deref(), Some("graft"));
+        let dep = "[dependencies]\nname = \"graft\"\n[package]\nname = \"other\"\n";
+        assert_eq!(manifest_package_name(dep).as_deref(), Some("other"));
+        assert_eq!(manifest_package_name("[workspace]\n"), None);
+    }
+
+    #[test]
+    fn find_graft_checkout_walks_up_from_subdirectories() {
+        let base = std::env::temp_dir().join(format!("graft-checkout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src/commands")).unwrap();
+        fs::write(base.join("Cargo.toml"), "[package]\nname = \"graft\"\n").unwrap();
+        fs::write(base.join("src/main.rs"), "fn main() {}").unwrap();
+        assert_eq!(
+            find_graft_checkout(&base.join("src/commands")),
+            Some(base.clone())
+        );
+        fs::write(base.join("Cargo.toml"), "[package]\nname = \"other\"\n").unwrap();
+        assert_eq!(find_graft_checkout(&base.join("src/commands")), None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn graft_executable_is_taken_from_cargo_json_messages() {
+        let msgs = r#"{"reason":"compiler-artifact","target":{"name":"graft"},"executable":null}
+{"reason":"compiler-artifact","target":{"name":"graft-exec"},"executable":"/t/release/graft-exec"}
+{"reason":"compiler-artifact","target":{"name":"graft"},"executable":"/custom/target/release/graft"}
+{"reason":"build-finished","success":true}"#;
+        assert_eq!(
+            graft_executable_from_cargo_messages(msgs),
+            Some(PathBuf::from("/custom/target/release/graft"))
+        );
+        assert_eq!(graft_executable_from_cargo_messages(""), None);
+    }
 }
