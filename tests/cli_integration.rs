@@ -3425,9 +3425,123 @@ let default = shell {{
                 "{backend} ({dev_cmd}): {dev_stdout}"
             );
         }
+
+        // Non-pure unshare devshells map namespace root back to the caller's uid (#4), with an
+        // `/etc/passwd` entry, so tools like Bundler do not see root. Only sh builtins here.
+        if backend == "unshare" {
+            let host_uid = host_uid();
+            let id_out = Command::new(graft_bin())
+                .args(["develop"])
+                .arg(&composed_recipe)
+                .args(["--locked", "--backend", backend, "-c", "/bin/sh", "-c"])
+                .arg(
+                    "while read -r k v rest; do [ \"$k\" = Uid: ] && echo \"UID:$v\"; done < /proc/self/status; \
+                     while read -r l; do echo \"PW:$l\"; done < /etc/passwd",
+                )
+                .env("GRAFT_STORE", &store)
+                .env("GRAFT_OFFLINE", "1")
+                .env("USER", "graftuser")
+                .output()
+                .unwrap();
+            let id_stdout = String::from_utf8_lossy(&id_out.stdout);
+            assert!(
+                id_out.status.success(),
+                "unshare identity probe failed:\n{id_stdout}\n{}",
+                String::from_utf8_lossy(&id_out.stderr)
+            );
+            if host_uid != 0 && unshare_supports_map_user() {
+                assert!(
+                    id_stdout.contains(&format!("UID:{host_uid}\n")),
+                    "expected caller uid {host_uid}: {id_stdout}"
+                );
+                assert!(
+                    id_stdout.contains(&format!("PW:graftuser:x:{host_uid}:")),
+                    "expected synthesized passwd entry: {id_stdout}"
+                );
+            } else {
+                assert!(id_stdout.contains("UID:0\n"), "{id_stdout}");
+            }
+        }
+
+        // Ergonomic bwrap keeps user dirs exported on the caller's PATH, after the FHS ones (#2).
+        if backend == "bwrap" {
+            let fake_home = tmp.join("home");
+            let user_bin = fake_home.join(".local/bin");
+            fs::create_dir_all(&user_bin).unwrap();
+            let path_out = Command::new(graft_bin())
+                .args(["develop"])
+                .arg(&composed_recipe)
+                .args(["--locked", "--backend", backend, "-c", "/bin/sh", "-c"])
+                .arg("echo \"PATH=$PATH\"")
+                .env("GRAFT_STORE", &store)
+                .env("GRAFT_OFFLINE", "1")
+                .env("HOME", &fake_home)
+                .env(
+                    "PATH",
+                    format!("{}:{}", user_bin.display(), std::env::var("PATH").unwrap()),
+                )
+                .output()
+                .unwrap();
+            let path_stdout = String::from_utf8_lossy(&path_out.stdout);
+            let path_line = path_stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("PATH="))
+                .unwrap_or_default();
+            let entries: Vec<&str> = path_line.split(':').collect();
+            let user_pos = entries
+                .iter()
+                .position(|e| *e == user_bin.to_str().unwrap());
+            let usr_bin_pos = entries.iter().position(|e| *e == "/usr/bin");
+            assert!(
+                matches!((user_pos, usr_bin_pos), (Some(u), Some(b)) if u > b),
+                "user PATH entry should follow /usr/bin: {path_line}"
+            );
+        }
     }
 
+    // `--host` keeps the caller's shell and host programs (absent from the FHS env) next to the
+    // env's scripts and vars (#5).
+    let host_out = Command::new(graft_bin())
+        .args(["develop", "--host"])
+        .arg(&composed_recipe)
+        .args(["--locked", "-c", "sh", "-c"])
+        .arg("uname -s && clang-version && echo \"DEV:$GRAFT_DEV_SHELL\"")
+        .env("GRAFT_STORE", &store)
+        .env("GRAFT_OFFLINE", "1")
+        .output()
+        .unwrap();
+    let host_stdout = String::from_utf8_lossy(&host_out.stdout);
+    assert!(
+        host_out.status.success(),
+        "graft develop --host failed:\n{host_stdout}\n{}",
+        String::from_utf8_lossy(&host_out.stderr)
+    );
+    assert!(host_stdout.starts_with("Linux\n"), "{host_stdout}");
+    assert!(host_stdout.contains("FAKE-LLVM-SO-23.1"), "{host_stdout}");
+    assert!(host_stdout.contains("DEV:default"), "{host_stdout}");
+
+    let conflict = Command::new(graft_bin())
+        .args(["develop", "--host", "--pure"])
+        .arg(&composed_recipe)
+        .args(["--locked", "-c", "true"])
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+
     let _ = fs::remove_dir_all(&tmp);
+}
+
+fn host_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").unwrap().uid()
+}
+
+fn unshare_supports_map_user() -> bool {
+    which("unshare")
+        .and_then(|u| Command::new(u).arg("--help").output().ok())
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("--map-user"))
+        .unwrap_or(false)
 }
 
 /// A fresh scratch directory for signing fixtures.

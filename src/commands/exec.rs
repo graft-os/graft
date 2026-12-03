@@ -109,11 +109,15 @@ pub fn run_develop(
     locked: bool,
     refresh: bool,
     pure: bool,
+    host: bool,
     quiet: bool,
     preferred_shell: Option<&str>,
     cli_env: &[(String, String)],
     command: &[String],
 ) -> Result<ExitCode, String> {
+    if host && pure {
+        return Err("`--host` and `--pure` are mutually exclusive".to_string());
+    }
     let parsed = parse_installable(installable, target)?;
     let store = Store::open(Store::default_root())?;
     let force_backend = parse_backend(backend)?;
@@ -123,6 +127,48 @@ pub fn run_develop(
         InstallableRef::Registry { domain, packages } => {
             if locked {
                 return Err("`--locked` requires a local .graft file with a graft.lock".to_string());
+            }
+            if host {
+                let env_spec = EnvSpec {
+                    domain: domain.clone(),
+                    packages: packages
+                        .iter()
+                        .map(|name| PkgRef {
+                            domain: domain.clone(),
+                            name: name.clone(),
+                            version_req: None,
+                            archive: None,
+                        })
+                        .collect(),
+                };
+                let locked_env = resolve_and_fetch_env(&env_spec, &store, refresh)?;
+                let env_domain = locked_env.domain.clone();
+                let mut lf = Lockfile::new();
+                lf.environments.insert("primary".to_string(), locked_env);
+                let label = format!("{}#{}", domain.provider, packages.join(","));
+                let val = Value::Env(env_spec);
+                let host_env = prepare_host_dev_env(
+                    &label,
+                    &val,
+                    &lf,
+                    None,
+                    &store,
+                    false,
+                    cli_env,
+                    force_backend,
+                )?;
+                if command.is_empty() && !quiet {
+                    print_develop_banner(
+                        &label,
+                        false,
+                        DevelopView::HostOverlay,
+                        Some(&env_domain),
+                        0,
+                        &BTreeMap::new(),
+                    );
+                }
+                let status = run_in_host_overlay(&host_env, command, preferred_shell)?;
+                return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
             }
             let mut pkg_names = packages.clone();
             let has_shell = pkg_names.iter().any(|p| {
@@ -163,7 +209,7 @@ pub fn run_develop(
                 print_develop_banner(
                     &label,
                     pure,
-                    active_backend,
+                    DevelopView::Sandbox(active_backend),
                     Some(&locked_env.domain),
                     0,
                     &BTreeMap::new(),
@@ -231,7 +277,8 @@ pub fn run_develop(
                     vars = sv.clone();
                     hook = sh_hook.clone();
                     scripts = sh_scripts.clone();
-                    if has_primary_env && !inputs.is_empty() {
+                    // `--host` builds inputs itself, in `prepare_host_dev_env`.
+                    if has_primary_env && !host && !inputs.is_empty() {
                         let base_dir = path
                             .parent()
                             .filter(|p| !p.as_os_str().is_empty())
@@ -259,7 +306,7 @@ pub fn run_develop(
                     if let Some(ref src) = spec.src {
                         vars.insert("GRAFT_BUILD_SRC".to_string(), src.clone());
                     }
-                    if !spec.inputs.is_empty() {
+                    if !host && !spec.inputs.is_empty() {
                         let tc_locked = lockfile
                             .environments
                             .get("toolchain")
@@ -317,8 +364,17 @@ pub fn run_develop(
                 vars.insert(k.clone(), v.clone());
             }
 
-            // Host-overlay shell (e.g. `shell { tools = [...], vars = {...}, scripts = {...} }` with no `env`)
-            if !has_primary_env {
+            let primary_domain = lockfile
+                .environments
+                .get("primary")
+                .or_else(|| lockfile.environments.get("toolchain"))
+                .or_else(|| lockfile.environments.values().next())
+                .map(|e| e.domain.clone());
+
+            // Host-overlay shell: a shell with no `env` (only tools/vars/scripts), or `--host`,
+            // which keeps the caller's own shell, `$PATH` and host programs (editors, ...) and
+            // prepends the env's root binaries, like `eval "$(graft env)"`.
+            if !has_primary_env || host {
                 if pure {
                     return Err(format!(
                         "`--pure` requires a primary `env = compose ...` in shell '{}' (this shell is a host-overlay shell with only tools/vars/scripts)",
@@ -339,8 +395,8 @@ pub fn run_develop(
                     print_develop_banner(
                         &dev_label,
                         false,
-                        IsolationBackend::DirectLoader,
-                        None,
+                        DevelopView::HostOverlay,
+                        primary_domain.as_deref().filter(|_| host),
                         host_env.tool_count,
                         &scripts,
                     );
@@ -349,12 +405,6 @@ pub fn run_develop(
                 return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
             }
 
-            let primary_domain = lockfile
-                .environments
-                .get("primary")
-                .or_else(|| lockfile.environments.get("toolchain"))
-                .or_else(|| lockfile.environments.values().next())
-                .map(|e| e.domain.clone());
             let tool_count = lockfile
                 .environments
                 .keys()
@@ -384,7 +434,7 @@ pub fn run_develop(
                 print_develop_banner(
                     &dev_label,
                     pure,
-                    active_backend,
+                    DevelopView::Sandbox(active_backend),
                     primary_domain.as_deref(),
                     tool_count,
                     &scripts,
@@ -424,20 +474,28 @@ pub fn run_develop(
     }
 }
 
+/// What kind of shell `graft develop` enters, for the banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DevelopView {
+    /// The composed FHS rootfs, through `backend`.
+    Sandbox(IsolationBackend),
+    /// The caller's own shell with the env's tools prepended to `$PATH` (no `env`, or `--host`).
+    HostOverlay,
+}
+
+const HOST_OVERLAY_MODE: &str = "host-overlay (host $HOME, $PWD & tools; env bins first on PATH)";
+
 fn print_develop_banner(
     label: &str,
     pure: bool,
-    backend: IsolationBackend,
+    view: DevelopView,
     domain: Option<&str>,
     tool_count: usize,
     scripts: &BTreeMap<String, ShellScript>,
 ) {
-    let mode = if pure {
-        "pure (isolated /work, HOME=/tmp)"
-    } else if domain.is_none() {
-        "host-overlay (host $HOME & $PWD)"
-    } else {
-        "ergonomic (real $HOME & $PWD)"
+    let mode = match view {
+        DevelopView::HostOverlay => HOST_OVERLAY_MODE,
+        DevelopView::Sandbox(backend) => runtime::dev_shell_mode_label(backend, pure),
     };
     eprintln!("==> graft devshell '{}' [{}]", label, mode);
     if let Some(d) = domain {
@@ -446,7 +504,17 @@ fn print_develop_banner(
         } else {
             String::new()
         };
-        eprintln!("    env    : {}{} ({})", d, extra, backend.label());
+        let how = match view {
+            DevelopView::HostOverlay => "host overlay",
+            DevelopView::Sandbox(backend) => backend.label(),
+        };
+        eprintln!("    env    : {}{} ({})", d, extra, how);
+        if let DevelopView::Sandbox(backend) = view {
+            eprintln!(
+                "    user   : {}",
+                runtime::dev_shell_identity_label(backend, pure)
+            );
+        }
     } else if tool_count > 0 {
         eprintln!(
             "    tools  : {} isolated tool(s) (host overlay)",
@@ -464,10 +532,14 @@ fn print_develop_banner(
             eprintln!("      {:<width$}  {}", k, summary, width = width);
         }
     }
-    if !pure {
-        eprintln!(
-            "    tip    : `eval \"$(graft env)\"` for IDE/direnv, `--pure` for strict isolation"
-        );
+    match view {
+        DevelopView::Sandbox(_) if !pure => eprintln!(
+            "    tip    : host tools/editor are not in the FHS env: `--host` keeps them, `eval \"$(graft env)\"` for IDE/direnv, `--pure` for strict isolation"
+        ),
+        DevelopView::HostOverlay => eprintln!(
+            "    tip    : drop `--host` for the isolated FHS env, `eval \"$(graft env)\"` for IDE/direnv"
+        ),
+        _ => {}
     }
 }
 

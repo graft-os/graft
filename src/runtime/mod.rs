@@ -1177,6 +1177,7 @@ pub fn exec_build_output(
             None,
             &[],
             &cwd,
+            None,
         ),
         IsolationBackend::DirectLoader => {
             let bytes = fs::read(&host_bin).unwrap_or_default();
@@ -1556,6 +1557,13 @@ pub fn build_ergonomic_bwrap_args(
         "/usr/bin".to_string(),
         "/bin".to_string(),
     ]);
+    // Keep user directories the caller exported on `$PATH` (e.g. `~/.local/bin`, `~/.cargo/bin`
+    // from `.bashrc`/`.zshrc`) after the Graft-managed and FHS entries: they live under the real
+    // `$HOME`/`$PWD` bound below, so they resolve to the same files inside the sandbox.
+    if let Some(host_path) = std::env::var_os("PATH") {
+        let inherited = inherited_user_path_entries(&host_path, valid_home, cwd, &path_parts);
+        path_parts.extend(inherited);
+    }
 
     // Bind real $HOME and $PWD at their exact host paths.
     // Bind outer path first when one is nested under the other, and always bind $PWD even when
@@ -1670,6 +1678,41 @@ pub fn build_ergonomic_bwrap_args(
     }
 
     args
+}
+
+/// Entries of the caller's `$PATH` that ergonomic `graft develop` keeps: absolute directories
+/// under the real `$HOME` or `$PWD` (both bound at their host paths), in their original order,
+/// skipping duplicates and anything already in `existing`. Other host entries (`/usr/bin`,
+/// `/snap/bin`, ...) are left out, since inside the sandbox they name the composed rootfs, not
+/// the host.
+pub fn inherited_user_path_entries(
+    host_path: &std::ffi::OsStr,
+    home: Option<&Path>,
+    cwd: &Path,
+    existing: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for dir in std::env::split_paths(host_path) {
+        if !dir.is_absolute()
+            || dir
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        let under_bound = home.is_some_and(|h| dir.starts_with(h)) || dir.starts_with(cwd);
+        if !under_bound {
+            continue;
+        }
+        let Some(s) = dir.to_str().map(|s| s.trim_end_matches('/').to_string()) else {
+            continue;
+        };
+        if s.is_empty() || existing.contains(&s) || out.contains(&s) {
+            continue;
+        }
+        out.push(s);
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1810,10 +1853,20 @@ fn exec_in_rootfs_internal(
                 .map_err(|e| format!("failed spawning bwrap: {}", e))
         }
         IsolationBackend::UnshareChroot => {
+            let identity = if opts.pure {
+                None
+            } else {
+                caller_identity().filter(|_| unshare_supports_map_user())
+            };
             if !opts.pure {
                 eprintln!(
-                    "  [note] unshare+chroot backend runs in isolated /work mode (install `bwrap` for ergonomic $HOME/$PWD mode)"
+                    "  [note] unshare backend: isolated /work with HOME=/tmp, not your real $HOME/$PWD (install `bwrap` for that, or use `graft develop --host`)"
                 );
+                if identity.is_none() {
+                    eprintln!(
+                        "  [note] running as namespace root (uid 0, no host privileges); tools such as Bundler may warn about root. util-linux >= 2.38 `unshare --map-user` keeps your own uid"
+                    );
+                }
             }
             let chroot_bin = resolve_unshare_program(rootfs, program, scripts_dir, shim_dir)?;
             exec_via_unshare(
@@ -1826,6 +1879,7 @@ fn exec_in_rootfs_internal(
                 scripts_dir,
                 mounted_inputs,
                 &cwd,
+                identity,
             )
         }
         IsolationBackend::DirectLoader => {
@@ -1921,12 +1975,128 @@ fn resolve_chroot_program(rootfs: &Path, program: &str) -> Result<String, String
     ))
 }
 
+/// The calling user's host uid/gid, which an `unshare` devshell maps back to instead of
+/// leaving the shell as namespace root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallerIdentity {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// The effective uid/gid of this process (owner of `/proc/self`); `None` when already root,
+/// where the outer namespace's root mapping is the caller's real identity.
+pub fn caller_identity() -> Option<CallerIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata("/proc/self").ok()?;
+    (meta.uid() != 0).then(|| CallerIdentity {
+        uid: meta.uid(),
+        gid: meta.gid(),
+    })
+}
+
+/// Whether the host `unshare` can create a nested user namespace that maps namespace root back
+/// to the caller (`--map-user`/`--map-group`, util-linux 2.38+).
+pub fn unshare_supports_map_user() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        Command::new(find_host_binary("unshare"))
+            .arg("--help")
+            .output()
+            .map(|o| {
+                let text = String::from_utf8_lossy(&o.stdout);
+                text.contains("--map-user") && text.contains("--map-group")
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Login name for the caller's synthesized `/etc/passwd` entry: `$USER`/`$LOGNAME` when it is a
+/// portable user name, else `graft`.
+fn caller_login_name() -> String {
+    ["USER", "LOGNAME"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|n| {
+            !n.is_empty()
+                && n.len() <= 32
+                && n != "root"
+                && n.chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                && n.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        })
+        .unwrap_or_else(|| "graft".to_string())
+}
+
+/// Shell fragment for the outer (namespace-root) half of the unshare sandbox: give the caller's
+/// uid/gid an `/etc/passwd` and `/etc/group` entry inside the read-only rootfs, by binding copies
+/// kept in the sandbox's `/tmp` tmpfs over the originals, so prompts and `getpwuid` see a name.
+fn unshare_identity_script(id: &CallerIdentity) -> String {
+    let name = caller_login_name();
+    format!(
+        "mkdir -p \"$ROOT/tmp/.graft-identity\"\n\
+         if [ -f \"$ROOT/etc/passwd\" ] && ! grep -q '^[^:]*:[^:]*:{uid}:' \"$ROOT/etc/passwd\"; then\n\
+           cat \"$ROOT/etc/passwd\" > \"$ROOT/tmp/.graft-identity/passwd\"\n\
+           echo '{name}:x:{uid}:{gid}::/tmp:/bin/sh' >> \"$ROOT/tmp/.graft-identity/passwd\"\n\
+           \"$MOUNT\" --bind \"$ROOT/tmp/.graft-identity/passwd\" \"$ROOT/etc/passwd\" 2>/dev/null || true\n\
+         fi\n\
+         if [ -f \"$ROOT/etc/group\" ] && ! grep -q '^[^:]*:[^:]*:{gid}:' \"$ROOT/etc/group\"; then\n\
+           cat \"$ROOT/etc/group\" > \"$ROOT/tmp/.graft-identity/group\"\n\
+           echo '{name}:x:{gid}:' >> \"$ROOT/tmp/.graft-identity/group\"\n\
+           \"$MOUNT\" --bind \"$ROOT/tmp/.graft-identity/group\" \"$ROOT/etc/group\" 2>/dev/null || true\n\
+         fi\n",
+        name = name,
+        uid = id.uid,
+        gid = id.gid,
+    )
+}
+
+/// How a `graft develop` shell actually behaves for a given backend, so the banner and docs
+/// describe the effective environment rather than the requested one.
+pub fn dev_shell_mode_label(backend: IsolationBackend, pure: bool) -> &'static str {
+    match (backend, pure) {
+        (IsolationBackend::DirectLoader, true) => {
+            "pure requested, not enforced by direct loader (host $HOME & $PWD)"
+        }
+        (IsolationBackend::DirectLoader, false) => "host-run (real $HOME & $PWD, no sandbox)",
+        (_, true) => "pure (isolated /work, HOME=/tmp)",
+        (IsolationBackend::Bubblewrap, false) => "ergonomic (real $HOME & $PWD)",
+        (IsolationBackend::UnshareChroot, false) => {
+            "isolated /work, HOME=/tmp (unshare: no real $HOME/$PWD)"
+        }
+    }
+}
+
+/// Who the devshell's processes run as, for the banner.
+pub fn dev_shell_identity_label(backend: IsolationBackend, pure: bool) -> String {
+    match backend {
+        IsolationBackend::DirectLoader => "your host user".to_string(),
+        IsolationBackend::Bubblewrap => {
+            if pure {
+                "your uid, in a user namespace".to_string()
+            } else {
+                "your host user (uid & /etc/passwd)".to_string()
+            }
+        }
+        IsolationBackend::UnshareChroot => {
+            match caller_identity().filter(|_| !pure && unshare_supports_map_user()) {
+                Some(id) => format!("uid {} (mapped back from namespace root)", id.uid),
+                None if caller_identity().is_none() => "root (your host user)".to_string(),
+                None => "namespace root (uid 0, no host privileges)".to_string(),
+            }
+        }
+    }
+}
+
 /// Runs `chroot_bin` inside a Linux user+mount namespace with:
 /// - `rootfs` bind-mounted read-only (CAS objects cannot be mutated)
 /// - fresh writable `/tmp` and `/dev` (`tmpfs` with `/dev/{null,zero,urandom,random,full,tty}`)
 /// - `/proc` recursively bound
 /// - `cwd` bound at `/work` and active working directory set to `/work`
 /// - optional `/etc/resolv.conf`, `/graft-shims`, `/graft-envs`, `/graft-out`
+/// - with `identity`, a nested user namespace mapping the caller's uid/gid (instead of
+///   namespace root) and `/etc/passwd`/`/etc/group` entries for it
 #[allow(clippy::too_many_arguments)]
 fn exec_via_unshare(
     rootfs: &Path,
@@ -1938,6 +2108,7 @@ fn exec_via_unshare(
     scripts_dir: Option<&Path>,
     mounted_inputs: &[(String, PathBuf)],
     cwd: &Path,
+    identity: Option<CallerIdentity>,
 ) -> Result<ExitStatus, String> {
     let unshare_bin = find_host_binary("unshare");
     let mount_bin = find_host_binary("mount");
@@ -2039,11 +2210,19 @@ fn exec_via_unshare(
         }
     }
 
+    if let Some(id) = identity {
+        script.push_str(&unshare_identity_script(&id));
+    }
+
     // Set guest PATH right before exec'ing unshare --root (after all host tools ran)
+    let map_args = identity
+        .map(|id| format!("--map-user={} --map-group={} ", id.uid, id.gid))
+        .unwrap_or_default();
     script.push_str(&format!(
         "export PATH={path}\n\
-         exec \"$UNSHARE\" --root=\"$ROOT\" --wd=/work -- \"$@\"\n",
-        path = sh_quote(&guest_path)
+         exec \"$UNSHARE\" {map_args}--root=\"$ROOT\" --wd=/work -- \"$@\"\n",
+        path = sh_quote(&guest_path),
+        map_args = map_args,
     ));
 
     let mut cmd = Command::new(&unshare_bin);
@@ -2610,6 +2789,55 @@ mod tests {
             .any(|w| w[0] == "--ro-bind" && w[1] == "/etc" && w[2] == "/etc"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inherited_user_path_keeps_home_and_cwd_dirs_in_order() {
+        let home = Path::new("/home/u");
+        let cwd = Path::new("/srv/proj");
+        let host_path = std::ffi::OsString::from(
+            "/home/u/.cargo/bin:/usr/bin:/home/u/.local/bin/:/srv/proj/node_modules/.bin:\
+             relative/bin:/home/u/../../usr/sbin:/home/u/.cargo/bin:/graft-shims:/snap/bin",
+        );
+        let existing = vec!["/graft-shims".to_string(), "/usr/bin".to_string()];
+        assert_eq!(
+            inherited_user_path_entries(&host_path, Some(home), cwd, &existing),
+            vec![
+                "/home/u/.cargo/bin".to_string(),
+                "/home/u/.local/bin".to_string(),
+                "/srv/proj/node_modules/.bin".to_string(),
+            ]
+        );
+        // Without a bindable $HOME only $PWD entries survive.
+        assert_eq!(
+            inherited_user_path_entries(&host_path, None, cwd, &existing),
+            vec!["/srv/proj/node_modules/.bin".to_string()]
+        );
+    }
+
+    #[test]
+    fn dev_shell_mode_label_follows_effective_backend() {
+        use IsolationBackend::*;
+        assert!(dev_shell_mode_label(Bubblewrap, false).starts_with("ergonomic"));
+        assert!(dev_shell_mode_label(Bubblewrap, true).starts_with("pure"));
+        assert!(dev_shell_mode_label(UnshareChroot, true).starts_with("pure"));
+        let unshare = dev_shell_mode_label(UnshareChroot, false);
+        assert!(!unshare.contains("ergonomic") && unshare.contains("/work"));
+        assert!(dev_shell_mode_label(DirectLoader, true).contains("not enforced"));
+        assert!(dev_shell_mode_label(DirectLoader, false).contains("no sandbox"));
+        assert!(dev_shell_identity_label(UnshareChroot, true).contains("root"));
+    }
+
+    #[test]
+    fn unshare_identity_script_appends_caller_entries_once() {
+        let script = unshare_identity_script(&CallerIdentity {
+            uid: 1234,
+            gid: 2345,
+        });
+        assert!(script.contains("grep -q '^[^:]*:[^:]*:1234:'"));
+        assert!(script.contains(":x:1234:2345::/tmp:/bin/sh' >>"));
+        assert!(script.contains(":x:2345:' >>"));
+        assert!(script.contains("--bind \"$ROOT/tmp/.graft-identity/passwd\" \"$ROOT/etc/passwd\""));
     }
 
     #[test]

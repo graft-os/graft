@@ -132,8 +132,14 @@ pub enum Commands {
         #[arg(long)]
         refresh: bool,
         /// Strict hermetic sandbox (`HOME=/tmp`, `/work`, `--clearenv`, no host `$HOME` or SSH agent)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "host")]
         pure: bool,
+        /// Stay in your own host shell (host `$PATH`, editor and other host programs) with the env's
+        /// root binaries, vars, hook and scripts layered on top, like `eval "$(graft env)"`.
+        /// Without it, a recipe with an `env` enters the FHS sandbox, where `/usr/bin` is the
+        /// composed env, not the host's
+        #[arg(long)]
+        host: bool,
         /// Suppress the interactive welcome banner
         #[arg(short = 'q', long)]
         quiet: bool,

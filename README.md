@@ -178,6 +178,7 @@ cargo run -- run examples/run_app.graft#jq -- --version
 # 6. Next-gen dev shells: ergonomic FHS (real $HOME & $PWD), `--pure` sandbox, `graft env` / `direnv`, and built-in `graft task`!
 cargo run -- develop examples/devshell.graft            # ergonomic FHS (preserves $HOME, $PWD, SSH_AUTH_SOCK)
 cargo run -- develop examples/devshell.graft --pure     # strict hermetic sandbox (/work, HOME=/tmp, --clearenv)
+cargo run -- develop examples/devshell.graft --host     # your host shell & editor + the env's bins/vars/scripts
 cargo run -- develop examples/devshell.graft -e CUSTOM=1 -c sh -c 'echo "$GREETING (hook=$GRAFT_HOOK_READY custom=$CUSTOM)"'
 cargo run -- develop examples/build_dag.graft -c sh -c 'echo "$INPUT_CODEGEN" && gen-banner'
 cargo run -- develop examples/run_app.graft             # auto-picks `dev` Shell over `default` Build!
