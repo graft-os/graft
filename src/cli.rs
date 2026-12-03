@@ -361,6 +361,15 @@ pub enum Commands {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Let graft look over the whole machine and propose everything it would tidy up; answer y/n
+    Yolo {
+        /// Accept every proposal without asking
+        #[arg(short, long)]
+        yes: bool,
+        /// Only list the proposals
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Internal entrypoint of the graft-managed `npm` shim for `npm install -g` and friends
     #[command(name = "__npm-global", hide = true)]
     NpmGlobal {

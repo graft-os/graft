@@ -246,9 +246,16 @@ fn cargo_installed() -> BTreeMap<String, inventory::CargoCrate> {
 
 // ---------------------------------------------------------------- status
 
-struct Report {
-    untracked: Vec<(String, String, String)>, // (kind, what, hint)
-    missing: Vec<(String, String)>,           // (kind, what)
+pub(crate) struct Report {
+    pub untracked: Vec<(String, String, String)>, // (kind, what, hint)
+    pub missing: Vec<(String, String)>,           // (kind, what)
+}
+
+/// What `graft status` reports as untracked and missing.
+pub(crate) fn current_report() -> Result<Report, String> {
+    let ctx = Ctx::open(false)?;
+    let inv = Inventory::collect();
+    Ok(build_report(&ctx, &inv))
 }
 
 fn build_report(ctx: &Ctx, inv: &Inventory) -> Report {

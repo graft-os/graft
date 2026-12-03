@@ -236,6 +236,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Commands::Forget { specs } => world::cmd_forget(&specs),
         Commands::Apply { dry_run, yes } => world::cmd_apply(dry_run, yes),
         Commands::NpmGlobal { args } => world::cmd_npm_global(&args),
+        Commands::Yolo { yes, dry_run } => commands::yolo::cmd_yolo(yes, dry_run),
         Commands::Search {
             query,
             registry: reg_spec,

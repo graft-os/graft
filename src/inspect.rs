@@ -721,7 +721,7 @@ pub fn render_completions(shell: &str) -> Result<String, String> {
     local cur prev words cword
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local cmds="check eval lock develop env task run shell build install upgrade remove status add adopt forget apply search info doctor init audit tree self-install profile home gc pkgbuild store fmt repl completions"
+    local cmds="check eval lock develop env task run shell build install upgrade remove status add adopt forget apply yolo search info doctor init audit tree self-install profile home gc pkgbuild store fmt repl completions"
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
         return 0
@@ -769,6 +769,7 @@ _graft() {
     'adopt:Record something already installed'
     'forget:Drop entries from the world record'
     'apply:Install what the world record has and this machine lacks'
+    'yolo:Propose everything graft would tidy up; answer y/n'
     'search:Search upstream distro registries'
     'info:Show metadata and closure size for a registry package'
     'doctor:Check local Graft environment health'
@@ -799,7 +800,7 @@ _graft() {
 compdef _graft graft
 "#
         .to_string()),
-        "fish" => Ok(r#"set -l graft_cmds check eval lock develop env task run shell build install upgrade remove status add adopt forget apply search info doctor init audit tree self-install profile home gc pkgbuild store fmt repl completions
+        "fish" => Ok(r#"set -l graft_cmds check eval lock develop env task run shell build install upgrade remove status add adopt forget apply yolo search info doctor init audit tree self-install profile home gc pkgbuild store fmt repl completions
 complete -c graft -n "not __fish_seen_subcommand_from $graft_cmds" -a "$graft_cmds"
 complete -c graft -n "__fish_seen_subcommand_from profile" -a "list upgrade remove diff prune rollback"
 complete -c graft -n "__fish_seen_subcommand_from home" -a "status track untrack sync claim unclaim clean trash restore empty-trash switch generations rollback diff prune"

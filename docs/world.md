@@ -24,6 +24,28 @@ graft apply [--dry-run]      install whatever the record has and the machine lac
 graft upgrade [node|npm:pnpm] newest Node.js for the recorded spec (node@24 -> 24.x), newer npm tools
 ```
 
+## `graft yolo`: let graft propose, you answer y/n
+
+```text
+$ graft yolo
+1. Record what is installed (edits only the world record)
+  (1/8) record apt:gh  -- you installed it with apt  [Y/n/a/q]
+  ...
+2. Tidy up $HOME
+  (1/3) claim ~/.gemini as agy  -- maybe agy (tool): created less than a minute after it was installed  [Y/n/a/q]
+  (2/3) move cache ~/.cache/mozilla (549M) to the trash  -- Firefox; regenerated on demand  [y/N/a/q]
+3. Install what is missing
+4. Maintenance
+  (1/1) check for upgrades (graft install packages, Node.js, npm tools)  [y/N/a/q]
+```
+
+graft gathers everything `graft status` and `graft home status` would point at, and asks about
+each item: Enter takes the capital letter, `a` says yes to the rest of the step, `q` stops. Steps
+that only edit the record default to yes; moving files, installing and upgrading default to no.
+Each step runs right after its questions, so a tool recorded in step 1 already explains its files
+in step 2. Files only ever move to graft's trash. `--dry-run` lists the proposals; `--yes` accepts
+them all.
+
 ## The file
 
 `graft add`, `graft adopt`, `graft remove` and `graft forget` rewrite it, so comments are not kept.

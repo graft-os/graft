@@ -4,6 +4,7 @@ pub mod install;
 pub mod lang_tools;
 pub mod resolve;
 pub mod world;
+pub mod yolo;
 
 use graft::lang;
 use graft::lang::eval::Value;
