@@ -228,6 +228,7 @@ cargo run -- apply --dry-run             # what a new machine would install from
 cargo run -- home status                 # who owns every dotfile in ~, ~/.config, ~/.local, ~/.cache (docs/home-files.md)
 cargo run -- home claim ~/.gemini agy    # teach it what it cannot work out
 cargo run -- home clean --cache          # orphans and caches -> trash (`home restore` undoes it)
+cargo run -- home track ~/.config/nvim   # keep a config in ~/.config/graft/dotfiles (git-friendly), symlinked back
 
 # 9b. Other ecosystems: Nix binary cache, CachyOS, Ubuntu, extra repos, PKGBUILDs
 cargo run -- run nix#jq -- --version            # cache.nixos.org, no Nix required

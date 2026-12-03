@@ -1003,7 +1003,50 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
         }
     }
 
-    if plan.is_empty() {
+    // Tracked dotfiles: link what is not linked. A home copy older than the repository's (a
+    // fresh machine's default ~/.bashrc) is replaced; a newer one (a program rewrote it) is kept
+    // and left to `graft home sync`.
+    use graft::world::track::{self, State};
+    let mut link_todo: Vec<(PathBuf, bool)> = Vec::new(); // (path, replaces a home copy)
+    let mut drift_kept: Vec<PathBuf> = Vec::new();
+    for p in track::tracked_paths(&w.dotfiles) {
+        match track::state(&p) {
+            State::Unlinked => link_todo.push((p, false)),
+            State::Drifted => {
+                let repo = track::repo_path_for(&p)?;
+                let is_link =
+                    std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
+                if !is_link && track::newest_mtime(&p) > track::newest_mtime(&repo) {
+                    drift_kept.push(p);
+                } else {
+                    link_todo.push((p, true));
+                }
+            }
+            State::Linked | State::Lost => {}
+        }
+    }
+    for (p, replaces) in &link_todo {
+        plan.push(if *replaces {
+            format!(
+                "link     {} (the current one goes to the trash)",
+                contract_home(p)
+            )
+        } else {
+            format!("link     {}", contract_home(p))
+        });
+    }
+    for p in &drift_kept {
+        plan.push(format!(
+            "keep     {} (newer than the repository copy: `graft home sync` takes it in)",
+            contract_home(p)
+        ));
+    }
+    let only_kept = drift_kept.len() == plan.len();
+
+    if plan.is_empty() || only_kept {
+        for p in &plan {
+            println!("  {}", p);
+        }
         println!("This machine already matches {}.", contract_home(&ctx.path));
         return Ok(ExitCode::SUCCESS);
     }
@@ -1014,8 +1057,17 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
     if dry_run {
         return Ok(ExitCode::SUCCESS);
     }
-    if !vendor_todo.iter().all(|(_, v)| v.installer.is_empty())
-        && !confirm("Run the installers above?", yes)?
+    let replaces = link_todo.iter().any(|(_, r)| *r);
+    let installers = !vendor_todo.iter().all(|(_, v)| v.installer.is_empty());
+    if (installers || replaces)
+        && !confirm(
+            if installers {
+                "Run the installers above?"
+            } else {
+                "Replace the files above with their tracked copies?"
+            },
+            yes,
+        )?
     {
         return Err("aborted".into());
     }
@@ -1048,6 +1100,13 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
     for (n, v) in &vendor_todo {
         if !v.installer.is_empty() {
             sh(&v.installer, &format!("installing {}", n))?;
+        }
+    }
+    if !link_todo.is_empty() {
+        let trash = graft::world::trash::Trash::open(&Store::default_root());
+        for (p, _) in &link_todo {
+            track::link_from_repo(p, &trash, "graft apply (replaced by a tracked dotfile)")?;
+            println!("LINKED {}", contract_home(p));
         }
     }
     ctx.save()?;

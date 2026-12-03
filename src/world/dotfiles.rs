@@ -49,6 +49,8 @@ impl Kind {
 pub enum Owner {
     /// Claimed in the world record's `files`.
     Claimed(String),
+    /// Tracked in graft's dotfiles repository (`graft home track`).
+    Tracked,
     /// Written by `graft home switch`.
     Home,
     /// A tool (world record vendor entry or known tool).
@@ -66,6 +68,7 @@ impl Owner {
     pub fn label(&self) -> String {
         match self {
             Owner::Claimed(l) => format!("{} (claimed)", l),
+            Owner::Tracked => "tracked dotfiles".into(),
             Owner::Home => "graft home".into(),
             Owner::Tool(t) => format!("{} (tool)", t),
             Owner::Group(g) => g.clone(),
@@ -271,6 +274,13 @@ impl Context {
 
     pub fn classify(&self, path: &Path, area: Kind) -> (Owner, Option<Kind>) {
         let under = |root: &Path| path == root || path.starts_with(root);
+        // 0. tracked dotfiles (or a link into the repository)
+        let repo = super::track::repo_dir();
+        if self.world.dotfiles.iter().any(|d| under(&expand_home(d)))
+            || fs::read_link(path).is_ok_and(|t| t.starts_with(&repo))
+        {
+            return (Owner::Tracked, None);
+        }
         // 1. claims (longest claimed path wins)
         let mut best: Option<(usize, &String)> = None;
         for (p, label) in &self.world.files {

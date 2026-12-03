@@ -234,6 +234,12 @@ pub fn cmd_home(action: HomeAction) -> Result<ExitCode, String> {
         HomeAction::Claim { path, owner } => {
             return super::home_files::cmd_home_claim(&path, &owner);
         }
+        HomeAction::Track {
+            paths,
+            allow_secrets,
+        } => return super::home_files::cmd_home_track(&paths, allow_secrets),
+        HomeAction::Untrack { paths } => return super::home_files::cmd_home_untrack(&paths),
+        HomeAction::Sync { dry_run } => return super::home_files::cmd_home_sync(dry_run),
         HomeAction::Unclaim { paths } => return super::home_files::cmd_home_unclaim(&paths),
         HomeAction::Clean {
             paths,

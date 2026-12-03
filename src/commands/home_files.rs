@@ -7,6 +7,7 @@ use graft::store::StoreLock;
 use graft::world::dotfiles::{self, human_size, Context, DotEntry, Kind, Owner};
 use graft::world::node::WorldDirs;
 use graft::world::presets;
+use graft::world::track;
 use graft::world::trash::Trash;
 use graft::world::{self, home_dir};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,7 +39,7 @@ pub fn scan(sizes: bool) -> Result<(Context, Vec<DotEntry>), String> {
 }
 
 pub fn cmd_home_status(all: bool, json: bool, sizes: bool) -> Result<ExitCode, String> {
-    let (_, entries) = scan(sizes)?;
+    let (ctx, entries) = scan(sizes)?;
     if json {
         let out = serde_json::json!({ "entries": entries });
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
@@ -92,6 +93,8 @@ pub fn cmd_home_status(all: bool, json: bool, sizes: bool) -> Result<ExitCode, S
             width = width
         );
     }
+
+    print_tracked_section(&ctx.world);
 
     let orphans: Vec<&DotEntry> = entries.iter().filter(|e| e.orphan).collect();
     if !orphans.is_empty() {
@@ -398,4 +401,156 @@ pub fn cmd_home_empty_trash(older_than_days: Option<u64>, yes: bool) -> Result<E
     let (n, freed) = trash.empty(age)?;
     println!("Deleted {} batch(es), freed {}.", n, human_size(freed));
     Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------- tracked dotfiles
+
+fn git_hint() {
+    let Some(dir) = world::world_path().parent().map(Path::to_path_buf) else {
+        return;
+    };
+    if !dir.join(".git").exists() {
+        println!(
+            "tip: `git -C {} init` puts world.graft and dotfiles/ under version control",
+            world::contract_home(&dir)
+        );
+    }
+}
+
+pub fn cmd_home_track(paths: &[PathBuf], allow_secrets: bool) -> Result<ExitCode, String> {
+    let _lock = world_lock()?;
+    let wpath = world::world_path();
+    let mut record = world::load(&wpath)?;
+    let trash = Trash::open(&Store::default_root());
+    for p in paths {
+        let abs = absolutize(p);
+        track::check_trackable(&abs, world_cmd::is_protected)?;
+        let key = world::contract_home(&abs);
+        let is_new =
+            track::state(&abs) == track::State::Lost || track::state(&abs) == track::State::Drifted;
+        if is_new && !allow_secrets {
+            let secrets = track::find_secrets(&abs, 5);
+            if !secrets.is_empty() {
+                return Err(format!(
+                    "{} looks like it holds credentials, which should not go into a git repository:\n  {}\n(pass --allow-secrets if the repository stays private)",
+                    key,
+                    secrets
+                        .iter()
+                        .map(|s| world::contract_home(s))
+                        .collect::<Vec<_>>()
+                        .join("\n  ")
+                ));
+            }
+        }
+        if is_new {
+            let size = dotfiles::disk_usage(&abs);
+            if size > 50 << 20 {
+                println!(
+                    "warning: {} is {}; caches and application data do not belong in a dotfiles repository",
+                    key,
+                    human_size(size)
+                );
+            }
+        }
+        let repo = track::repo_path_for(&abs)?;
+        match track::track(&abs, &trash)? {
+            track::Tracked::New => println!("TRACKED {} -> {}", key, world::contract_home(&repo)),
+            track::Tracked::AlreadyLinked => println!("{} is already tracked", key),
+            track::Tracked::Relinked => {
+                println!("LINKED {} -> {}", key, world::contract_home(&repo))
+            }
+            track::Tracked::Absorbed { old_batch } => println!(
+                "TRACKED {}: this copy replaced the repository's (old one in trash batch {})",
+                key, old_batch
+            ),
+        }
+        if !record.dotfiles.contains(&key) {
+            record.dotfiles.push(key);
+            record.dotfiles.sort();
+        }
+        world::save(&wpath, &record)?;
+    }
+    git_hint();
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn cmd_home_untrack(paths: &[PathBuf]) -> Result<ExitCode, String> {
+    let _lock = world_lock()?;
+    let wpath = world::world_path();
+    let mut record = world::load(&wpath)?;
+    for p in paths {
+        let abs = absolutize(p);
+        let key = world::contract_home(&abs);
+        let st = track::state(&abs);
+        if !record.dotfiles.contains(&key) && st == track::State::Lost {
+            println!("{} is not tracked", key);
+            continue;
+        }
+        track::untrack(&abs)?;
+        if st == track::State::Drifted {
+            // The home copy is the live one; the stale repository copy goes to the trash.
+            let repo = track::repo_path_for(&abs)?;
+            if repo.symlink_metadata().is_ok() {
+                world_cmd::trash_paths(&[repo], &format!("graft home untrack {}", key))?;
+            }
+        }
+        record.dotfiles.retain(|d| *d != key);
+        world::save(&wpath, &record)?;
+        println!("UNTRACKED {} (no longer a link)", key);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn cmd_home_sync(dry_run: bool) -> Result<ExitCode, String> {
+    let _lock = world_lock()?;
+    let record = world::load(&world::world_path())?;
+    let trash = Trash::open(&Store::default_root());
+    let mut changed = 0;
+    for p in track::tracked_paths(&record.dotfiles) {
+        let key = world::contract_home(&p);
+        match track::state(&p) {
+            track::State::Linked => {}
+            track::State::Drifted if dry_run => println!("would take back  {} (drifted)", key),
+            track::State::Unlinked if dry_run => println!("would link       {}", key),
+            track::State::Drifted | track::State::Unlinked => {
+                match track::track(&p, &trash)? {
+                    track::Tracked::Absorbed { old_batch } => println!(
+                        "SYNCED {}: took this machine's copy back into the repository (old one in trash batch {})",
+                        key, old_batch
+                    ),
+                    _ => println!("LINKED {}", key),
+                }
+                changed += 1;
+            }
+            track::State::Lost => println!(
+                "{}: missing from the repository and from $HOME (`graft home untrack {}` drops it)",
+                key, key
+            ),
+        }
+    }
+    if changed == 0 && !dry_run {
+        println!("Every tracked dotfile is linked.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Lines for `graft home status`.
+pub fn print_tracked_section(record: &world::WorldRecord) {
+    if record.dotfiles.is_empty() {
+        return;
+    }
+    println!();
+    println!(
+        "Tracked dotfiles ({})",
+        world::contract_home(&track::repo_dir())
+    );
+    let mut drift = false;
+    for p in track::tracked_paths(&record.dotfiles) {
+        let st = track::state(&p);
+        drift |= st != track::State::Linked;
+        println!("  {:<40} {}", world::contract_home(&p), st.as_str());
+    }
+    if drift {
+        println!("  -> graft home sync");
+    }
 }

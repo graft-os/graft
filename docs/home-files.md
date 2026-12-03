@@ -91,3 +91,40 @@ restore stays in the trash instead of overwriting it.
 - `graft remove claude --purge` also takes its settings (`data`) and every file claimed for it.
 - `graft remove apt:foo --purge` runs `apt purge`, then offers to move the home entries that only
   `foo` explained (`~/.config/foo`, or a catalog group none of whose packages is left).
+
+## Keeping the settings you care about
+
+For the few configs worth keeping (an editor, git, a shell prompt), graft keeps a dotfiles
+repository next to the world record:
+
+```bash
+graft home track ~/.config/nvim ~/.gitconfig   # move into ~/.config/graft/dotfiles/, symlink back
+git -C ~/.config/graft init                    # world.graft + dotfiles/: one repository for the machine
+graft home sync                                # relink, taking back copies programs rewrote
+graft home untrack ~/.config/nvim              # make it a regular directory again
+```
+
+```text
+~/.config/graft/
+├── world.graft                  dotfiles = ["~/.config/nvim", "~/.gitconfig"], ...
+└── dotfiles/
+    ├── .gitconfig               <- ~/.gitconfig is a symlink to this
+    └── .config/nvim/            <- ~/.config/nvim is a symlink to this
+```
+
+This is the GNU Stow model, not the `home { files }` one: the files stay writable, programs save
+their settings as usual, and every change is already in the repository (`git diff` shows it).
+Nothing needs to be re-applied.
+
+- **Drift.** Some programs save by writing a new file and renaming it over the old one, which
+  replaces the symlink with a regular file. `graft home status` shows such entries as `drifted`;
+  `graft home sync` moves the new content into the repository (the old copy goes to the trash) and
+  restores the link.
+- **Credentials.** `graft home track` refuses entries that look like they hold credentials (SSH
+  and GPG keys, `hosts.yml`, `auth.json`, tokens, `.netrc`, ...), since the repository is meant for
+  git. `--allow-secrets` overrides that for a private repository. Large entries get a warning:
+  caches and application data do not belong there.
+- **A new machine.** Clone the repository to `~/.config/graft` and run `graft apply`: besides
+  installing what the record lists, it links every tracked dotfile. A file already in its place
+  that is older than the repository copy (a fresh install's default `~/.bashrc`) goes to the trash;
+  a newer one is kept and reported, for `graft home sync` to take in.

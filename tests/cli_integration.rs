@@ -3804,3 +3804,108 @@ let default = shell {{
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_home_track_sync_clean_restore_and_world_files_offline() {
+    let root = temp_dir("home-files");
+    let home = root.join("home");
+    fs::create_dir_all(home.join(".config/nvim")).unwrap();
+    fs::create_dir_all(home.join(".config/gh")).unwrap();
+    fs::create_dir_all(home.join(".docker")).unwrap();
+    fs::write(home.join(".config/nvim/init.lua"), "vim.o.number = true\n").unwrap();
+    fs::write(home.join(".config/gh/hosts.yml"), "oauth_token: x\n").unwrap();
+    fs::write(home.join(".gitconfig"), "[user]\n").unwrap();
+    fs::write(home.join(".docker/config.json"), "{}\n").unwrap();
+
+    let run = |args: &[&str]| {
+        let out = Command::new(graft_bin())
+            .args(args)
+            .env("HOME", &home)
+            .env_remove("GRAFT_STORE")
+            .env_remove("GRAFT_WORLD")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env("GRAFT_OFFLINE", "1")
+            .output()
+            .expect("run graft");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let repo = home.join(".config/graft/dotfiles");
+
+    // track: the content moves into the repository and a symlink stays behind
+    let (ok, out) = run(&["home", "track", "~/.config/nvim", "~/.gitconfig"]);
+    assert!(ok, "{}", out);
+    assert_eq!(
+        fs::read_link(home.join(".gitconfig")).unwrap(),
+        repo.join(".gitconfig")
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(".config/nvim/init.lua")).unwrap(),
+        "vim.o.number = true\n"
+    );
+    let world = fs::read_to_string(home.join(".config/graft/world.graft")).unwrap();
+    assert!(world.contains("\"~/.gitconfig\""), "{}", world);
+    let (ok, out) = run(&[
+        "check",
+        home.join(".config/graft/world.graft").to_str().unwrap(),
+    ]);
+    assert!(ok, "world.graft must type-check: {}", out);
+
+    // credentials and graft's own directories are refused
+    let (ok, out) = run(&["home", "track", "~/.config/gh"]);
+    assert!(!ok && out.contains("hosts.yml"), "{}", out);
+    let (ok, _) = run(&["home", "track", "~/.config/graft"]);
+    assert!(!ok);
+
+    // a program replaces the link with a regular file: sync takes the new content back
+    fs::remove_file(home.join(".gitconfig")).unwrap();
+    fs::write(
+        home.join(".gitconfig"),
+        "[user]\n  email = me@example.invalid\n",
+    )
+    .unwrap();
+    let (_, out) = run(&["home", "status", "--no-size"]);
+    assert!(out.contains("drifted"), "{}", out);
+    let (ok, out) = run(&["home", "sync"]);
+    assert!(ok, "{}", out);
+    assert!(fs::symlink_metadata(home.join(".gitconfig"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(fs::read_to_string(repo.join(".gitconfig"))
+        .unwrap()
+        .contains("email"));
+
+    // untrack puts a regular directory back
+    let (ok, out) = run(&["home", "untrack", "~/.config/nvim"]);
+    assert!(ok, "{}", out);
+    assert!(fs::symlink_metadata(home.join(".config/nvim"))
+        .unwrap()
+        .is_dir());
+    assert!(!repo.join(".config/nvim").exists());
+
+    // claim, then clean orphans to the trash and restore them
+    let (ok, out) = run(&["home", "claim", "~/.config/gh", "keep"]);
+    assert!(ok, "{}", out);
+    let (ok, out) = run(&["home", "clean", "--yes"]);
+    assert!(ok, "{}", out);
+    if out.contains("~/.docker") {
+        // Docker is not installed on this host: ~/.docker was an orphan.
+        assert!(!home.join(".docker").exists());
+        let (ok, out) = run(&["home", "restore"]);
+        assert!(ok, "{}", out);
+        assert!(home.join(".docker/config.json").exists());
+    }
+    let (ok, out) = run(&["home", "clean", "--yes", "~/.config"]);
+    assert!(!ok && out.contains("refusing"), "{}", out);
+    let (ok, out) = run(&["home", "empty-trash", "--yes"]);
+    assert!(ok, "{}", out);
+
+    let _ = fs::remove_dir_all(&root);
+}

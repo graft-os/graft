@@ -12,6 +12,7 @@ pub mod dotfiles;
 pub mod inventory;
 pub mod node;
 pub mod presets;
+pub mod track;
 pub mod trash;
 
 use crate::lang;
@@ -44,6 +45,10 @@ pub struct WorldRecord {
     /// the file an orphan once that is uninstalled; any other label (`keep`, `me`) never does.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, String>,
+    /// Dotfiles kept in the `dotfiles/` directory next to this file and symlinked into `$HOME`
+    /// (`graft home track`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dotfiles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +213,9 @@ impl WorldRecord {
                 out.push_str("    },\n");
             }
             out.push_str("  },\n");
+        }
+        if !self.dotfiles.is_empty() {
+            render_list(&mut out, "dotfiles", &self.dotfiles, 1);
         }
         if !self.files.is_empty() {
             out.push_str("  files = {\n");
@@ -404,6 +412,7 @@ mod tests {
             cargo: vec![],
             apt: vec!["gh".into(), "curl".into()],
             vendor: BTreeMap::new(),
+            dotfiles: vec!["~/.config/nvim".into(), "~/.gitconfig".into()],
             files: [
                 ("~/.xinputrc".to_string(), "keep".to_string()),
                 ("~/.config/some dir".to_string(), "apt:foo".to_string()),

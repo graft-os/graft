@@ -584,6 +584,25 @@ pub enum HomeAction {
         /// Its owner: a tool name, `apt:<pkg>`, or a free label
         owner: String,
     },
+    /// Keep dotfiles in `dotfiles/` next to world.graft (git-friendly) and symlink them back into `$HOME`
+    Track {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Track even if it looks like it holds credentials (keys, tokens, `hosts.yml`, ...)
+        #[arg(long)]
+        allow_secrets: bool,
+    },
+    /// Stop tracking dotfiles: put the files back in `$HOME` as regular files
+    Untrack {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Relink tracked dotfiles, taking back copies that programs replaced with regular files
+    Sync {
+        /// Show what would change
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Drop claims from the world record
     Unclaim {
         #[arg(required = true)]

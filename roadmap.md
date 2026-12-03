@@ -117,6 +117,8 @@ under `/lib` or `/usr/lib` and maps musl Void hosts to `void:musl:<arch>`.
   a community database such as xdg-ninja's would cover far more programs.
 - The trash lives in the graft store, so cleaning only frees space after `graft home empty-trash`,
   and an entry on another filesystem than the store cannot be moved.
+- Tracked dotfiles are absolute symlinks into `~/.config/graft/dotfiles`; templating per machine
+  (hostnames, paths) and encrypting secrets (as chezmoi does with age) are not supported.
 - Owners are inferred, never observed: a program run through `graft run` could get its own home
   view (as Flatpak does with `~/.var/app`) so its files are attributed exactly.
 
