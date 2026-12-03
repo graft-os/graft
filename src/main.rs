@@ -182,9 +182,17 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Upgrade { name } => {
-            let store = Store::open(Store::default_root())?;
-            let profile = ProfileManager::open(&store)?;
-            install::run_upgrade(name.as_deref(), &store, &profile)?;
+            let world_only = name
+                .as_deref()
+                .is_some_and(|n| n == "node" || n.starts_with("npm:"));
+            if !world_only {
+                let store = Store::open(Store::default_root())?;
+                let profile = ProfileManager::open(&store)?;
+                install::run_upgrade(name.as_deref(), &store, &profile)?;
+            }
+            if world_only || name.is_none() {
+                world::cmd_upgrade_world(name.as_deref())?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Remove { name, yes, purge } if world::remove_targets_world(&name) => {

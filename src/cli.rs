@@ -297,9 +297,10 @@ pub enum Commands {
         #[arg(long)]
         refresh: bool,
     },
-    /// Upgrade one or all installed profile packages (re-fetches upstream indices / rebuilds from origin)
+    /// Upgrade installed packages (re-fetches upstream indices / rebuilds from origin), the default
+    /// Node.js (`node@24` -> newest 24.x) and global npm tools
     Upgrade {
-        /// Optional package name to upgrade (upgrades all packages with recorded origins if omitted)
+        /// A profile package, `node`, or `npm:<pkg>` (everything if omitted)
         name: Option<String>,
     },
     /// Remove a `graft install` package, or a world entry (`npm:pnpm`, `node`, `apt:htop`,

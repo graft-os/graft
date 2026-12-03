@@ -21,6 +21,7 @@ graft remove npm:pnpm        uninstall, then drop from the record
 graft remove claude --purge  run its uninstaller or trash what it owns (and, with --purge, its settings)
 graft forget apt:htop        drop from the record, leave it installed
 graft apply [--dry-run]      install whatever the record has and the machine lacks
+graft upgrade [node|npm:pnpm] newest Node.js for the recorded spec (node@24 -> 24.x), newer npm tools
 ```
 
 ## The file
@@ -100,8 +101,9 @@ Global npm installs are for command-line tools. A package without executables is
 make it a project dependency instead.
 
 Switching the default (`graft add node@26`) leaves existing tools on the release they were built
-with; `graft status` shows which ones. `npm update -g` (or `graft add npm:<pkg>` again) rebuilds a
-tool on the current default. Releases nothing uses any more are deleted automatically.
+with; `graft status` shows which ones. `graft upgrade` (or `npm update -g`) reinstalls a tool when
+it has a newer version or is not on the current default Node.js; `graft upgrade` also moves
+`node@24` to the newest 24.x. Releases nothing uses any more are deleted automatically.
 
 ## How `graft status` finds untracked things
 

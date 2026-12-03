@@ -1310,6 +1310,110 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+// ---------------------------------------------------------------- upgrade
+
+/// The newest version npm would install for `spec` (`npm view <spec> version --json`).
+fn npm_latest(node_version: &str, dirs: &WorldDirs, spec: &str) -> Option<String> {
+    let bin = dirs.node_dir(node_version).join("bin");
+    let out = Command::new(bin.join("npm"))
+        .args(["view", spec, "version", "--json"])
+        .env("GRAFT_NPM_PASSTHROUGH", "1")
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    match serde_json::from_slice::<serde_json::Value>(&out.stdout).ok()? {
+        serde_json::Value::String(v) => Some(v),
+        serde_json::Value::Array(vs) => vs.last()?.as_str().map(str::to_string),
+        _ => None,
+    }
+}
+
+/// `graft upgrade` for what graft manages itself: the default Node.js (re-resolving `node@24` to
+/// the newest 24.x) and global npm tools (newer versions, and moving onto the default Node.js).
+/// `only` limits it to `node` or one `npm:<pkg>`.
+pub fn cmd_upgrade_world(only: Option<&str>) -> Result<(), String> {
+    let mut ctx = Ctx::open(true)?;
+    let want_node = matches!(only, None | Some("node"));
+    let only_npm = only.and_then(|o| o.strip_prefix("npm:")).map(npm_name);
+    if let Some(name) = only_npm {
+        if !ctx.world.npm.iter().any(|s| npm_name(s) == name) {
+            return Err(format!("npm:{} is not in the world record", name));
+        }
+    }
+
+    if want_node {
+        if let Some(spec) = ctx.world.node.clone() {
+            match node::resolve_node_version(&spec) {
+                Ok(latest) => {
+                    let current = ctx.state.node.as_ref().map(|n| n.version.clone());
+                    if current.as_deref() == Some(latest.as_str()) {
+                        println!("node@{}: {} is the newest", spec, latest);
+                    } else {
+                        let v = node::install_node(&ctx.dirs, &ctx.profile, &mut ctx.state, &spec)?;
+                        println!(
+                            "UPGRADED Node.js {} -> {} (node@{})",
+                            current.unwrap_or_else(|| "-".into()),
+                            v,
+                            spec
+                        );
+                        ctx.save()?;
+                    }
+                }
+                Err(e) if only.is_none() => eprintln!("warning: node@{}: {}", spec, e),
+                Err(e) => return Err(e),
+            }
+        } else if only == Some("node") {
+            return Err("no default Node.js in the world record (`graft add node@lts`)".into());
+        }
+    }
+
+    if only.is_some() && only_npm.is_none() {
+        return Ok(());
+    }
+    let default_node = ctx.state.node.as_ref().map(|n| n.version.clone());
+    let specs: Vec<String> = ctx
+        .world
+        .npm
+        .iter()
+        .filter(|s| only_npm.is_none_or(|n| npm_name(s) == n))
+        .cloned()
+        .collect();
+    for spec in specs {
+        let name = npm_name(&spec).to_string();
+        let st = ctx.state.npm.get(&name).cloned();
+        let on_default = st
+            .as_ref()
+            .map(|s| Some(&s.node_version) == default_node.as_ref());
+        let latest = default_node
+            .as_deref()
+            .and_then(|v| npm_latest(v, &ctx.dirs, &spec));
+        let up_to_date = matches!(
+            (&st, &latest, on_default),
+            (Some(s), Some(l), Some(true)) if s.version == *l
+        );
+        if up_to_date {
+            println!("npm:{}: {} is the newest", name, latest.unwrap_or_default());
+            continue;
+        }
+        let before = st.map(|s| format!("{} on node {}", s.version, s.node_version));
+        add_npm(&mut ctx, &spec)?;
+        if let Some(b) = before {
+            println!("  (was {})", b);
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- npm shim
 
 const NPM_INSTALL: &[&str] = &[
