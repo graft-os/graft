@@ -209,7 +209,7 @@ pub fn run_develop(
                 print_develop_banner(
                     &label,
                     pure,
-                    DevelopView::Sandbox(active_backend),
+                    DevelopView::Sandbox(active_backend, &rootfs),
                     Some(&locked_env.domain),
                     0,
                     &BTreeMap::new(),
@@ -434,7 +434,7 @@ pub fn run_develop(
                 print_develop_banner(
                     &dev_label,
                     pure,
-                    DevelopView::Sandbox(active_backend),
+                    DevelopView::Sandbox(active_backend, &primary_rootfs),
                     primary_domain.as_deref(),
                     tool_count,
                     &scripts,
@@ -476,9 +476,9 @@ pub fn run_develop(
 
 /// What kind of shell `graft develop` enters, for the banner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DevelopView {
-    /// The composed FHS rootfs, through `backend`.
-    Sandbox(IsolationBackend),
+enum DevelopView<'a> {
+    /// The composed FHS rootfs at the given path, through `backend`.
+    Sandbox(IsolationBackend, &'a Path),
     /// The caller's own shell with the env's tools prepended to `$PATH` (no `env`, or `--host`).
     HostOverlay,
 }
@@ -488,14 +488,18 @@ const HOST_OVERLAY_MODE: &str = "host-overlay (host $HOME, $PWD & tools; env bin
 fn print_develop_banner(
     label: &str,
     pure: bool,
-    view: DevelopView,
+    view: DevelopView<'_>,
     domain: Option<&str>,
     tool_count: usize,
     scripts: &BTreeMap<String, ShellScript>,
 ) {
-    let mode = match view {
-        DevelopView::HostOverlay => HOST_OVERLAY_MODE,
-        DevelopView::Sandbox(backend) => runtime::dev_shell_mode_label(backend, pure),
+    let (mode, user) = match view {
+        DevelopView::HostOverlay => (HOST_OVERLAY_MODE.to_string(), None),
+        DevelopView::Sandbox(backend, rootfs) => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+            let (m, u) = runtime::describe_dev_shell(backend, pure, rootfs, &cwd);
+            (m, Some(u))
+        }
     };
     eprintln!("==> graft devshell '{}' [{}]", label, mode);
     if let Some(d) = domain {
@@ -506,14 +510,11 @@ fn print_develop_banner(
         };
         let how = match view {
             DevelopView::HostOverlay => "host overlay",
-            DevelopView::Sandbox(backend) => backend.label(),
+            DevelopView::Sandbox(backend, _) => backend.label(),
         };
         eprintln!("    env    : {}{} ({})", d, extra, how);
-        if let DevelopView::Sandbox(backend) = view {
-            eprintln!(
-                "    user   : {}",
-                runtime::dev_shell_identity_label(backend, pure)
-            );
+        if let Some(u) = user {
+            eprintln!("    user   : {}", u);
         }
     } else if tool_count > 0 {
         eprintln!(
@@ -533,8 +534,8 @@ fn print_develop_banner(
         }
     }
     match view {
-        DevelopView::Sandbox(_) if !pure => eprintln!(
-            "    tip    : host tools/editor are not in the FHS env: `--host` keeps them, `eval \"$(graft env)\"` for IDE/direnv, `--pure` for strict isolation"
+        DevelopView::Sandbox(..) if !pure => eprintln!(
+            "    tip    : `--pure` for strict isolation, `--host` for your own shell, `eval \"$(graft env)\"` for IDE/direnv"
         ),
         DevelopView::HostOverlay => eprintln!(
             "    tip    : drop `--host` for the isolated FHS env, `eval \"$(graft env)\"` for IDE/direnv"

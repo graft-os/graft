@@ -154,25 +154,27 @@ let dev = shell {
 }
 ```
 
-By default, `graft develop` runs in ergonomic FHS mode (preserving real `$HOME`, `$PWD`,
-whitelisted `/etc` identity/DNS files, and `SSH_AUTH_SOCK`); pass `--pure` for a strict
-hermetic `/work` + `HOME=/tmp` sandbox. What you get depends on the backend, and the banner
-reports the effective mode:
+By default, `graft develop` is loosely isolated so things work out of the box: the composed env
+(compilers, interpreters, headers, libraries) runs in the FHS sandbox, while your real `$HOME`
+and `$PWD`, host `/etc` identity/DNS files, `SSH_AUTH_SOCK`, your own uid, and the host's
+programs stay available. Any command the env does not provide (an editor in the host's
+`/usr/bin`, tools in `~/.local/bin`, ...) runs on the host: the host root is mounted at
+`/graft-host`, and a directory of wrappers sits last on `$PATH`, so env commands always win.
+Pass `--pure` for strict isolation (`/work`, `HOME=/tmp`, `--clearenv`, no host access).
+The banner reports the effective mode:
 
 | backend | default (`develop`) | `--pure` |
 |---|---|---|
-| `bwrap` | real `$HOME`/`$PWD`, your user | `/work`, `HOME=/tmp` |
-| `unshare` | `/work`, `HOME=/tmp`, your uid mapped back from namespace root (util-linux ≥ 2.38; older: namespace root, uid 0) | `/work`, `HOME=/tmp`, namespace root |
+| `bwrap` | real `$HOME`/`$PWD`, your user, host commands as fallback | `/work`, `HOME=/tmp` |
+| `unshare` | real `$HOME`/`$PWD` (when the rootfs has an empty top-level dir for them, e.g. `/home`; otherwise `$PWD` at `/work` and `HOME=/tmp`), your uid, host commands as fallback | `/work`, `HOME=/tmp`, namespace root |
 | `loader` | host process, no sandbox | not enforced |
 
-In ergonomic mode, `$PATH` is the Graft entries (scripts, inputs, tool shims), then
-`/usr/local/bin:/usr/bin:/bin` of the composed env, then the directories from your own `$PATH`
-that live under `$HOME` or `$PWD` (e.g. `~/.local/bin`, `~/.cargo/bin` exported by
-`.bashrc`/`.zshrc`). Other host directories are not kept: inside the sandbox `/usr/bin` is the
-composed env, so a host-only program such as `/usr/bin/nvim` is not there. To keep your editor,
-either add it to the env, or use `graft develop --host` (your own shell, host `$PATH` and programs,
-with the env's root binaries, `vars`, `hook` and `scripts` in front, like `eval "$(graft env)"`;
-not combinable with `--pure`). `graft env` exports zero-patch host shims, `vars`,
+Host commands need util-linux ≥ 2.38 (`unshare --map-user`); without it, `$PATH` instead keeps
+the directories from your own `$PATH` under `$HOME`/`$PWD`. `graft develop --host` goes the
+other way: your own shell and host `$PATH`, with the env's root binaries, `vars`, `hook` and
+`scripts` in front, like `eval "$(graft env)"` (not combinable with `--pure`). Debian packages
+expect their files under `/usr`, so an env's interpreters (e.g. Ruby's standard library) and
+headers are only complete in the sandbox. `graft env` exports zero-patch host shims, `vars`,
 `PKG_CONFIG_PATH`, `scripts`, and `hook` directly into your existing shell or `direnv`
 (`--direnv`, `--shell bash|zsh|fish|json`). When a file defines both `let default = build { ... }`
 and `let dev = shell { ... }`, `graft build`/`install` pick `default` while `graft develop`/
