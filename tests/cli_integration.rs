@@ -267,6 +267,19 @@ let default = shell {
         String::from_utf8_lossy(&si.stderr)
     );
 
+    // Reinstalling the identical binary is a no-op, not a new generation.
+    let si_again = Command::new(graft_bin())
+        .arg("self-install")
+        .env("GRAFT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(si_again.status.success());
+    assert!(
+        String::from_utf8_lossy(&si_again.stdout).contains("already installed and up to date"),
+        "{}",
+        String::from_utf8_lossy(&si_again.stdout)
+    );
+
     let rm = Command::new(graft_bin())
         .args(["remove", "graft"])
         .env("GRAFT_STORE", &store)

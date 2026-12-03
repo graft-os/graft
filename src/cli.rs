@@ -399,9 +399,12 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Self-host: install `graft` itself into CAS and `~/.graft/profile/bin/graft`
+    /// Self-host: install `graft` itself into CAS and `~/.graft/profile/bin/graft`.
+    /// Run from an installed copy inside a graft checkout, it builds and installs that checkout;
+    /// an unchanged binary creates no new generation
     SelfInstall {
-        /// Build a fresh optimized release binary with `cargo build --release` before installing
+        /// Build a fresh optimized release binary of the enclosing graft checkout with
+        /// `cargo build --release` before installing
         #[arg(long)]
         release: bool,
     },
