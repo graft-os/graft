@@ -365,6 +365,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "hex",
+ "libc",
  "lzma-rs",
  "ruzstd",
  "serde",

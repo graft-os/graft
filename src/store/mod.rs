@@ -17,7 +17,7 @@ use tar::{Archive, EntryType};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn next_tmp_tag() -> String {
+pub(crate) fn next_tmp_tag() -> String {
     format!(
         "{}-{}",
         std::process::id(),

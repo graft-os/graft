@@ -158,19 +158,22 @@ By default, `graft develop` is loosely isolated so things work out of the box: t
 (compilers, interpreters, headers, libraries) runs in the FHS sandbox, while your real `$HOME`
 and `$PWD`, host `/etc` identity/DNS files, `SSH_AUTH_SOCK`, your own uid, and the host's
 programs stay available. Any command the env does not provide (an editor in the host's
-`/usr/bin`, tools in `~/.local/bin`, ...) runs on the host: the host root is mounted at
-`/graft-host`, and a directory of wrappers sits last on `$PATH`, so env commands always win.
-Pass `--pure` for strict isolation (`/work`, `HOME=/tmp`, `--clearenv`, no host access).
+`/usr/bin`, tools in `~/.local/bin`, ...) runs on the host: a directory of wrappers sits last on
+`$PATH` (so env commands always win), and each wrapper asks `graft develop`, still running
+outside the sandbox, to start the command on the host with the same terminal/pipes, working
+directory and process group. This needs no extra privileges. The host root is also mounted at
+`/graft-host`. Note that `/tmp` inside the sandbox is private, while host commands see the
+host's `/tmp`. Pass `--pure` for strict isolation (`/work`, `HOME=/tmp`, `--clearenv`, no host access).
 The banner reports the effective mode:
 
 | backend | default (`develop`) | `--pure` |
 |---|---|---|
 | `bwrap` | real `$HOME`/`$PWD`, your user, host commands as fallback | `/work`, `HOME=/tmp` |
-| `unshare` | real `$HOME`/`$PWD` (when the rootfs has an empty top-level dir for them, e.g. `/home`; otherwise `$PWD` at `/work` and `HOME=/tmp`), your uid, host commands as fallback | `/work`, `HOME=/tmp`, namespace root |
+| `unshare` | real `$HOME`/`$PWD` (when the rootfs has an empty top-level dir for them, e.g. `/home`; otherwise `$PWD` at `/work` and `HOME=/tmp`), your uid (util-linux ≥ 2.38), host commands as fallback | `/work`, `HOME=/tmp`, namespace root |
 | `loader` | host process, no sandbox | not enforced |
 
-Host commands need util-linux ≥ 2.38 (`unshare --map-user`); without it, `$PATH` instead keeps
-the directories from your own `$PATH` under `$HOME`/`$PWD`. `graft develop --host` goes the
+If host commands are unavailable (unknown host dynamic loader), `$PATH` instead keeps the
+directories from your own `$PATH` under `$HOME`/`$PWD`. `graft develop --host` goes the
 other way: your own shell and host `$PATH`, with the env's root binaries, `vars`, `hook` and
 `scripts` in front, like `eval "$(graft env)"` (not combinable with `--pure`). Debian packages
 expect their files under `/usr`, so an env's interpreters (e.g. Ruby's standard library) and

@@ -1,3 +1,4 @@
+pub mod hostexec;
 pub mod launch;
 pub mod passthrough;
 pub mod sandbox;
@@ -1749,14 +1750,24 @@ fn exec_in_rootfs_internal(
     match backend {
         IsolationBackend::Bubblewrap => {
             let mut cmd = Command::new("bwrap");
+            // Host-command broker (kept alive until bwrap exits) and its socket inside.
+            let mut bwrap_broker: Option<hostexec::Broker> = None;
+            let mut host_sock_arg: Option<String> = None;
             if !opts.pure {
                 let host_home = std::env::var_os("HOME").map(PathBuf::from);
                 let ssh_sock = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from);
                 let store_root = crate::store::Store::default_root();
                 let envs_root = store_root.join("envs");
-                let host_bin_dir = bwrap_host_passthrough_available()
-                    .then(|| passthrough::prepare_host_bin_dir(&store_root, true))
+                let broker = bwrap_host_passthrough_available()
+                    .then(|| hostexec::Broker::start(&hostexec::Broker::default_parent()))
                     .flatten();
+                let host_bin_dir = broker
+                    .as_ref()
+                    .and_then(|_| passthrough::prepare_host_bin_dir(&store_root));
+                if let (Some(b), Some(_)) = (&broker, &host_bin_dir) {
+                    host_sock_arg = Some(passthrough::inside(b.socket()));
+                }
+                bwrap_broker = broker;
                 let bwrap_args = build_ergonomic_bwrap_args(
                     rootfs,
                     &cwd,
@@ -1869,7 +1880,11 @@ fn exec_in_rootfs_internal(
                 }
             }
 
+            if let Some(sock) = host_sock_arg {
+                cmd.arg("--setenv").arg("GRAFT_HOST_SOCK").arg(sock);
+            }
             cmd.arg("--").arg(program).args(args);
+            let _keep_broker = bwrap_broker;
             cmd.status()
                 .map_err(|e| format!("failed spawning bwrap: {}", e))
         }
@@ -1879,13 +1894,23 @@ fn exec_in_rootfs_internal(
             } else {
                 let mut dev = plan_unshare_dev(rootfs, &cwd);
                 if dev.host_root.is_some() {
-                    dev.host_bin_dir = passthrough::prepare_host_bin_dir(
-                        &crate::store::Store::default_root(),
-                        dev.identity.is_some(),
-                    );
+                    dev.host_bin_dir =
+                        passthrough::prepare_host_bin_dir(&crate::store::Store::default_root());
                 }
                 Some(dev)
             };
+            // Runs host commands for the wrappers while the shell is alive (dropped after).
+            let broker = dev
+                .as_ref()
+                .filter(|d| d.host_bin_dir.is_some())
+                .and_then(|_| hostexec::Broker::start(&hostexec::Broker::default_parent()));
+            let dev = dev.map(|mut d| {
+                d.host_sock = broker.as_ref().map(|b| b.socket().to_path_buf());
+                if d.host_sock.is_none() {
+                    d.host_bin_dir = None;
+                }
+                d
+            });
             let chroot_bin = resolve_unshare_program(rootfs, program, scripts_dir, shim_dir)?;
             exec_via_unshare(
                 rootfs,
@@ -2039,6 +2064,8 @@ pub struct UnshareDev {
     pub host_root: Option<HostRoot>,
     /// Wrappers for host commands (host path), last on `$PATH`.
     pub host_bin_dir: Option<PathBuf>,
+    /// The host-command broker's socket (host path).
+    pub host_sock: Option<PathBuf>,
 }
 
 /// Host tools used to keep the host root reachable from an unshare sandbox.
@@ -2077,14 +2104,13 @@ pub fn plan_unshare_dev(rootfs: &Path, cwd: &Path) -> UnshareDev {
         binds: passthrough::plan_real_path_binds(rootfs, home.as_deref(), cwd),
         host_root,
         host_bin_dir: None,
+        host_sock: None,
     }
 }
 
 /// Whether ergonomic bwrap can offer host-command wrappers (see [`passthrough`]).
 fn bwrap_host_passthrough_available() -> bool {
-    unshare_supports_map_user()
-        && passthrough::host_loader().is_some()
-        && passthrough::host_tool("unshare").is_some()
+    passthrough::host_loader().is_some()
 }
 
 /// Variables the host-command dispatcher reads: the host `$PATH`, working directory (to map
@@ -2151,7 +2177,7 @@ pub fn describe_dev_shell(
             } else {
                 "$PWD at /work"
             };
-            let passthrough = plan.host_root.is_some() && unshare_supports_map_user();
+            let passthrough = plan.host_root.is_some();
             let mode = format!(
                 "ergonomic ({} & {}{})",
                 home,
@@ -2420,13 +2446,14 @@ fn exec_via_unshare(
                 cmd.env("SSH_AUTH_SOCK", sock);
             }
         }
-        if d.host_bin_dir.is_some() {
+        if let (Some(_), Some(sock)) = (&d.host_bin_dir, &d.host_sock) {
             host_passthrough_env(
                 &mut |k, v| {
                     cmd.env(k, v);
                 },
                 cwd,
             );
+            cmd.env("GRAFT_HOST_SOCK", passthrough::inside(sock));
         }
     }
     if !extra_vars.contains_key("LANG") {

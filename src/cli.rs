@@ -464,6 +464,12 @@ pub enum Commands {
         /// Target shell (`bash`, `zsh`, or `fish`)
         shell: String,
     },
+    /// Internal entrypoint used by devshell host-command wrappers
+    #[command(name = "__host-exec", hide = true)]
+    HostExec {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        argv: Vec<String>,
+    },
     /// Internal entrypoint used by `isolate(...)` shim wrappers
     #[command(name = "__exec-rootfs", hide = true)]
     ExecRootfs {
