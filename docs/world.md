@@ -18,7 +18,7 @@ graft add npm:pnpm           a global npm CLI (or just `npm install -g pnpm`)
 graft add apt:htop           sudo apt install htop, then record
 graft add cargo:cargo-nextest
 graft remove npm:pnpm        uninstall, then drop from the record
-graft remove claude --purge  run its uninstaller or delete what it owns (and, with --purge, its settings)
+graft remove claude --purge  run its uninstaller or trash what it owns (and, with --purge, its settings)
 graft forget apt:htop        drop from the record, leave it installed
 graft apply [--dry-run]      install whatever the record has and the machine lacks
 ```
@@ -81,8 +81,10 @@ graft adopt codex --installer '<the command you installed it with>'
 graft adopt mytool --owns ~/.local/bin/mytool --owns ~/.local/share/mytool
 ```
 
-`graft remove` shows what it will run and delete and asks first (`--yes` skips the question). It
-refuses paths outside `$HOME` and shared directories such as `~/.local/bin` or `~/.config`.
+`graft remove` shows what it will run and move to graft's trash and asks first (`--yes` skips the
+question); `graft home restore` undoes it until `graft home empty-trash`. It refuses paths outside
+`$HOME` and shared directories such as `~/.local/bin` or `~/.config`. See
+[home-files.md](home-files.md) for the rest of `$HOME`.
 
 ### `npm install -g` keeps working
 

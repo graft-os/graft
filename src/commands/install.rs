@@ -231,6 +231,21 @@ pub fn cmd_home(action: HomeAction) -> Result<ExitCode, String> {
         HomeAction::Status { all, json, no_size } => {
             return super::home_files::cmd_home_status(all, json, !no_size);
         }
+        HomeAction::Claim { path, owner } => {
+            return super::home_files::cmd_home_claim(&path, &owner);
+        }
+        HomeAction::Unclaim { paths } => return super::home_files::cmd_home_unclaim(&paths),
+        HomeAction::Clean {
+            paths,
+            cache,
+            dry_run,
+            yes,
+        } => return super::home_files::cmd_home_clean(&paths, cache, dry_run, yes),
+        HomeAction::Trash { json } => return super::home_files::cmd_home_trash(json),
+        HomeAction::Restore { id } => return super::home_files::cmd_home_restore(id.as_deref()),
+        HomeAction::EmptyTrash { older_than, yes } => {
+            return super::home_files::cmd_home_empty_trash(older_than, yes);
+        }
         HomeAction::Switch {
             file,
             target,

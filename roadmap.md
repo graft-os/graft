@@ -113,6 +113,12 @@ under `/lib` or `/usr/lib` and maps musl Void hosts to `void:musl:<arch>`.
 - `graft adopt` knows four tools (`rustup`, `claude`, `codex`, `agy`); `codex` and `agy` have no
   recorded installer yet.
 - npm flags that take a value (`--registry URL`) are read as package names by the shim.
+- `graft home status` knows owners from a hand-written catalog (`src/world/catalog.rs`); importing
+  a community database such as xdg-ninja's would cover far more programs.
+- The trash lives in the graft store, so cleaning only frees space after `graft home empty-trash`,
+  and an entry on another filesystem than the store cannot be moved.
+- Owners are inferred, never observed: a program run through `graft run` could get its own home
+  view (as Flatpak does with `~/.var/app`) so its files are attributed exactly.
 
 ## P2: Robustness and maintenance
 

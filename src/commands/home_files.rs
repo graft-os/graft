@@ -1,11 +1,16 @@
 //! `graft home status`: who owns the dotfiles and XDG directories in `$HOME`.
 
+use super::world as world_cmd;
 use graft::home::HomeManager;
 use graft::store::Store;
+use graft::store::StoreLock;
 use graft::world::dotfiles::{self, human_size, Context, DotEntry, Kind, Owner};
+use graft::world::node::WorldDirs;
+use graft::world::presets;
+use graft::world::trash::Trash;
 use graft::world::{self, home_dir};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 /// Files written by the active `graft home switch` generation.
@@ -145,5 +150,252 @@ pub fn cmd_home_status(all: bool, json: bool, sizes: bool) -> Result<ExitCode, S
             caches.len()
         );
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------- claim / clean / trash
+
+/// Makes `p` absolute (relative to the current directory, `~/` expanded) and lexically clean.
+pub fn absolutize(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    let p = if s == "~" || s.starts_with("~/") {
+        world::expand_home(&s)
+    } else if p.is_relative() {
+        std::env::current_dir().unwrap_or_default().join(p)
+    } else {
+        p.to_path_buf()
+    };
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn world_lock() -> Result<StoreLock, String> {
+    let store = Store::open(Store::default_root())?;
+    let dirs = WorldDirs::open(&store)?;
+    StoreLock::acquire(dirs.lock_path())
+}
+
+pub fn cmd_home_claim(path: &Path, owner: &str) -> Result<ExitCode, String> {
+    let owner = owner.trim();
+    if owner.is_empty() {
+        return Err("owner must not be empty (a tool such as `agy`, `apt:<pkg>`, or a label such as `keep`)".into());
+    }
+    let abs = absolutize(path);
+    if !abs.starts_with(home_dir()) || abs == home_dir() {
+        return Err(format!("{} is not inside $HOME", abs.display()));
+    }
+    let _lock = world_lock()?;
+    let wpath = world::world_path();
+    let mut record = world::load(&wpath)?;
+    let key = world::contract_home(&abs);
+    if abs.symlink_metadata().is_err() {
+        println!("note: {} does not exist (claimed anyway)", key);
+    }
+    let kind = if record.vendor.contains_key(owner) || presets::find(owner).is_some() {
+        "tool: an orphan once it is uninstalled; `graft remove <tool> --purge` takes it too"
+    } else if owner.starts_with("apt:") {
+        "Debian package: an orphan once it is uninstalled"
+    } else {
+        "label: never reported as an orphan"
+    };
+    record.files.insert(key.clone(), owner.to_string());
+    world::save(&wpath, &record)?;
+    println!("CLAIMED {} -> {} ({})", key, owner, kind);
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn cmd_home_unclaim(paths: &[PathBuf]) -> Result<ExitCode, String> {
+    let _lock = world_lock()?;
+    let wpath = world::world_path();
+    let mut record = world::load(&wpath)?;
+    for p in paths {
+        let key = world::contract_home(&absolutize(p));
+        if record.files.remove(&key).is_some() {
+            println!("UNCLAIMED {}", key);
+        } else {
+            println!("{} is not claimed", key);
+        }
+    }
+    world::save(&wpath, &record)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn cmd_home_clean(
+    paths: &[PathBuf],
+    cache: bool,
+    dry_run: bool,
+    yes: bool,
+) -> Result<ExitCode, String> {
+    let store_root = Store::default_root();
+    let mut targets: Vec<(PathBuf, u64, String)> = Vec::new();
+    if paths.is_empty() || cache {
+        let (_, entries) = scan(true)?;
+        for e in entries {
+            let pick_orphan = paths.is_empty() && e.orphan;
+            let pick_cache = cache && e.kind == Kind::Cache;
+            if pick_orphan || pick_cache {
+                let why = if pick_orphan {
+                    e.note.clone().unwrap_or_else(|| "orphan".into())
+                } else {
+                    format!("cache ({})", e.owner.label())
+                };
+                targets.push((e.path, e.size, why));
+            }
+        }
+    }
+    for p in paths {
+        let abs = absolutize(p);
+        if abs.symlink_metadata().is_err() {
+            return Err(format!("{} does not exist", abs.display()));
+        }
+        targets.push((abs.clone(), dotfiles::disk_usage(&abs), "requested".into()));
+    }
+    targets.sort_by(|a, b| a.0.cmp(&b.0));
+    targets.dedup_by(|a, b| a.0 == b.0);
+    let roots: Vec<PathBuf> = targets.iter().map(|t| t.0.clone()).collect();
+    targets.retain(|t| !roots.iter().any(|r| *r != t.0 && t.0.starts_with(r)));
+    for (p, _, _) in &targets {
+        if world_cmd::is_protected(p) || p.starts_with(&store_root) || store_root.starts_with(p) {
+            return Err(format!(
+                "refusing to clean {} (outside $HOME, a shared directory, or graft's own store)",
+                p.display()
+            ));
+        }
+    }
+
+    if targets.is_empty() {
+        println!(
+            "Nothing to clean: no orphans{}.",
+            if cache { " or caches" } else { "" }
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let total: u64 = targets.iter().map(|t| t.1).sum();
+    println!("To the trash ({}):", human_size(total));
+    for (p, size, why) in &targets {
+        println!(
+            "  {:<40} {:>6}  {}",
+            world::contract_home(p),
+            human_size(*size),
+            why
+        );
+    }
+    if cache {
+        println!("Programs recreate caches as needed; close the ones you are using first.");
+    }
+    if dry_run {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !world_cmd::confirm("Move these to the trash?", yes)? {
+        return Err("aborted".into());
+    }
+    let list: Vec<PathBuf> = targets.into_iter().map(|t| t.0).collect();
+    let reason = if paths.is_empty() {
+        format!("graft home clean{}", if cache { " --cache" } else { "" })
+    } else {
+        "graft home clean <paths>".to_string()
+    };
+    world_cmd::trash_paths(&list, &reason)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn cmd_home_trash(json: bool) -> Result<ExitCode, String> {
+    let trash = Trash::open(&Store::default_root());
+    let batches = trash.list();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&batches).unwrap_or_default()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if batches.is_empty() {
+        println!("The trash is empty.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let offset = dotfiles::local_utc_offset();
+    let mut total = 0;
+    for b in &batches {
+        let bytes: u64 = b.items.iter().map(|i| i.size).sum();
+        total += bytes;
+        println!(
+            "{}  {}  {:>6}  {}",
+            b.id,
+            dotfiles::format_datetime(b.created, offset),
+            human_size(bytes),
+            b.reason
+        );
+        for it in &b.items {
+            println!(
+                "    {:<40} {:>6}",
+                world::contract_home(&it.original),
+                human_size(it.size)
+            );
+        }
+    }
+    println!(
+        "{} batch(es), {}: `graft home restore [<id>]` puts one back, `graft home empty-trash` deletes them",
+        batches.len(),
+        human_size(total)
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn cmd_home_restore(id: Option<&str>) -> Result<ExitCode, String> {
+    let trash = Trash::open(&Store::default_root());
+    let id = id.unwrap_or("latest");
+    let batch = trash.find(id)?;
+    let report = trash.restore(&batch.id)?;
+    for p in &report.restored {
+        println!("RESTORED {}", world::contract_home(p));
+    }
+    for p in &report.skipped {
+        println!(
+            "kept in the trash: {} exists again (move it away and run `graft home restore {}`)",
+            world::contract_home(p),
+            batch.id
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn cmd_home_empty_trash(older_than_days: Option<u64>, yes: bool) -> Result<ExitCode, String> {
+    let trash = Trash::open(&Store::default_root());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let age = older_than_days.map(|d| d as i64 * 86400);
+    let doomed: Vec<_> = trash
+        .list()
+        .into_iter()
+        .filter(|b| age.is_none_or(|a| now - b.created >= a))
+        .collect();
+    if doomed.is_empty() {
+        println!("Nothing to delete.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let bytes: u64 = doomed.iter().flat_map(|b| &b.items).map(|i| i.size).sum();
+    if !world_cmd::confirm(
+        &format!(
+            "Permanently delete {} trash batch(es) ({})?",
+            doomed.len(),
+            human_size(bytes)
+        ),
+        yes,
+    )? {
+        return Err("aborted".into());
+    }
+    let (n, freed) = trash.empty(age)?;
+    println!("Deleted {} batch(es), freed {}.", n, human_size(freed));
     Ok(ExitCode::SUCCESS)
 }

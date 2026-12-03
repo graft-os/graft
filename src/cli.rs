@@ -472,7 +472,8 @@ pub enum Commands {
         #[command(subcommand)]
         action: ProfileAction,
     },
-    /// Declarative Home Manager (`home { username, packages, builds, files, vars }`)
+    /// Your home directory: who owns each dotfile (`status`, `claim`, `clean`, `restore`), and the
+    /// declarative Home Manager (`home { username, packages, builds, files, vars }`)
     Home {
         #[command(subcommand)]
         action: HomeAction,
@@ -575,6 +576,49 @@ pub enum HomeAction {
         /// Skip measuring disk usage (faster)
         #[arg(long)]
         no_size: bool,
+    },
+    /// Record who owns a file in `$HOME` (a tool such as `agy`, `apt:<pkg>`, or any label such as `keep`)
+    Claim {
+        /// The file or directory (e.g. `~/.gemini`)
+        path: PathBuf,
+        /// Its owner: a tool name, `apt:<pkg>`, or a free label
+        owner: String,
+    },
+    /// Drop claims from the world record
+    Unclaim {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Move orphaned entries (or `--cache`, or the given paths) to graft's trash
+    Clean {
+        /// Specific entries to move to the trash instead of the orphans
+        paths: Vec<PathBuf>,
+        /// Also move every cache (`~/.cache/*`, shader caches) to the trash
+        #[arg(long)]
+        cache: bool,
+        /// Show what would move without moving anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not ask first
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// List what `graft home clean` and `graft remove` moved to the trash
+    Trash {
+        /// Emit the trash as machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Put a trash batch back where it was (default: the latest)
+    Restore { id: Option<String> },
+    /// Permanently delete trash batches
+    EmptyTrash {
+        /// Only batches older than this many days
+        #[arg(long, value_name = "DAYS")]
+        older_than: Option<u64>,
+        /// Do not ask first
+        #[arg(short, long)]
+        yes: bool,
     },
     /// Build and atomically switch to a declarative `home { ... }` generation
     Switch {

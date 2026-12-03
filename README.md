@@ -226,6 +226,8 @@ npm install -g typescript                # the graft-managed npm records this as
 cargo run -- remove claude               # run its uninstaller or delete the paths it owns
 cargo run -- apply --dry-run             # what a new machine would install from the record
 cargo run -- home status                 # who owns every dotfile in ~, ~/.config, ~/.local, ~/.cache (docs/home-files.md)
+cargo run -- home claim ~/.gemini agy    # teach it what it cannot work out
+cargo run -- home clean --cache          # orphans and caches -> trash (`home restore` undoes it)
 
 # 9b. Other ecosystems: Nix binary cache, CachyOS, Ubuntu, extra repos, PKGBUILDs
 cargo run -- run nix#jq -- --version            # cache.nixos.org, no Nix required

@@ -127,7 +127,7 @@ fn sh(script: &str, what: &str) -> Result<(), String> {
     run(Command::new("sh").arg("-c").arg(script), what)
 }
 
-fn confirm(question: &str, yes: bool) -> Result<bool, String> {
+pub(crate) fn confirm(question: &str, yes: bool) -> Result<bool, String> {
     if yes {
         return Ok(true);
     }
@@ -144,7 +144,7 @@ fn confirm(question: &str, yes: bool) -> Result<bool, String> {
 }
 
 /// Paths `graft remove` refuses to delete even if a vendor entry lists them.
-fn is_protected(p: &Path) -> bool {
+pub(crate) fn is_protected(p: &Path) -> bool {
     let home = home_dir();
     if !p.starts_with(&home) || p == home {
         return true;
@@ -725,11 +725,39 @@ pub fn cmd_remove(raw: &str, yes: bool, purge: bool) -> Result<ExitCode, String>
             println!("REMOVED cargo:{}", c);
         }
         Spec::Apt(p) => {
+            // Entries named after the package (`~/.config/<pkg>`) are matched to it by name
+            // while it is installed; remember them before it goes.
+            let named: Vec<PathBuf> = if purge {
+                super::home_files::scan(false)
+                    .map(|(_, es)| {
+                        es.into_iter()
+                            .filter(|e| e.owner == graft::world::dotfiles::Owner::Apt(p.clone()))
+                            .map(|e| e.path)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             apt(
                 if purge { "purge" } else { "remove" },
                 std::slice::from_ref(p),
             )?;
             println!("REMOVED apt:{}", p);
+            if purge {
+                let mut left = named;
+                left.extend(apt_leftovers(p));
+                let left = top_level_existing(left);
+                if !left.is_empty() {
+                    println!("Its files in your home:");
+                    for x in &left {
+                        println!("  trash    {}", contract_home(x));
+                    }
+                    if confirm("Move them to the trash?", yes)? {
+                        trash_paths(&left, &format!("graft remove apt:{} --purge", p))?;
+                    }
+                }
+            }
         }
         Spec::Vendor(name) => {
             let entry = ctx
@@ -744,7 +772,19 @@ pub fn cmd_remove(raw: &str, yes: bool, purge: bool) -> Result<ExitCode, String>
                         name
                     )
                 })?;
-            remove_vendor(name, &entry, yes, purge)?;
+            let claimed: Vec<String> = ctx
+                .world
+                .files
+                .iter()
+                .filter(|(_, owner)| *owner == name)
+                .map(|(p, _)| p.clone())
+                .collect();
+            remove_vendor(name, &entry, &claimed, yes, purge)?;
+            if purge {
+                for p in &claimed {
+                    ctx.world.files.remove(p);
+                }
+            }
         }
     }
     if ctx.world.remove(&spec) {
@@ -758,24 +798,57 @@ pub fn cmd_remove(raw: &str, yes: bool, purge: bool) -> Result<ExitCode, String>
     Ok(ExitCode::SUCCESS)
 }
 
-fn remove_vendor(name: &str, entry: &VendorEntry, yes: bool, purge: bool) -> Result<(), String> {
+/// Drops paths that do not exist or sit inside another listed path.
+fn top_level_existing(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.retain(|p| p.symlink_metadata().is_ok());
+    paths.sort();
+    paths.dedup();
+    let roots = paths.clone();
+    paths.retain(|p| !roots.iter().any(|r| r != p && p.starts_with(r)));
+    paths
+}
+
+/// Moves files to graft's trash (`graft home restore` brings them back).
+pub(crate) fn trash_paths(paths: &[PathBuf], reason: &str) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let trash = graft::world::trash::Trash::open(&Store::default_root());
+    let batch = trash.put(paths, reason)?;
+    let bytes: u64 = batch.items.iter().map(|i| i.size).sum();
+    let n = batch.items.len();
+    println!(
+        "  moved {} entr{} ({}) to the trash as {}: `graft home restore {}` puts {} back, `graft home empty-trash` frees the space",
+        n,
+        if n == 1 { "y" } else { "ies" },
+        graft::world::dotfiles::human_size(bytes),
+        batch.id,
+        batch.id,
+        if n == 1 { "it" } else { "them" }
+    );
+    Ok(())
+}
+
+fn remove_vendor(
+    name: &str,
+    entry: &VendorEntry,
+    claimed: &[String],
+    yes: bool,
+    purge: bool,
+) -> Result<(), String> {
     let mut paths: Vec<PathBuf> = Vec::new();
     if entry.uninstall.is_empty() {
         paths.extend(entry.owns.iter().map(|p| expand_home(p)));
     }
     if purge {
         paths.extend(entry.data.iter().map(|p| expand_home(p)));
+        paths.extend(claimed.iter().map(|p| expand_home(p)));
     }
-    paths.retain(|p| p.symlink_metadata().is_ok());
-    paths.sort();
-    paths.dedup();
-    // Drop paths already covered by a parent in the list.
-    let roots: Vec<PathBuf> = paths.clone();
-    paths.retain(|p| !roots.iter().any(|r| r != p && p.starts_with(r)));
+    let paths = top_level_existing(paths);
     for p in &paths {
         if is_protected(p) {
             return Err(format!(
-                "refusing to delete {} for '{}' (outside $HOME or a shared directory); fix its `owns`/`data` in the record",
+                "refusing to remove {} for '{}' (outside $HOME or a shared directory); fix its `owns`/`data` in the record",
                 p.display(),
                 name
             ));
@@ -790,13 +863,22 @@ fn remove_vendor(name: &str, entry: &VendorEntry, yes: bool, purge: bool) -> Res
         println!("  run      {}", entry.uninstall);
     }
     for p in &paths {
-        println!("  delete   {}", contract_home(p));
+        println!("  trash    {}", contract_home(p));
     }
-    if !purge && !entry.data.is_empty() {
-        println!(
-            "  keep     {} (add --purge to delete settings too)",
-            entry.data.join(", ")
-        );
+    if !purge {
+        let kept: Vec<String> = entry
+            .data
+            .iter()
+            .chain(claimed)
+            .filter(|p| expand_home(p).symlink_metadata().is_ok())
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            println!(
+                "  keep     {} (add --purge to remove settings too)",
+                kept.join(", ")
+            );
+        }
     }
     if !confirm("Proceed?", yes)? {
         return Err("aborted".into());
@@ -804,21 +886,39 @@ fn remove_vendor(name: &str, entry: &VendorEntry, yes: bool, purge: bool) -> Res
     if !entry.uninstall.is_empty() {
         sh(&entry.uninstall, &format!("uninstalling {}", name))?;
     }
-    for p in &paths {
-        let res = if p.is_dir()
-            && !p
-                .symlink_metadata()
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-        {
-            std::fs::remove_dir_all(p)
-        } else {
-            std::fs::remove_file(p)
-        };
-        res.map_err(|e| format!("delete {}: {}", p.display(), e))?;
-    }
+    // The uninstaller may already have deleted some of them.
+    let paths = top_level_existing(paths);
+    trash_paths(
+        &paths,
+        &format!(
+            "graft remove {}{}",
+            name,
+            if purge { " --purge" } else { "" }
+        ),
+    )?;
     println!("REMOVED {}", name);
     Ok(())
+}
+
+/// After `apt purge <pkg>`: home entries that only that package explained.
+fn apt_leftovers(pkg: &str) -> Vec<PathBuf> {
+    use graft::world::catalog;
+    use graft::world::dotfiles::Owner;
+    let Ok((_, entries)) = super::home_files::scan(false) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter(|e| e.orphan)
+        .filter(|e| match &e.owner {
+            Owner::Claimed(l) => l.strip_prefix("apt:") == Some(pkg),
+            Owner::Group(g) => catalog::GROUPS
+                .iter()
+                .any(|gr| gr.label == g && gr.apt.contains(&pkg)),
+            _ => false,
+        })
+        .map(|e| e.path)
+        .collect()
 }
 
 // ---------------------------------------------------------------- apply

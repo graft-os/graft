@@ -468,6 +468,19 @@ pub fn format_date(t: i64, offset: i64) -> String {
     format!("{:04}-{:02}-{:02}", y, m, d)
 }
 
+/// Seconds since the epoch -> `YYYY-MM-DD HH:MM:SS` in local time.
+pub fn format_datetime(t: i64, offset: i64) -> String {
+    let local = t + offset;
+    let secs = local.rem_euclid(86400);
+    format!(
+        "{} {:02}:{:02}:{:02}",
+        format_date(t, offset),
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
 /// `1536` -> `1.5K`.
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
@@ -495,6 +508,7 @@ mod tests {
         let t = parse_local_datetime("2026-12-01  18:45:30").unwrap();
         assert_eq!(format_date(t, 0), "2026-12-01");
         assert_eq!(format_date(t, 9 * 3600), "2026-12-02");
+        assert_eq!(format_datetime(t, 9 * 3600), "2026-12-02 03:45:30");
         assert_eq!(parse_local_datetime("1970-01-01 00:00:00"), Some(0));
         assert_eq!(parse_utc_offset("+0900"), Some(32400));
         assert_eq!(parse_utc_offset("-0330"), Some(-12600));

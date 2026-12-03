@@ -775,7 +775,7 @@ _graft() {
   fi
   case "$words[2]" in
     profile) _values 'profile' list upgrade remove diff prune rollback ;;
-    home) _values 'home' status switch generations rollback diff prune ;;
+    home) _values 'home' status claim unclaim clean trash restore empty-trash switch generations rollback diff prune ;;
     store) _values 'store' verify clean-cache ;;
     completions) _values 'shell' bash zsh fish ;;
     *) _files ;;
@@ -788,7 +788,7 @@ compdef _graft graft
         "fish" => Ok(r#"set -l graft_cmds check eval lock develop env task run shell build install upgrade remove status add adopt forget apply search info doctor init audit tree self-install profile home gc pkgbuild store fmt repl completions
 complete -c graft -n "not __fish_seen_subcommand_from $graft_cmds" -a "$graft_cmds"
 complete -c graft -n "__fish_seen_subcommand_from profile" -a "list upgrade remove diff prune rollback"
-complete -c graft -n "__fish_seen_subcommand_from home" -a "status switch generations rollback diff prune"
+complete -c graft -n "__fish_seen_subcommand_from home" -a "status claim unclaim clean trash restore empty-trash switch generations rollback diff prune"
 complete -c graft -n "__fish_seen_subcommand_from store" -a "verify clean-cache"
 complete -c graft -n "__fish_seen_subcommand_from completions" -a "bash zsh fish"
 "#

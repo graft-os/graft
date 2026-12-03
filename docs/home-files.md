@@ -44,3 +44,50 @@ owner is known.
 
 Entries under `~/.cache`, and shader caches wherever they are, are **caches**: programs recreate
 them on demand.
+
+## Telling graft what it cannot work out
+
+```bash
+graft home claim ~/.gemini agy        # a tool: an orphan once agy is gone, and removed by `graft remove agy --purge`
+graft home claim ~/.config/foo apt:foo # a Debian package: an orphan once it is uninstalled
+graft home claim ~/.xinputrc keep     # any other label: never an orphan
+graft home unclaim ~/.xinputrc
+```
+
+Claims go into the world record's `files`, next to the rest of what graft knows about the machine:
+
+```ml
+let world = {
+  ...
+  files = {
+    "~/.gemini" = "agy",
+    "~/.xinputrc" = "keep",
+  },
+}
+```
+
+## Cleaning up, without losing anything
+
+```bash
+graft home clean --dry-run     # what would move
+graft home clean               # orphans -> trash
+graft home clean --cache       # also every cache
+graft home clean ~/.foo ~/.config/bar
+graft home trash               # what is in the trash, batch by batch
+graft home restore             # put the latest batch back (or `graft home restore <id>`)
+graft home empty-trash [--older-than 30]
+```
+
+Nothing is deleted directly: entries move to `~/.graft/trash/<id>/` until `graft home empty-trash`.
+graft refuses to clean anything outside `$HOME`, `$HOME` itself, shared directories (`~/.config`,
+`~/.local/bin`, `~/.ssh`, ...) and its own store. An entry whose original path exists again when you
+restore stays in the trash instead of overwriting it.
+
+## Removing a program removes its files
+
+`graft remove` uses the same trash:
+
+- `graft remove claude` moves the program (`owns`) to the trash and keeps its settings.
+- `graft remove claude --purge` also takes its settings (`data`) and every file claimed for it.
+- `graft remove apt:foo --purge` runs `apt purge`, then offers to move the home entries that only
+  `foo` explained (`~/.config/foo`, or a catalog group none of whose packages is left).

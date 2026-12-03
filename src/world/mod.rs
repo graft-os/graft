@@ -12,6 +12,7 @@ pub mod dotfiles;
 pub mod inventory;
 pub mod node;
 pub mod presets;
+pub mod trash;
 
 use crate::lang;
 use serde::{Deserialize, Serialize};
