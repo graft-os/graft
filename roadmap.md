@@ -100,6 +100,20 @@ under `/lib` or `/usr/lib` and maps musl Void hosts to `void:musl:<arch>`.
 
 ---
 
+### World record follow-ups
+`graft status` / `add` / `adopt` / `remove` / `forget` / `apply` (`src/world/`,
+`src/commands/world.rs`, [docs/world.md](docs/world.md)) shipped with these gaps:
+- Node.js tarballs are checked against `SHASUMS256.txt` over HTTPS only; verify
+  `SHASUMS256.txt.sig` against the Node.js release keys, as the distro providers do with `gpgv`.
+- Node.js releases and npm prefixes live under `~/.graft/world`, outside the CAS, and `graft gc`
+  does not know them (unused Node.js releases are pruned by the world commands instead).
+- Rolling back a profile generation can bring back shims whose npm prefix was deleted.
+- `graft install` packages are not in the world record, so `graft apply` does not replay them;
+  recording their `origin` would make one file describe the whole machine.
+- `graft adopt` knows four tools (`rustup`, `claude`, `codex`, `agy`); `codex` and `agy` have no
+  recorded installer yet.
+- npm flags that take a value (`--registry URL`) are read as package names by the shim.
+
 ## P2: Robustness and maintenance
 
 ### RPM dependency semantics are approximated (partially improved)

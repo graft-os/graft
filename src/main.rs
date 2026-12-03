@@ -6,7 +6,7 @@ pub(crate) use commands::{eval_target_with_priority, TargetMode};
 
 use clap::Parser as ClapParser;
 use cli::{parse_env_overrides, Cli, Commands};
-use commands::{exec, install, lang_tools, resolve};
+use commands::{exec, install, lang_tools, resolve, world};
 use graft::profile::ProfileManager;
 use graft::runtime;
 use graft::store::Store;
@@ -185,7 +185,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             install::run_upgrade(name.as_deref(), &store, &profile)?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Remove { name } => {
+        Commands::Remove { name, yes, purge } if world::remove_targets_world(&name) => {
+            world::cmd_remove(&name, yes, purge)
+        }
+        Commands::Remove { name, .. } => {
             let store = Store::open(Store::default_root())?;
             let profile = ProfileManager::open(&store)?;
             let (gen, bins) = profile.remove_package(&name)?;
@@ -195,6 +198,28 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Status { json } => world::cmd_status(json),
+        Commands::Add { specs } => world::cmd_add(&specs),
+        Commands::Adopt {
+            specs,
+            all,
+            installer,
+            uninstall,
+            owns,
+            data,
+        } => world::cmd_adopt(
+            &specs,
+            all,
+            world::AdoptOpts {
+                installer,
+                uninstall,
+                owns,
+                data,
+            },
+        ),
+        Commands::Forget { specs } => world::cmd_forget(&specs),
+        Commands::Apply { dry_run, yes } => world::cmd_apply(dry_run, yes),
+        Commands::NpmGlobal { args } => world::cmd_npm_global(&args),
         Commands::Search {
             query,
             registry: reg_spec,

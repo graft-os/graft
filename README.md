@@ -21,6 +21,8 @@ Nix proved that purely functional, declarative environments are the right founda
 
 📖 **Language reference:** [docs/language.md](docs/language.md) — syntax, types, records/`self`/`super`, every builtin, and tooling.
 
+📖 **Machine record:** [docs/world.md](docs/world.md) — `graft status` / `add` / `adopt` / `apply`: install with ordinary commands (apt, cargo, Node.js, `npm install -g`, self-updating tools like rustup or Claude Code) and graft writes down what you asked for.
+
 ---
 
 ## Architecture
@@ -215,6 +217,14 @@ cargo run -- gc --keep-generations 1     # prune old generations and reclaim CAS
 cargo run -- self-install
 # Or build & install graft from its self-hosting recipe:
 # graft install graft.graft
+
+# 9a. Keep track of what you install outside devshells (docs/world.md)
+cargo run -- status                      # tracked / untracked / missing (apt, cargo, npm -g, ~/.local/bin, ...)
+cargo run -- adopt --all                 # record what is already installed in ~/.config/graft/world.graft
+cargo run -- add node@24 npm:pnpm        # nodejs.org build + isolated global npm tool, both recorded
+npm install -g typescript                # the graft-managed npm records this as `graft add npm:typescript`
+cargo run -- remove claude               # run its uninstaller or delete the paths it owns
+cargo run -- apply --dry-run             # what a new machine would install from the record
 
 # 9b. Other ecosystems: Nix binary cache, CachyOS, Ubuntu, extra repos, PKGBUILDs
 cargo run -- run nix#jq -- --version            # cache.nixos.org, no Nix required

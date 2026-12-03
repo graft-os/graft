@@ -2,6 +2,7 @@ pub mod exec;
 pub mod install;
 pub mod lang_tools;
 pub mod resolve;
+pub mod world;
 
 use graft::lang;
 use graft::lang::eval::Value;

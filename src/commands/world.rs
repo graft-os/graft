@@ -1,0 +1,1092 @@
+//! `graft status`, `graft add`, `graft adopt`, `graft forget`, `graft apply`, world-aware
+//! `graft remove`, and the hidden `graft __npm-global` used by the npm shim.
+
+use graft::profile::ProfileManager;
+use graft::store::{Store, StoreLock};
+use graft::world::inventory::{self, BinOwner, Inventory};
+use graft::world::node::{self, WorldDirs, WorldState};
+use graft::world::{
+    self, cargo_name, contract_home, expand_home, home_dir, npm_name, presets, Spec, VendorEntry,
+    WorldRecord,
+};
+use std::collections::BTreeMap;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+struct Ctx {
+    profile: ProfileManager,
+    dirs: WorldDirs,
+    path: PathBuf,
+    world: WorldRecord,
+    state: WorldState,
+    _lock: Option<StoreLock>,
+}
+
+impl Ctx {
+    fn open(mutating: bool) -> Result<Ctx, String> {
+        let store = Store::open(Store::default_root())?;
+        let profile = ProfileManager::open(&store)?;
+        let dirs = WorldDirs::open(&store)?;
+        let lock = if mutating {
+            Some(StoreLock::acquire_with_timeout(dirs.lock_path(), None)?)
+        } else {
+            None
+        };
+        let path = world::world_path();
+        let world = world::load(&path)?;
+        let state = dirs.load_state();
+        Ok(Ctx {
+            profile,
+            dirs,
+            path,
+            world,
+            state,
+            _lock: lock,
+        })
+    }
+
+    /// Persists both the record and graft's install state, and drops unused Node.js releases.
+    fn save(&self) -> Result<(), String> {
+        world::save(&self.path, &self.world)?;
+        self.dirs.save_state(&self.state)?;
+        for v in node::prune_node_releases(&self.dirs, &self.state) {
+            println!("  pruned unused Node.js {}", v);
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, spec: &Spec) -> Result<(), String> {
+        if self.world.insert(spec) {
+            println!(
+                "  recorded {} in {}",
+                spec.display(),
+                contract_home(&self.path)
+            );
+        }
+        self.save()
+    }
+
+    /// The Node.js version npm tools should use, installing the default first if needed.
+    fn default_node_version(&mut self) -> Result<String, String> {
+        if let Some(ref n) = self.state.node {
+            if self.dirs.node_dir(&n.version).join("bin/node").is_file() {
+                return Ok(n.version.clone());
+            }
+        }
+        let spec = match self.world.node.clone() {
+            Some(s) => s,
+            None => {
+                println!("No default Node.js yet: adding node@lts first (change it with `graft add node@26`).");
+                "lts".to_string()
+            }
+        };
+        let v = node::install_node(&self.dirs, &self.profile, &mut self.state, &spec)?;
+        println!("INSTALLED Node.js {} (node@{})", v, spec);
+        self.record(&Spec::Node(spec))?;
+        Ok(v)
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(1).map(|u| u == "0"))
+        })
+        .unwrap_or(false)
+}
+
+fn run(cmd: &mut Command, what: &str) -> Result<(), String> {
+    let status = cmd.status().map_err(|e| format!("{}: {}", what, e))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{} failed ({})", what, status))
+    }
+}
+
+fn apt(action: &str, pkgs: &[String]) -> Result<(), String> {
+    let mut cmd = if is_root() {
+        Command::new("apt")
+    } else {
+        let mut c = Command::new("sudo");
+        c.arg("apt");
+        c
+    };
+    cmd.arg(action).args(pkgs);
+    run(&mut cmd, &format!("apt {} {}", action, pkgs.join(" ")))
+}
+
+fn sh(script: &str, what: &str) -> Result<(), String> {
+    println!("  $ {}", script);
+    run(Command::new("sh").arg("-c").arg(script), what)
+}
+
+fn confirm(question: &str, yes: bool) -> Result<bool, String> {
+    if yes {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(format!("{} (re-run with --yes to confirm)", question));
+    }
+    print!("{} [y/N] ", question);
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+}
+
+/// Paths `graft remove` refuses to delete even if a vendor entry lists them.
+fn is_protected(p: &Path) -> bool {
+    let home = home_dir();
+    if !p.starts_with(&home) || p == home {
+        return true;
+    }
+    let mut protected: Vec<PathBuf> = [
+        ".local",
+        ".local/bin",
+        ".local/share",
+        ".config",
+        ".cache",
+        ".ssh",
+        ".gnupg",
+    ]
+    .iter()
+    .map(|d| home.join(d))
+    .collect();
+    protected.extend(inventory::user_bin_dirs());
+    protected.iter().any(|d| d == p)
+}
+
+fn cargo_installed() -> BTreeMap<String, inventory::CargoCrate> {
+    inventory::cargo_installs(&inventory::cargo_home())
+}
+
+// ---------------------------------------------------------------- status
+
+struct Report {
+    untracked: Vec<(String, String, String)>, // (kind, what, hint)
+    missing: Vec<(String, String)>,           // (kind, what)
+}
+
+fn build_report(ctx: &Ctx, inv: &Inventory) -> Report {
+    let w = &ctx.world;
+    let mut untracked = Vec::new();
+    let mut missing = Vec::new();
+
+    for p in &inv.apt_requested {
+        if !w.apt.contains(p) {
+            untracked.push(("apt".into(), p.clone(), format!("graft adopt apt:{}", p)));
+        }
+    }
+    for p in &w.apt {
+        if !inv.apt_installed.contains(p) {
+            missing.push(("apt".into(), p.clone()));
+        }
+    }
+
+    for name in inv.cargo.keys() {
+        if !w.cargo.iter().any(|c| cargo_name(c) == name) {
+            untracked.push((
+                "cargo".into(),
+                name.clone(),
+                format!("graft adopt cargo:{}", name),
+            ));
+        }
+    }
+    for c in &w.cargo {
+        if !inv.cargo.contains_key(cargo_name(c)) {
+            missing.push(("cargo".into(), c.clone()));
+        }
+    }
+
+    for p in &inv.host_npm_global {
+        untracked.push((
+            "npm -g".into(),
+            format!("{} (host npm)", p),
+            format!("graft add npm:{}", p),
+        ));
+    }
+    if let Some(ref spec) = w.node {
+        match ctx.state.node {
+            Some(ref n) if n.spec == *spec => {}
+            _ => missing.push(("node".into(), format!("node@{}", spec))),
+        }
+    }
+    for spec in &w.npm {
+        match ctx.state.npm.get(npm_name(spec)) {
+            Some(st) if st.spec == *spec => {}
+            _ => missing.push(("npm".into(), spec.clone())),
+        }
+    }
+
+    let mut flagged_presets = std::collections::BTreeSet::new();
+    for bin in &inv.user_bins {
+        match inventory::classify_bin(bin, w, inv) {
+            BinOwner::Preset(name) => {
+                if flagged_presets.insert(name.clone()) {
+                    untracked.push((
+                        "tool".into(),
+                        format!("{} ({})", name, contract_home(&bin.path)),
+                        format!("graft adopt {}", name),
+                    ));
+                }
+            }
+            BinOwner::Unknown => untracked.push((
+                "bin".into(),
+                contract_home(&bin.path),
+                format!("graft adopt {}", bin.name),
+            )),
+            _ => {}
+        }
+    }
+    for p in presets::PRESETS {
+        if !w.vendor.contains_key(p.name) && !flagged_presets.contains(p.name) && p.is_installed() {
+            untracked.push((
+                "tool".into(),
+                p.name.to_string(),
+                format!("graft adopt {}", p.name),
+            ));
+        }
+    }
+    for (name, v) in &w.vendor {
+        if !v.owns.is_empty()
+            && !v
+                .owns
+                .iter()
+                .any(|o| expand_home(o).symlink_metadata().is_ok())
+        {
+            missing.push(("tool".into(), name.clone()));
+        }
+    }
+    Report { untracked, missing }
+}
+
+pub fn cmd_status(json: bool) -> Result<ExitCode, String> {
+    let ctx = Ctx::open(false)?;
+    let inv = Inventory::collect();
+    let report = build_report(&ctx, &inv);
+    let profile_extra: Vec<String> = ctx
+        .profile
+        .load_current_manifest()
+        .installed
+        .keys()
+        .filter(|k| *k != "node" && !k.starts_with("npm:"))
+        .cloned()
+        .collect();
+
+    if json {
+        let out = serde_json::json!({
+            "world_file": ctx.path,
+            "world": ctx.world,
+            "installed": {
+                "node": ctx.state.node,
+                "npm": ctx.state.npm,
+                "rustup_toolchains": inv.rustup_toolchains,
+                "graft_profile": profile_extra,
+            },
+            "untracked": report.untracked.iter().map(|(k, w, h)| serde_json::json!({"kind": k, "item": w, "hint": h})).collect::<Vec<_>>(),
+            "missing": report.missing.iter().map(|(k, w)| serde_json::json!({"kind": k, "item": w})).collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let w = &ctx.world;
+    println!("World record: {}", contract_home(&ctx.path));
+    if !ctx.path.exists() {
+        println!("  (not created yet: `graft adopt --all` records what is already installed)");
+    }
+    println!();
+    println!("Tracked");
+    let row =
+        |k: &str, v: String| println!("  {:<8} {}", k, if v.is_empty() { "-".into() } else { v });
+    row(
+        "node",
+        match (&w.node, &ctx.state.node) {
+            (Some(spec), Some(n)) => format!("{} (node@{})", n.version, spec),
+            (Some(spec), None) => format!("node@{} (not installed)", spec),
+            (None, _) => String::new(),
+        },
+    );
+    let default_node = ctx.state.node.as_ref().map(|n| n.version.clone());
+    row(
+        "npm",
+        w.npm
+            .iter()
+            .map(|s| match ctx.state.npm.get(npm_name(s)) {
+                Some(st) if Some(&st.node_version) != default_node.as_ref() => {
+                    format!(
+                        "{} {} (on node {})",
+                        npm_name(s),
+                        st.version,
+                        st.node_version
+                    )
+                }
+                Some(st) => format!("{} {}", npm_name(s), st.version),
+                None => format!("{} (not installed)", s),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    row("cargo", w.cargo.join(", "));
+    row("apt", w.apt.join(", "));
+    row(
+        "tools",
+        w.vendor
+            .keys()
+            .map(|n| {
+                if n == "rustup" && !inv.rustup_toolchains.is_empty() {
+                    format!("rustup [{}]", inv.rustup_toolchains.join(", "))
+                } else {
+                    n.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    if !profile_extra.is_empty() {
+        row(
+            "profile",
+            format!("{} (graft install)", profile_extra.join(", ")),
+        );
+    }
+
+    println!();
+    if report.untracked.is_empty() {
+        println!("Untracked: nothing; everything installed is in the record.");
+    } else {
+        println!("Untracked (installed, but not in the record)");
+        let width = report
+            .untracked
+            .iter()
+            .map(|(_, w, _)| w.len())
+            .max()
+            .unwrap_or(0)
+            .min(48);
+        for (kind, what, hint) in &report.untracked {
+            println!("  {:<8} {:<width$}  -> {}", kind, what, hint, width = width);
+        }
+        println!(
+            "  (`graft adopt --all` records every untracked apt package, crate, and known tool)"
+        );
+    }
+    if !report.missing.is_empty() {
+        println!();
+        println!("Missing (in the record, not on this machine): run `graft apply`");
+        for (kind, what) in &report.missing {
+            println!("  {:<8} {}", kind, what);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------- add
+
+pub fn cmd_add(raw: &[String]) -> Result<ExitCode, String> {
+    if raw.is_empty() {
+        return Err(
+            "nothing to add (e.g. `graft add node@24 npm:pnpm apt:htop cargo:cargo-nextest`)"
+                .into(),
+        );
+    }
+    let specs = raw
+        .iter()
+        .map(|s| Spec::parse(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut ctx = Ctx::open(true)?;
+
+    let apt_pkgs: Vec<String> = specs
+        .iter()
+        .filter_map(|s| match s {
+            Spec::Apt(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    if !apt_pkgs.is_empty() {
+        apt("install", &apt_pkgs)?;
+        for p in apt_pkgs {
+            ctx.record(&Spec::Apt(p))?;
+        }
+    }
+
+    for spec in &specs {
+        match spec {
+            Spec::Apt(_) => {}
+            Spec::Node(v) => {
+                let version = node::install_node(&ctx.dirs, &ctx.profile, &mut ctx.state, v)?;
+                println!(
+                    "INSTALLED Node.js {} as the default node/npm/npx (node@{})",
+                    version, v
+                );
+                ctx.record(spec)?;
+            }
+            Spec::Npm(s) => add_npm(&mut ctx, s)?,
+            Spec::Cargo(s) => {
+                run(
+                    Command::new("cargo").arg("install").arg(s),
+                    &format!("cargo install {}", s),
+                )?;
+                ctx.record(spec)?;
+            }
+            Spec::Vendor(name) => {
+                let preset = presets::find(name);
+                let installed = preset.is_some_and(|p| p.is_installed())
+                    || inventory::user_bin_dirs()
+                        .iter()
+                        .any(|d| d.join(name).is_file());
+                if !installed {
+                    let installer = ctx
+                        .world
+                        .vendor
+                        .get(name)
+                        .map(|v| v.installer.clone())
+                        .filter(|i| !i.is_empty())
+                        .or_else(|| preset.map(|p| p.installer.to_string()).filter(|i| !i.is_empty()))
+                        .ok_or_else(|| {
+                            format!(
+                                "graft does not know how to install '{}': install it yourself, then `graft adopt {}` (add `--installer '<command>'` so `graft apply` can reinstall it)",
+                                name, name
+                            )
+                        })?;
+                    sh(&installer, &format!("installing {}", name))?;
+                }
+                adopt_vendor(&mut ctx, name, &AdoptOpts::default())?;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn add_npm(ctx: &mut Ctx, spec: &str) -> Result<(), String> {
+    let node_version = ctx.default_node_version()?;
+    let st = node::install_npm(&ctx.dirs, &ctx.profile, &mut ctx.state, spec, &node_version)?;
+    println!(
+        "INSTALLED npm:{} {} on Node.js {} -> {}",
+        npm_name(spec),
+        st.version,
+        st.node_version,
+        st.bins.join(", ")
+    );
+    ctx.record(&Spec::Npm(spec.to_string()))
+}
+
+// ---------------------------------------------------------------- adopt / forget
+
+#[derive(Default)]
+pub struct AdoptOpts {
+    pub installer: Option<String>,
+    pub uninstall: Option<String>,
+    pub owns: Vec<String>,
+    pub data: Vec<String>,
+}
+
+fn adopt_vendor(ctx: &mut Ctx, name: &str, opts: &AdoptOpts) -> Result<(), String> {
+    let mut entry = match ctx.world.vendor.get(name) {
+        Some(e) => e.clone(),
+        None => {
+            if let Some(p) = presets::find(name) {
+                p.entry()
+            } else {
+                let found = inventory::user_bin_dirs()
+                    .into_iter()
+                    .map(|d| d.join(name))
+                    .find(|p| p.is_file());
+                match (found, opts.owns.is_empty()) {
+                    (Some(path), _) => {
+                        let target = std::fs::canonicalize(&path).unwrap_or(path.clone());
+                        VendorEntry {
+                            owns: inventory::guess_owns(&inventory::UserBin {
+                                name: name.to_string(),
+                                path,
+                                target,
+                            }),
+                            ..Default::default()
+                        }
+                    }
+                    (None, false) => VendorEntry::default(),
+                    (None, true) => {
+                        return Err(format!(
+                            "'{}' is not a known tool and no executable named '{}' is in {}; pass --owns <path>",
+                            name,
+                            name,
+                            inventory::user_bin_dirs()
+                                .iter()
+                                .map(|d| contract_home(d))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ))
+                    }
+                }
+            }
+        }
+    };
+    if let Some(ref i) = opts.installer {
+        entry.installer = i.clone();
+    }
+    if let Some(ref u) = opts.uninstall {
+        entry.uninstall = u.clone();
+    }
+    if !opts.owns.is_empty() {
+        entry.owns = opts
+            .owns
+            .iter()
+            .map(|p| contract_home(&expand_home(p)))
+            .collect();
+    }
+    if !opts.data.is_empty() {
+        entry.data = opts
+            .data
+            .iter()
+            .map(|p| contract_home(&expand_home(p)))
+            .collect();
+    }
+    println!(
+        "ADOPTED {} (owns: {})",
+        name,
+        if entry.owns.is_empty() {
+            "-".into()
+        } else {
+            entry.owns.join(", ")
+        }
+    );
+    if !entry.owns.is_empty()
+        && !entry
+            .owns
+            .iter()
+            .any(|o| expand_home(o).symlink_metadata().is_ok())
+    {
+        println!("  note: not installed on this machine yet; `graft apply` installs it");
+    }
+    if entry.installer.is_empty() {
+        println!(
+            "  note: no installer recorded; `graft adopt {} --installer '<command>'` lets `graft apply` reinstall it",
+            name
+        );
+    }
+    ctx.world.vendor.insert(name.to_string(), entry);
+    println!("  recorded {} in {}", name, contract_home(&ctx.path));
+    ctx.save()
+}
+
+pub fn cmd_adopt(raw: &[String], all: bool, opts: AdoptOpts) -> Result<ExitCode, String> {
+    if raw.is_empty() && !all {
+        return Err("nothing to adopt (e.g. `graft adopt claude`, `graft adopt apt:gh`, or `graft adopt --all`)".into());
+    }
+    let has_flags = opts.installer.is_some()
+        || opts.uninstall.is_some()
+        || !opts.owns.is_empty()
+        || !opts.data.is_empty();
+    if has_flags && (all || raw.len() != 1) {
+        return Err("--installer/--uninstall/--owns/--data apply to exactly one tool".into());
+    }
+    let mut ctx = Ctx::open(true)?;
+    let mut specs = raw
+        .iter()
+        .map(|s| Spec::parse(s))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if all {
+        let inv = Inventory::collect();
+        let report = build_report(&ctx, &inv);
+        for (kind, item, _) in &report.untracked {
+            match kind.as_str() {
+                "apt" => specs.push(Spec::Apt(item.clone())),
+                "cargo" => specs.push(Spec::Cargo(item.clone())),
+                "tool" => specs.push(Spec::Vendor(
+                    item.split(' ').next().unwrap_or(item).to_string(),
+                )),
+                _ => {}
+            }
+        }
+        let skipped: Vec<_> = report
+            .untracked
+            .iter()
+            .filter(|(k, _, _)| k == "bin" || k == "npm -g")
+            .map(|(_, w, h)| format!("{} ({})", w, h))
+            .collect();
+        if !skipped.is_empty() {
+            println!(
+                "Not adopted automatically (decide one by one): {}",
+                skipped.join(", ")
+            );
+        }
+        if specs.is_empty() {
+            println!("Nothing untracked to adopt.");
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+
+    let installed = inventory::Inventory::collect();
+    for spec in &specs {
+        match spec {
+            Spec::Apt(p) => {
+                if !installed.apt_installed.contains(p) {
+                    return Err(format!("apt package '{}' is not installed (use `graft add apt:{}`)", p, p));
+                }
+                println!("ADOPTED apt:{}", p);
+                ctx.record(spec)?;
+            }
+            Spec::Cargo(c) => {
+                if !installed.cargo.contains_key(cargo_name(c)) {
+                    return Err(format!("crate '{}' is not installed with cargo (use `graft add cargo:{}`)", c, c));
+                }
+                println!("ADOPTED cargo:{}", c);
+                ctx.record(spec)?;
+            }
+            Spec::Npm(p) => {
+                return Err(format!(
+                    "npm tools are installed by graft itself: `graft add npm:{}` (then remove the host copy with `GRAFT_NPM_PASSTHROUGH=1 npm uninstall -g {}`)",
+                    p, npm_name(p)
+                ))
+            }
+            Spec::Node(v) => return Err(format!("Node.js is installed by graft itself: `graft add node@{}`", v)),
+            Spec::Vendor(name) => adopt_vendor(&mut ctx, name, &opts)?,
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn cmd_forget(raw: &[String]) -> Result<ExitCode, String> {
+    let specs = raw
+        .iter()
+        .map(|s| Spec::parse(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut ctx = Ctx::open(true)?;
+    for spec in &specs {
+        if ctx.world.remove(spec) {
+            println!(
+                "FORGOT {} (left installed; only the record changed)",
+                spec.display()
+            );
+            if matches!(spec, Spec::Npm(_) | Spec::Node(_)) {
+                println!("  note: graft still manages it; `graft apply` removes it, `graft remove` does it now");
+            }
+        } else {
+            println!("{} is not in the record", spec.display());
+        }
+    }
+    world::save(&ctx.path, &ctx.world)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------- remove
+
+/// Whether `graft remove <name>` means a world entry rather than a `graft install` package.
+pub fn remove_targets_world(name: &str) -> bool {
+    if name.contains(':') || name.starts_with("node@") {
+        return true;
+    }
+    let Ok(store) = Store::open(Store::default_root()) else {
+        return false;
+    };
+    let Ok(profile) = ProfileManager::open(&store) else {
+        return false;
+    };
+    if profile.load_current_manifest().installed.contains_key(name) && name != "node" {
+        return false;
+    }
+    let w = world::load(&world::world_path()).unwrap_or_default();
+    name == "node"
+        || w.vendor.contains_key(name)
+        || presets::find(name).is_some_and(|p| p.is_installed())
+}
+
+pub fn cmd_remove(raw: &str, yes: bool, purge: bool) -> Result<ExitCode, String> {
+    let spec = Spec::parse(raw)?;
+    let mut ctx = Ctx::open(true)?;
+    match &spec {
+        Spec::Node(_) => {
+            node::remove_node(&ctx.dirs, &ctx.profile, &mut ctx.state);
+            println!(
+                "REMOVED the default Node.js (npm tools keep the release they were installed with)"
+            );
+        }
+        Spec::Npm(s) => {
+            let name = npm_name(s).to_string();
+            if !ctx.state.npm.contains_key(&name) && !ctx.world.contains(&spec) {
+                return Err(format!("npm:{} is not installed by graft", name));
+            }
+            node::remove_npm(&ctx.dirs, &ctx.profile, &mut ctx.state, &name);
+            println!("REMOVED npm:{}", name);
+        }
+        Spec::Cargo(c) => {
+            run(
+                Command::new("cargo").arg("uninstall").arg(cargo_name(c)),
+                &format!("cargo uninstall {}", c),
+            )?;
+            println!("REMOVED cargo:{}", c);
+        }
+        Spec::Apt(p) => {
+            apt(
+                if purge { "purge" } else { "remove" },
+                std::slice::from_ref(p),
+            )?;
+            println!("REMOVED apt:{}", p);
+        }
+        Spec::Vendor(name) => {
+            let entry = ctx
+                .world
+                .vendor
+                .get(name)
+                .cloned()
+                .or_else(|| presets::find(name).map(|p| p.entry()))
+                .ok_or_else(|| {
+                    format!(
+                        "'{}' is neither installed by `graft install` nor a tool in the record",
+                        name
+                    )
+                })?;
+            remove_vendor(name, &entry, yes, purge)?;
+        }
+    }
+    if ctx.world.remove(&spec) {
+        println!(
+            "  removed {} from {}",
+            spec.display(),
+            contract_home(&ctx.path)
+        );
+    }
+    ctx.save()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn remove_vendor(name: &str, entry: &VendorEntry, yes: bool, purge: bool) -> Result<(), String> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if entry.uninstall.is_empty() {
+        paths.extend(entry.owns.iter().map(|p| expand_home(p)));
+    }
+    if purge {
+        paths.extend(entry.data.iter().map(|p| expand_home(p)));
+    }
+    paths.retain(|p| p.symlink_metadata().is_ok());
+    paths.sort();
+    paths.dedup();
+    // Drop paths already covered by a parent in the list.
+    let roots: Vec<PathBuf> = paths.clone();
+    paths.retain(|p| !roots.iter().any(|r| r != p && p.starts_with(r)));
+    for p in &paths {
+        if is_protected(p) {
+            return Err(format!(
+                "refusing to delete {} for '{}' (outside $HOME or a shared directory); fix its `owns`/`data` in the record",
+                p.display(),
+                name
+            ));
+        }
+    }
+    if entry.uninstall.is_empty() && paths.is_empty() {
+        println!("Nothing of '{}' is left on disk.", name);
+        return Ok(());
+    }
+    println!("Removing {}:", name);
+    if !entry.uninstall.is_empty() {
+        println!("  run      {}", entry.uninstall);
+    }
+    for p in &paths {
+        println!("  delete   {}", contract_home(p));
+    }
+    if !purge && !entry.data.is_empty() {
+        println!(
+            "  keep     {} (add --purge to delete settings too)",
+            entry.data.join(", ")
+        );
+    }
+    if !confirm("Proceed?", yes)? {
+        return Err("aborted".into());
+    }
+    if !entry.uninstall.is_empty() {
+        sh(&entry.uninstall, &format!("uninstalling {}", name))?;
+    }
+    for p in &paths {
+        let res = if p.is_dir()
+            && !p
+                .symlink_metadata()
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            std::fs::remove_dir_all(p)
+        } else {
+            std::fs::remove_file(p)
+        };
+        res.map_err(|e| format!("delete {}: {}", p.display(), e))?;
+    }
+    println!("REMOVED {}", name);
+    Ok(())
+}
+
+// ---------------------------------------------------------------- apply
+
+pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
+    let mut ctx = Ctx::open(!dry_run)?;
+    let w = ctx.world.clone();
+    let inv = Inventory::collect();
+    let cargo = cargo_installed();
+
+    let node_todo = w.node.clone().filter(|spec| match ctx.state.node {
+        Some(ref n) => n.spec != *spec || !ctx.dirs.node_dir(&n.version).join("bin/node").is_file(),
+        None => true,
+    });
+    let npm_todo: Vec<String> = w
+        .npm
+        .iter()
+        .filter(|s| match ctx.state.npm.get(npm_name(s)) {
+            Some(st) => st.spec != **s || !ctx.dirs.npm_prefix(npm_name(s)).exists(),
+            None => true,
+        })
+        .cloned()
+        .collect();
+    let npm_extra: Vec<String> = ctx
+        .state
+        .npm
+        .keys()
+        .filter(|n| !w.npm.iter().any(|s| npm_name(s) == n.as_str()))
+        .cloned()
+        .collect();
+    let node_extra = w.node.is_none() && ctx.state.node.is_some();
+    let apt_todo: Vec<String> = w
+        .apt
+        .iter()
+        .filter(|p| !inv.apt_installed.contains(*p))
+        .cloned()
+        .collect();
+    let cargo_todo: Vec<String> = w
+        .cargo
+        .iter()
+        .filter(|c| !cargo.contains_key(cargo_name(c)))
+        .cloned()
+        .collect();
+    let vendor_todo: Vec<(String, VendorEntry)> = w
+        .vendor
+        .iter()
+        .filter(|(_, v)| {
+            !v.owns.is_empty()
+                && !v
+                    .owns
+                    .iter()
+                    .any(|o| expand_home(o).symlink_metadata().is_ok())
+        })
+        .map(|(n, v)| (n.clone(), v.clone()))
+        .collect();
+
+    let mut plan = Vec::new();
+    if let Some(ref s) = node_todo {
+        plan.push(format!("install  node@{}", s));
+    }
+    if node_extra {
+        plan.push("remove   default Node.js (not in the record)".into());
+    }
+    plan.extend(npm_todo.iter().map(|s| format!("install  npm:{}", s)));
+    plan.extend(
+        npm_extra
+            .iter()
+            .map(|s| format!("remove   npm:{} (not in the record)", s)),
+    );
+    if !apt_todo.is_empty() {
+        plan.push(format!("install  apt: {}", apt_todo.join(" ")));
+    }
+    plan.extend(cargo_todo.iter().map(|s| format!("install  cargo:{}", s)));
+    for (n, v) in &vendor_todo {
+        if v.installer.is_empty() {
+            plan.push(format!(
+                "skip     {} (missing, but no installer recorded)",
+                n
+            ));
+        } else {
+            plan.push(format!("install  {}: {}", n, v.installer));
+        }
+    }
+
+    if plan.is_empty() {
+        println!("This machine already matches {}.", contract_home(&ctx.path));
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("Plan for {}:", contract_home(&ctx.path));
+    for p in &plan {
+        println!("  {}", p);
+    }
+    if dry_run {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !vendor_todo.iter().all(|(_, v)| v.installer.is_empty())
+        && !confirm("Run the installers above?", yes)?
+    {
+        return Err("aborted".into());
+    }
+
+    if let Some(spec) = node_todo {
+        let v = node::install_node(&ctx.dirs, &ctx.profile, &mut ctx.state, &spec)?;
+        println!("INSTALLED Node.js {} (node@{})", v, spec);
+        ctx.save()?;
+    }
+    if node_extra {
+        node::remove_node(&ctx.dirs, &ctx.profile, &mut ctx.state);
+        println!("REMOVED the default Node.js");
+    }
+    for s in &npm_todo {
+        add_npm(&mut ctx, s)?;
+    }
+    for n in &npm_extra {
+        node::remove_npm(&ctx.dirs, &ctx.profile, &mut ctx.state, n);
+        println!("REMOVED npm:{}", n);
+    }
+    if !apt_todo.is_empty() {
+        apt("install", &apt_todo)?;
+    }
+    for c in &cargo_todo {
+        run(
+            Command::new("cargo").arg("install").arg(c),
+            &format!("cargo install {}", c),
+        )?;
+    }
+    for (n, v) in &vendor_todo {
+        if !v.installer.is_empty() {
+            sh(&v.installer, &format!("installing {}", n))?;
+        }
+    }
+    ctx.save()?;
+    println!("Applied {}.", contract_home(&ctx.path));
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------- npm shim
+
+const NPM_INSTALL: &[&str] = &[
+    "install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "isntall",
+    "add",
+];
+const NPM_UNINSTALL: &[&str] = &["uninstall", "un", "unlink", "remove", "rm", "r"];
+const NPM_UPDATE: &[&str] = &["update", "up", "upgrade", "udpate"];
+const NPM_LIST: &[&str] = &["ls", "list", "la", "ll"];
+
+/// Splits npm arguments into (subcommand, package operands), skipping flags.
+pub fn split_npm_args(args: &[String]) -> (Option<String>, Vec<String>) {
+    let mut operands = args.iter().filter(|a| !a.starts_with('-')).cloned();
+    let sub = operands.next();
+    (sub, operands.collect())
+}
+
+pub fn cmd_npm_global(args: &[String]) -> Result<ExitCode, String> {
+    let (sub, pkgs) = split_npm_args(args);
+    let sub = sub.unwrap_or_default();
+    let s = sub.as_str();
+    if NPM_INSTALL.contains(&s) {
+        if pkgs.is_empty() {
+            return Err("graft: `npm install -g` without a package installs the current folder; run it with GRAFT_NPM_PASSTHROUGH=1 if you really mean that".into());
+        }
+        let specs: Vec<String> = pkgs.iter().map(|p| format!("npm:{}", p)).collect();
+        println!(
+            "graft: recording `npm {} -g` as `graft add {}`",
+            s,
+            specs.join(" ")
+        );
+        return cmd_add(&specs);
+    }
+    if NPM_UNINSTALL.contains(&s) {
+        for p in &pkgs {
+            println!(
+                "graft: recording `npm {} -g {}` as `graft remove npm:{}`",
+                s, p, p
+            );
+            let _ = cmd_remove(&format!("npm:{}", p), true, false)?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut ctx = Ctx::open(false)?;
+    if NPM_UPDATE.contains(&s) {
+        drop(ctx);
+        ctx = Ctx::open(true)?;
+        let targets: Vec<String> = if pkgs.is_empty() {
+            ctx.world.npm.clone()
+        } else {
+            pkgs.clone()
+        };
+        for t in targets {
+            let spec = ctx
+                .world
+                .npm
+                .iter()
+                .find(|s| npm_name(s) == npm_name(&t))
+                .cloned()
+                .unwrap_or(t);
+            add_npm(&mut ctx, &spec)?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if NPM_LIST.contains(&s) {
+        println!(
+            "graft-managed global npm tools ({}):",
+            contract_home(&ctx.path)
+        );
+        if ctx.state.npm.is_empty() {
+            println!("  (none) - `npm install -g <pkg>` adds one");
+        }
+        for (name, st) in &ctx.state.npm {
+            println!(
+                "  {}@{}  (node {}; bins: {})",
+                name,
+                st.version,
+                st.node_version,
+                st.bins.join(", ")
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    // Anything else (`npm root -g`, `npm outdated -g`, ...) goes to the default npm unchanged.
+    let version = ctx
+        .state
+        .node
+        .as_ref()
+        .map(|n| n.version.clone())
+        .ok_or("graft: no default Node.js (run `graft add node@lts`)")?;
+    let bin = ctx.dirs.node_dir(&version).join("bin");
+    let status = Command::new(bin.join("npm"))
+        .args(args)
+        .env("GRAFT_NPM_PASSTHROUGH", "1")
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .status()
+        .map_err(|e| format!("running npm: {}", e))?;
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn npm_args_split() {
+        let args: Vec<String> = ["install", "-g", "pnpm", "--save-exact", "@scope/x@1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (sub, pkgs) = split_npm_args(&args);
+        assert_eq!(sub.as_deref(), Some("install"));
+        assert_eq!(pkgs, vec!["pnpm".to_string(), "@scope/x@1".to_string()]);
+        let (sub, pkgs) = split_npm_args(&["-g".to_string(), "ls".to_string()]);
+        assert_eq!(sub.as_deref(), Some("ls"));
+        assert!(pkgs.is_empty());
+    }
+
+    #[test]
+    fn protected_paths() {
+        let home = home_dir();
+        assert!(is_protected(&home));
+        assert!(is_protected(&home.join(".local/bin")));
+        assert!(is_protected(&home.join(".config")));
+        assert!(is_protected(Path::new("/usr/bin")));
+        assert!(!is_protected(&home.join(".local/share/claude")));
+    }
+}

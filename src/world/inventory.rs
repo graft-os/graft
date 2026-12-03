@@ -1,0 +1,499 @@
+//! Read-only inventory of what is installed on the host, gathered from the records each tool
+//! already keeps (apt's history log, cargo's `.crates2.json`, rustup's toolchains, npm's global
+//! tree) plus the executables in the usual per-user bin directories. `graft status` compares it
+//! with the world record to show what is tracked, untracked, or missing.
+
+use super::{contract_home, expand_home, home_dir, presets, WorldRecord};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Inventory {
+    /// Packages the user asked apt for (from apt's history log) that are still installed and
+    /// still marked manual.
+    pub apt_requested: Vec<String>,
+    /// Every installed Debian package name (to tell which recorded ones are missing).
+    #[serde(skip)]
+    pub apt_installed: BTreeSet<String>,
+    /// `cargo install` crates: name -> (version, bins).
+    pub cargo: BTreeMap<String, CargoCrate>,
+    pub rustup_toolchains: Vec<String>,
+    /// Global packages of a host (not graft-managed) npm.
+    pub host_npm_global: Vec<String>,
+    /// Executables in per-user bin directories and `/usr/local/bin`.
+    pub user_bins: Vec<UserBin>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CargoCrate {
+    pub version: String,
+    pub bins: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UserBin {
+    pub name: String,
+    pub path: PathBuf,
+    /// Resolved symlink target (equal to `path` for regular files).
+    pub target: PathBuf,
+}
+
+/// Directories scanned for hand-installed executables.
+pub fn user_bin_dirs() -> Vec<PathBuf> {
+    let home = home_dir();
+    let mut dirs = vec![
+        home.join(".local/bin"),
+        home.join("bin"),
+        cargo_home().join("bin"),
+        home.join("go/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    dirs.dedup();
+    dirs
+}
+
+pub fn cargo_home() -> PathBuf {
+    std::env::var_os("CARGO_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".cargo"))
+}
+
+fn rustup_home() -> PathBuf {
+    std::env::var_os("RUSTUP_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".rustup"))
+}
+
+/// Paths graft itself manages (shims, node, npm prefixes); never reported as untracked.
+pub fn graft_managed_roots() -> Vec<PathBuf> {
+    let store = crate::store::Store::default_root();
+    vec![store]
+}
+
+impl Inventory {
+    pub fn collect() -> Inventory {
+        let apt_installed = dpkg_installed();
+        let manual = apt_manual();
+        let apt_requested = apt_history_requested()
+            .into_iter()
+            .filter(|p| apt_installed.contains(p) && manual.contains(p))
+            .collect();
+        Inventory {
+            apt_requested,
+            apt_installed,
+            cargo: cargo_installs(&cargo_home()),
+            rustup_toolchains: rustup_toolchains(),
+            host_npm_global: host_npm_global(),
+            user_bins: scan_user_bins(&user_bin_dirs()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- apt
+
+fn dpkg_installed() -> BTreeSet<String> {
+    let Ok(out) = Command::new("dpkg-query")
+        .args(["-W", "-f", "${Package}\t${db:Status-Abbrev}\n"])
+        .output()
+    else {
+        return BTreeSet::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let (name, status) = l.split_once('\t')?;
+            status.starts_with("ii").then(|| name.to_string())
+        })
+        .collect()
+}
+
+fn apt_manual() -> BTreeSet<String> {
+    let Ok(out) = Command::new("apt-mark").arg("showmanual").output() else {
+        return BTreeSet::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Packages explicitly requested through apt (oldest log first), minus those removed later.
+fn apt_history_requested() -> BTreeSet<String> {
+    let dir = Path::new("/var/log/apt");
+    let mut logs: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == "history.log" {
+                logs.push((0, e.path()));
+            } else if let Some(rest) = name.strip_prefix("history.log.") {
+                let n = rest.trim_end_matches(".gz");
+                if let Ok(n) = n.parse::<u32>() {
+                    logs.push((n, e.path()));
+                }
+            }
+        }
+    }
+    // history.log.12.gz is the oldest; history.log the newest.
+    logs.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut text = String::new();
+    for (_, path) in logs {
+        if let Some(t) = read_maybe_gz(&path) {
+            text.push_str(&t);
+            text.push('\n');
+        }
+    }
+    parse_apt_history(&text)
+}
+
+fn read_maybe_gz(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    if path.extension().is_some_and(|e| e == "gz") {
+        let mut s = String::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_string(&mut s)
+            .ok()?;
+        Some(s)
+    } else {
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// Replays apt history blocks. A block run by the Debian installer (its command line carries
+/// `APT::Status-Fd`) is part of the base system, not something the user asked for.
+pub fn parse_apt_history(text: &str) -> BTreeSet<String> {
+    let mut requested = BTreeSet::new();
+    for block in text.split("\n\n") {
+        let mut from_installer = false;
+        let mut installs = Vec::new();
+        let mut removes = Vec::new();
+        for line in block.lines() {
+            if let Some(cmd) = line.strip_prefix("Commandline:") {
+                from_installer = cmd.contains("APT::Status-Fd");
+            } else if let Some(list) = line.strip_prefix("Install:") {
+                installs.extend(parse_pkg_list(list));
+            } else if let Some(list) = line
+                .strip_prefix("Remove:")
+                .or_else(|| line.strip_prefix("Purge:"))
+            {
+                removes.extend(parse_pkg_list(list).into_iter().map(|(n, _)| n));
+            }
+        }
+        if !from_installer {
+            for (name, automatic) in installs {
+                if !automatic {
+                    requested.insert(name);
+                }
+            }
+        }
+        for name in removes {
+            requested.remove(&name);
+        }
+    }
+    requested
+}
+
+/// `gh:amd64 (2.46.0-3), libfoo:amd64 (1.0, automatic)` -> [("gh", false), ("libfoo", true)]
+fn parse_pkg_list(list: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut rest = list.trim();
+    while !rest.is_empty() {
+        let (item, tail) = match rest.find(')') {
+            Some(i) => (&rest[..=i], &rest[i + 1..]),
+            None => (rest, ""),
+        };
+        rest = tail.trim_start_matches(',').trim();
+        let (head, paren) = match item.split_once('(') {
+            Some((h, p)) => (h.trim(), p),
+            None => (item.trim(), ""),
+        };
+        let name = head.split(':').next().unwrap_or(head).trim();
+        if !name.is_empty() {
+            out.push((name.to_string(), paren.contains("automatic")));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- cargo / rustup
+
+pub fn cargo_installs(cargo_home: &Path) -> BTreeMap<String, CargoCrate> {
+    let mut out = BTreeMap::new();
+    let Ok(data) = fs::read_to_string(cargo_home.join(".crates2.json")) else {
+        return out;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&data) else {
+        return out;
+    };
+    if let Some(installs) = json.get("installs").and_then(|v| v.as_object()) {
+        for (key, info) in installs {
+            // "ripgrep 14.1.0 (registry+https://github.com/rust-lang/crates.io-index)"
+            let mut parts = key.split_whitespace();
+            let (Some(name), Some(version)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let bins = info
+                .get("bins")
+                .and_then(|b| b.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.insert(
+                name.to_string(),
+                CargoCrate {
+                    version: version.to_string(),
+                    bins,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn rustup_toolchains() -> Vec<String> {
+    let mut out: Vec<String> = fs::read_dir(rustup_home().join("toolchains"))
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+// ---------------------------------------------------------------- npm
+
+/// Global packages of the first `npm` on `PATH` that graft does not manage.
+fn host_npm_global() -> Vec<String> {
+    let managed = graft_managed_roots();
+    let Some(npm) = find_on_path("npm", &managed) else {
+        return Vec::new();
+    };
+    let Ok(out) = Command::new(&npm)
+        .args(["ls", "-g", "--depth=0", "--json"])
+        .env("GRAFT_NPM_PASSTHROUGH", "1")
+        .output()
+    else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    json.get("dependencies")
+        .and_then(|d| d.as_object())
+        .map(|d| {
+            d.keys()
+                .filter(|k| !matches!(k.as_str(), "npm" | "corepack"))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// First executable named `name` on `PATH` whose resolved location is outside `exclude`.
+fn find_on_path(name: &str, exclude: &[PathBuf]) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let cand = dir.join(name);
+        if !cand.is_file() {
+            continue;
+        }
+        let real = fs::canonicalize(&cand).unwrap_or(cand.clone());
+        if exclude
+            .iter()
+            .any(|r| cand.starts_with(r) || real.starts_with(r))
+        {
+            continue;
+        }
+        return Some(cand);
+    }
+    None
+}
+
+// ---------------------------------------------------------------- bins
+
+fn scan_user_bins(dirs: &[PathBuf]) -> Vec<UserBin> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut items: Vec<_> = entries.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        for e in items {
+            let path = e.path();
+            if !seen.insert(path.clone()) || !is_executable(&path) {
+                continue;
+            }
+            let target = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            out.push(UserBin {
+                name: e.file_name().to_string_lossy().to_string(),
+                path,
+                target,
+            });
+        }
+    }
+    out
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------- classification
+
+/// Who owns an executable found in a user bin directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "name", rename_all = "lowercase")]
+pub enum BinOwner {
+    /// A vendor entry in the world record.
+    Vendor(String),
+    /// A known tool that is not in the world record yet.
+    Preset(String),
+    /// Installed by `cargo install`.
+    Cargo(String),
+    /// Managed by graft itself.
+    Graft,
+    Unknown,
+}
+
+fn path_under(path: &Path, root: &Path) -> bool {
+    path == root || path.starts_with(root)
+}
+
+pub fn classify_bin(bin: &UserBin, world: &WorldRecord, inv: &Inventory) -> BinOwner {
+    if graft_managed_roots()
+        .iter()
+        .any(|r| path_under(&bin.target, r))
+    {
+        return BinOwner::Graft;
+    }
+    let owned_by = |owns: &[String]| {
+        owns.iter().any(|o| {
+            let root = expand_home(o);
+            path_under(&bin.path, &root) || path_under(&bin.target, &root)
+        })
+    };
+    // `cargo install` bins share `~/.cargo/bin` with rustup's proxies, so check them first.
+    let in_cargo_bin = bin.path.parent() == Some(cargo_home().join("bin").as_path());
+    if in_cargo_bin {
+        for (name, c) in &inv.cargo {
+            if c.bins.iter().any(|b| b == &bin.name) {
+                return BinOwner::Cargo(name.clone());
+            }
+        }
+    }
+    for (name, v) in &world.vendor {
+        if owned_by(&v.owns) {
+            return BinOwner::Vendor(name.clone());
+        }
+    }
+    for p in presets::PRESETS {
+        let owns: Vec<String> = p.owns.iter().map(|s| s.to_string()).collect();
+        if owned_by(&owns) {
+            return BinOwner::Preset(p.name.to_string());
+        }
+    }
+    BinOwner::Unknown
+}
+
+/// Guesses the paths an unknown tool owns: the executable, plus the directory its symlink points
+/// into when that lives under `$HOME` (`~/.local/share/<x>`, `~/.<x>`, `~/opt/<x>`).
+pub fn guess_owns(bin: &UserBin) -> Vec<String> {
+    let mut owns = vec![contract_home(&bin.path)];
+    let home = home_dir();
+    if bin.target != bin.path {
+        if let Ok(rel) = bin.target.strip_prefix(&home) {
+            let comps: Vec<_> = rel.components().collect();
+            let depth = if rel.starts_with(".local/share") || rel.starts_with(".local/lib") {
+                3
+            } else {
+                1
+            };
+            if comps.len() > depth {
+                let root: PathBuf = comps[..depth].iter().collect();
+                let root = home.join(root);
+                let in_bin_dir = user_bin_dirs().iter().any(|d| path_under(&root, d));
+                if !in_bin_dir && root != home.join(".local") {
+                    owns.push(contract_home(&root));
+                }
+            }
+        }
+    }
+    owns
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apt_history_keeps_user_requests_and_drops_installer_and_removals() {
+        let log = "\
+Start-Date: 2026-12-01  10:00:00
+Commandline: apt-get -o APT::Status-Fd=4 -q -y install task-kde-desktop
+Install: task-kde-desktop:amd64 (3.81), kde-plasma-desktop:amd64 (5:153, automatic)
+End-Date: 2026-12-01  10:05:00
+
+Start-Date: 2026-12-02  11:00:00
+Commandline: apt install fcitx5 fcitx5-hangul
+Requested-By: jihoo (1000)
+Install: fcitx5:amd64 (5.1.12-1), libfcitx5core7:amd64 (5.1.12-1, automatic), fcitx5-hangul:amd64 (5.1.5-1)
+End-Date: 2026-12-02  11:01:00
+
+Start-Date: 2026-12-02  12:00:00
+Commandline: apt install gh htop
+Install: gh:amd64 (2.46.0-3), htop:amd64 (3.4.0-2)
+End-Date: 2026-12-02  12:01:00
+
+Start-Date: 2026-12-03  09:00:00
+Commandline: apt remove htop
+Remove: htop:amd64 (3.4.0-2)
+End-Date: 2026-12-03  09:00:01
+";
+        let got: Vec<String> = parse_apt_history(log).into_iter().collect();
+        assert_eq!(got, vec!["fcitx5", "fcitx5-hangul", "gh"]);
+    }
+
+    #[test]
+    fn pkg_list_parsing() {
+        assert_eq!(
+            parse_pkg_list(" a:amd64 (1.0), b:all (2:3.0-1, automatic), c (4)"),
+            vec![
+                ("a".to_string(), false),
+                ("b".to_string(), true),
+                ("c".to_string(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn cargo_crates2_parsing() {
+        let dir = std::env::temp_dir().join(format!("graft-crates2-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".crates2.json"),
+            r#"{"installs":{"ripgrep 14.1.0 (registry+https://github.com/rust-lang/crates.io-index)":{"bins":["rg"]}}}"#,
+        )
+        .unwrap();
+        let got = cargo_installs(&dir);
+        assert_eq!(got["ripgrep"].version, "14.1.0");
+        assert_eq!(got["ripgrep"].bins, vec!["rg".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

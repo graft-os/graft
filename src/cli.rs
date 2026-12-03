@@ -302,10 +302,69 @@ pub enum Commands {
         /// Optional package name to upgrade (upgrades all packages with recorded origins if omitted)
         name: Option<String>,
     },
-    /// Remove an installed package from `~/.graft/profile` (atomic new generation)
+    /// Remove a `graft install` package, or a world entry (`npm:pnpm`, `node`, `apt:htop`,
+    /// `cargo:foo`, or a tool such as `claude`) and drop it from the world record
     Remove {
-        /// Package name to remove (as shown by `graft profile list`)
+        /// Package name (as shown by `graft profile list`) or world spec (as shown by `graft status`)
         name: String,
+        /// Do not ask before running a tool's uninstaller or deleting its files
+        #[arg(short, long)]
+        yes: bool,
+        /// Also delete a tool's settings and state (`data`), or `apt purge` a Debian package
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Show what is installed on this machine: tracked in the world record, untracked, or missing
+    Status {
+        /// Emit the report as machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install and record in the world file: `node@24`, `npm:pnpm`, `apt:htop`, `cargo:<crate>`, or a known tool (`claude`)
+    Add {
+        /// World specs to install and record
+        #[arg(required = true)]
+        specs: Vec<String>,
+    },
+    /// Record something already installed in the world file (`claude`, `apt:gh`, `cargo:<crate>`), without reinstalling it
+    Adopt {
+        /// World specs to record (a bare name is a tool: its executable and the paths it owns)
+        specs: Vec<String>,
+        /// Record every untracked apt package, cargo crate, and known tool that `graft status` shows
+        #[arg(long)]
+        all: bool,
+        /// Shell command that installs the tool (run by `graft apply` when it is missing)
+        #[arg(long)]
+        installer: Option<String>,
+        /// Shell command that uninstalls the tool (run by `graft remove`)
+        #[arg(long)]
+        uninstall: Option<String>,
+        /// Path(s) holding the program, deleted by `graft remove` (repeatable)
+        #[arg(long, value_name = "PATH")]
+        owns: Vec<String>,
+        /// Path(s) holding settings and state, deleted only by `graft remove --purge` (repeatable)
+        #[arg(long, value_name = "PATH")]
+        data: Vec<String>,
+    },
+    /// Drop entries from the world record without uninstalling anything
+    Forget {
+        #[arg(required = true)]
+        specs: Vec<String>,
+    },
+    /// Make this machine match the world record (install what is missing; on a new machine, everything)
+    Apply {
+        /// Show the plan without changing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not ask before running recorded tool installers
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Internal entrypoint of the graft-managed `npm` shim for `npm install -g` and friends
+    #[command(name = "__npm-global", hide = true)]
+    NpmGlobal {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Search upstream distro registries (defaults to Debian Trixie)
     Search {
