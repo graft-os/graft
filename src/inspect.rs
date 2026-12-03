@@ -248,8 +248,10 @@ pub fn run_doctor(json: bool) -> Result<(), String> {
         .map(|p| std::env::split_paths(&p).any(|d| d == profile_bin))
         .unwrap_or(false);
 
+    let world_checks = graft::world::doctor::run(&store, &profile);
     if json {
         let doc = serde_json::json!({
+            "world": world_checks,
             "host_arch": default_arch(),
             "active_backend": backend.label(),
             "bwrap": (bwrap.is_absolute() && bwrap.exists()).then(|| bwrap.display().to_string()),
@@ -354,6 +356,18 @@ pub fn run_doctor(json: bool) -> Result<(), String> {
             "  Tip                : export PATH=\"{}:$PATH\"",
             profile_bin.display()
         );
+    }
+    if !world_checks.is_empty() {
+        println!();
+        println!("World");
+        for c in &world_checks {
+            println!(
+                "  {:<18} : {} {}",
+                c.name,
+                if c.ok { "ok  " } else { "WARN" },
+                c.detail
+            );
+        }
     }
     Ok(())
 }

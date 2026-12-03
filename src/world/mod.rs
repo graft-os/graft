@@ -8,6 +8,7 @@
 //! replayed on another machine with `graft apply`.
 
 pub mod catalog;
+pub mod doctor;
 pub mod dotfiles;
 pub mod inventory;
 pub mod node;

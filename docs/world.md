@@ -80,7 +80,7 @@ other executable it records the file and, when the executable is a symlink into 
 `$HOME`, that directory. You can override every field:
 
 ```bash
-graft adopt codex --installer '<the command you installed it with>'
+graft adopt mytool --installer '<the command you installed it with>'
 graft adopt mytool --owns ~/.local/bin/mytool --owns ~/.local/share/mytool
 ```
 
