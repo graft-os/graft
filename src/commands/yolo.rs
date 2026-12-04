@@ -236,6 +236,22 @@ fn phase_home() -> Result<(Vec<Proposal>, Vec<String>), String> {
             action: Action::Trash(e.path.clone()),
         });
     }
+    let home_dir = world::home_dir();
+    for (path, of) in graft::world::inventory::leftover_bins() {
+        if !path.starts_with(&home_dir) {
+            continue;
+        }
+        out.push(Proposal {
+            text: format!(
+                "move {} ({}) to the trash",
+                world::contract_home(&path),
+                human_size(graft::world::dotfiles::disk_usage(&path))
+            ),
+            why: format!("an old copy left behind by {} (an update or a backup)", of),
+            default_yes: false,
+            action: Action::Trash(path),
+        });
+    }
     let drifted: Vec<String> = track::tracked_paths(&ctx.world.dotfiles)
         .iter()
         .filter(|p| track::state(p) != track::State::Linked)

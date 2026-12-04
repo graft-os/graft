@@ -370,6 +370,10 @@ fn scan_user_bins(dirs: &[PathBuf]) -> Vec<UserBin> {
             if !seen.insert(path.clone()) || !is_executable(&path) {
                 continue;
             }
+            // A self-updater's or editor's leftover copy is not a program anyone installed.
+            if leftover_of(&e.file_name().to_string_lossy()).is_some() {
+                continue;
+            }
             let target = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             out.push(UserBin {
                 name: e.file_name().to_string_lossy().to_string(),
@@ -379,6 +383,64 @@ fn scan_user_bins(dirs: &[PathBuf]) -> Vec<UserBin> {
         }
     }
     out
+}
+
+/// Leftover copies in the user bin directories: `(path, the program it was left by)`, e.g.
+/// `~/.local/bin/agy.1796365094685179102.old` from agy's self-update.
+pub fn leftover_bins() -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    for dir in user_bin_dirs() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut items: Vec<_> = entries.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        for e in items {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(of) = leftover_of(&name) {
+                if e.path()
+                    .symlink_metadata()
+                    .map(|m| !m.is_dir())
+                    .unwrap_or(false)
+                {
+                    out.push((e.path(), of.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// If `name` looks like a backup or a self-updater's leftover (`agy.123.old`, `uv.bak`, `foo~`,
+/// `bar.dpkg-old`), the name of the program it is a copy of.
+pub fn leftover_of(name: &str) -> Option<&str> {
+    const SUFFIXES: &[&str] = &[
+        ".old",
+        ".bak",
+        ".backup",
+        ".orig",
+        ".tmp",
+        ".swp",
+        ".dpkg-old",
+        ".dpkg-new",
+        ".dpkg-dist",
+        ".dpkg-bak",
+        ".rpmsave",
+        ".rpmnew",
+        "~",
+    ];
+    let base = SUFFIXES.iter().find_map(|s| name.strip_suffix(s))?;
+    // Updaters often stamp the copy: `agy.1796365094685179102.old`, `tool.20261203.bak`.
+    let base = match base.rsplit_once('.') {
+        Some((head, tail))
+            if !head.is_empty() && tail.len() >= 6 && tail.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            head
+        }
+        _ => base,
+    };
+    let base = base.trim_start_matches('.');
+    (!base.is_empty()).then_some(base)
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -501,6 +563,20 @@ End-Date: 2026-12-03  09:00:01
 ";
         let got: Vec<String> = parse_apt_history(log).into_iter().collect();
         assert_eq!(got, vec!["fcitx5", "fcitx5-hangul", "gh"]);
+    }
+
+    #[test]
+    fn leftovers_are_told_apart_from_programs() {
+        assert_eq!(leftover_of("agy.1796365094685179102.old"), Some("agy"));
+        assert_eq!(leftover_of("uv.bak"), Some("uv"));
+        assert_eq!(leftover_of("rg~"), Some("rg"));
+        assert_eq!(leftover_of("node.dpkg-old"), Some("node"));
+        assert_eq!(leftover_of("python3.12.old"), Some("python3.12"));
+        assert_eq!(leftover_of("tool.20261203.bak"), Some("tool"));
+        assert_eq!(leftover_of(".old"), None);
+        assert_eq!(leftover_of("agy"), None);
+        assert_eq!(leftover_of("python3.12"), None);
+        assert_eq!(leftover_of("goldfold"), None);
     }
 
     #[test]
