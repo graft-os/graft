@@ -8,6 +8,7 @@ pub mod yolo;
 
 use graft::lang;
 use graft::lang::eval::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -70,15 +71,55 @@ pub fn eval_target_with_priority(
     target: Option<&str>,
     mode: TargetMode,
 ) -> Result<(String, Value), String> {
+    let bindings = eval_bindings(file)?;
+    select_target(&bindings, &file.display().to_string(), target, mode)
+}
+
+/// Type-checks and evaluates `file`, returning its top-level bindings.
+pub fn eval_bindings(file: &Path) -> Result<BTreeMap<String, Value>, String> {
     let src = read_source(file)?;
     let filename = file.display().to_string();
     set_current_source(file.to_path_buf());
     let (_, output) =
         lang::check_and_eval_file(&src, file).map_err(|d| d.render(&filename, &src))?;
+    Ok(output.bindings)
+}
 
+/// The targets `graft lock` locks in `file`: the named ones, or else the default lock target
+/// first, then every other Shell, Build, App and Home binding (`Env` and `Pkg` bindings are
+/// usually parts of those; name them with `-t` to lock them on their own).
+pub fn eval_lock_targets(file: &Path, targets: &[String]) -> Result<Vec<(String, Value)>, String> {
+    let bindings = eval_bindings(file)?;
+    let filename = file.display().to_string();
+    if !targets.is_empty() {
+        return targets
+            .iter()
+            .map(|t| select_target(&bindings, &filename, Some(t), TargetMode::Lock))
+            .collect();
+    }
+    let first = select_target(&bindings, &filename, None, TargetMode::Lock)?;
+    let mut out = vec![first.clone()];
+    for (k, v) in &bindings {
+        if *k != first.0
+            && matches!(
+                v,
+                Value::Shell(_) | Value::Build(_) | Value::App(_) | Value::Home(_)
+            )
+        {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    Ok(out)
+}
+
+fn select_target(
+    bindings: &BTreeMap<String, Value>,
+    filename: &str,
+    target: Option<&str>,
+    mode: TargetMode,
+) -> Result<(String, Value), String> {
     if let Some(name) = target {
-        let val = output
-            .bindings
+        let val = bindings
             .get(name)
             .cloned()
             .ok_or_else(|| format!("binding '{}' not found in {}", name, filename))?;
@@ -89,24 +130,24 @@ pub fn eval_target_with_priority(
         // For `graft develop` / `graft env` / `graft task`, prefer an explicit `Shell` binding
         // (`default` if it is a Shell, else `dev`, else first Shell) so a single `graft.graft`
         // can define both `let default = build { ... }` and `let dev = shell { ... }`.
-        if let Some(v) = output.bindings.get("default") {
+        if let Some(v) = bindings.get("default") {
             if matches!(v, Value::Shell(_)) {
                 return Ok(("default".to_string(), v.clone()));
             }
         }
-        if let Some(v) = output.bindings.get("dev") {
+        if let Some(v) = bindings.get("dev") {
             if matches!(v, Value::Shell(_)) {
                 return Ok(("dev".to_string(), v.clone()));
             }
         }
-        for (k, v) in &output.bindings {
+        for (k, v) in bindings {
             if matches!(v, Value::Shell(_)) {
                 return Ok((k.clone(), v.clone()));
             }
         }
     }
 
-    if let Some(v) = output.bindings.get("default") {
+    if let Some(v) = bindings.get("default") {
         let matches_default = match mode {
             TargetMode::Build => matches!(v, Value::Build(_)),
             TargetMode::Develop => matches!(
@@ -134,7 +175,7 @@ pub fn eval_target_with_priority(
 
     match mode {
         TargetMode::Build => {
-            for (k, v) in &output.bindings {
+            for (k, v) in bindings {
                 if matches!(v, Value::Build(_)) {
                     return Ok((k.clone(), v.clone()));
                 }
@@ -142,12 +183,12 @@ pub fn eval_target_with_priority(
         }
         TargetMode::Develop => {
             // Priority: Shell -> Build -> Env -> App -> Pkg
-            for (k, v) in &output.bindings {
+            for (k, v) in bindings {
                 if matches!(v, Value::Shell(_)) {
                     return Ok((k.clone(), v.clone()));
                 }
             }
-            for (k, v) in &output.bindings {
+            for (k, v) in bindings {
                 if matches!(
                     v,
                     Value::Build(_) | Value::Env(_) | Value::App(_) | Value::Pkg(_)
@@ -158,19 +199,19 @@ pub fn eval_target_with_priority(
         }
         TargetMode::Run => {
             // Priority: Build/App/Pkg -> Shell/Env
-            for (k, v) in &output.bindings {
+            for (k, v) in bindings {
                 if matches!(v, Value::Build(_) | Value::App(_) | Value::Pkg(_)) {
                     return Ok((k.clone(), v.clone()));
                 }
             }
-            for (k, v) in &output.bindings {
+            for (k, v) in bindings {
                 if matches!(v, Value::Shell(_) | Value::Env(_)) {
                     return Ok((k.clone(), v.clone()));
                 }
             }
         }
         TargetMode::Lock => {
-            for (k, v) in &output.bindings {
+            for (k, v) in bindings {
                 if matches!(
                     v,
                     Value::Shell(_)

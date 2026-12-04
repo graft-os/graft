@@ -36,7 +36,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             refresh,
             recommends,
             check,
-        } => resolve::cmd_lock(file, target, output, refresh, recommends, check),
+            arch,
+        } => resolve::cmd_lock(file, target, arch, output, refresh, recommends, check),
         Commands::Develop {
             installable,
             target,

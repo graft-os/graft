@@ -699,7 +699,7 @@ pub fn packages_from_lockfile(
     refresh: bool,
 ) -> Vec<AuditPackage> {
     let mut out = Vec::new();
-    for (key, env) in &lf.environments {
+    for (key, env) in lf.all_environments() {
         let missing_source = env
             .packages
             .iter()

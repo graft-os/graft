@@ -781,6 +781,10 @@ impl Evaluator {
         ] {
             globals.insert_global(name.to_string(), Value::Builtin(name.to_string()));
         }
+        globals.insert_global(
+            "hostArch".to_string(),
+            Value::Str(crate::lang::types::default_arch().to_string()),
+        );
         Self {
             globals,
             base_dir,
@@ -4016,6 +4020,21 @@ fn insert_nested_expr(map: &mut BTreeMap<String, Expr>, path: &[String], value: 
 mod tests {
     use super::*;
     use crate::lang::{check_and_eval, check_only};
+
+    #[test]
+    fn host_arch_is_the_resolution_arch() {
+        let (_, out) = check_and_eval(
+            "let a = hostArch\nlet tools = optionals(hostArch == \"x86_64\", [\"qemu\"])\n",
+        )
+        .expect("hostArch is a String");
+        let arch = crate::lang::types::default_arch();
+        assert!(matches!(out.bindings.get("a"), Some(Value::Str(s)) if s == arch));
+        assert!(
+            matches!(out.bindings.get("tools"), Some(Value::List(l)) if l.len() == usize::from(arch == "x86_64"))
+        );
+        let err = crate::lang::types::set_arch_override(Some("riscv64")).unwrap_err();
+        assert!(err.contains("unsupported architecture"), "{}", err);
+    }
 
     #[test]
     fn system_rejects_unknown_and_removed_keys() {

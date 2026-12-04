@@ -1,67 +1,156 @@
-use crate::commands::{default_lock_path, eval_target_with_priority, TargetMode};
+use crate::commands::{default_lock_path, eval_lock_targets};
 use crate::inspect::collect_build_toolchains;
 use graft::lang::eval::{AppSpec, EnvSpec, Value};
+use graft::lang::types::{default_arch, set_arch_override, SUPPORTED_ARCHES};
 use graft::registry::{self, solver};
 use graft::runtime;
-use graft::store::lockfile::{LockedEnv, Lockfile};
+use graft::store::lockfile::{split_target_key, target_key, LockedEnv, Lockfile};
 use graft::store::Store;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+/// `graft lock`: resolves the named targets (or every lockable binding) for each architecture in
+/// `arches` (or the host's) and writes them to the lockfile, keeping other architectures' entries.
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_lock(
     file: PathBuf,
-    target: Option<String>,
+    targets: Vec<String>,
+    arches: Vec<String>,
     output: Option<PathBuf>,
     refresh: bool,
     recommends: bool,
     check: bool,
 ) -> Result<ExitCode, String> {
-    let (name, val) = eval_target_with_priority(&file, target.as_deref(), TargetMode::Lock)?;
     let output_explicit = output.is_some();
     let output = output.unwrap_or_else(|| default_lock_path(&file));
-    let rerun_hint = if output_explicit {
-        format!("graft lock {} -o {}", file.display(), output.display())
-    } else {
-        format!("graft lock {}", file.display())
-    };
-    if check {
-        let existing = Lockfile::load(&output)
-            .map_err(|e| format!("lockfile check failed: {} (run `{}`)", e, rerun_hint))?;
-        if lockfile_matches_value(&existing, &val) {
-            println!(
-                "OK: {} matches {} ({} environment(s)).",
-                output.display(),
-                file.display(),
-                existing.environments.len()
-            );
-            return Ok(ExitCode::SUCCESS);
-        } else {
+    let mut rerun_hint = format!("graft lock {}", file.display());
+    for t in &targets {
+        rerun_hint.push_str(&format!(" -t {}", t));
+    }
+    for a in &arches {
+        rerun_hint.push_str(&format!(" --arch {}", a));
+    }
+    if output_explicit {
+        rerun_hint.push_str(&format!(" -o {}", output.display()));
+    }
+    for a in &arches {
+        if !SUPPORTED_ARCHES.contains(&a.as_str()) {
             return Err(format!(
-                "lockfile {} is out of date with {} (run `{}`)",
-                output.display(),
-                file.display(),
-                rerun_hint
+                "unsupported architecture '{}' (expected x86_64 or aarch64)",
+                a
             ));
         }
     }
+    let host = default_arch().to_string();
+    if check {
+        let existing = Lockfile::load(&output)
+            .map_err(|e| format!("lockfile check failed: {} (run `{}`)", e, rerun_hint))?;
+        return match check_lockfile(&file, &existing, &targets, &arches) {
+            Ok(n) => {
+                println!(
+                    "OK: {} matches {} ({} environment(s)).",
+                    output.display(),
+                    file.display(),
+                    n
+                );
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(why) => Err(format!(
+                "lockfile {} is out of date with {}: {} (run `{}`)",
+                output.display(),
+                file.display(),
+                why,
+                rerun_hint
+            )),
+        };
+    }
+
+    let arches = if arches.is_empty() {
+        vec![host.clone()]
+    } else {
+        arches
+    };
     let prev_lock = Lockfile::load(&output).ok();
     let store = Store::open(Store::default_root())?;
-    let lockfile = resolve_and_lock_value_opts(&name, &val, &store, refresh, recommends)?;
+    // (target, arch) -> closure, in locking order; the first target of the host's architecture
+    // (else of the first architecture) also becomes the single-target `environments`.
+    let mut locked: Vec<(String, String, Lockfile)> = Vec::new();
+    for arch in &arches {
+        let resolved = with_arch(arch, || -> Result<Vec<(String, Lockfile)>, String> {
+            let mut out = Vec::new();
+            for (name, val) in eval_lock_targets(&file, &targets)? {
+                let lf = resolve_and_lock_value_opts(&name, &val, &store, refresh, recommends)?;
+                out.push((name, lf));
+            }
+            Ok(out)
+        })?;
+        for (name, lf) in resolved {
+            locked.push((name, arch.clone(), lf));
+        }
+    }
+
+    let mut lockfile = Lockfile::new();
+    if let Some(ref prev) = prev_lock {
+        // Keep what this run did not lock: other architectures, and with `-t`, other targets.
+        lockfile.targets = prev
+            .targets
+            .iter()
+            .filter(|(k, _)| match split_target_key(k) {
+                Some((name, arch)) => {
+                    !arches.iter().any(|a| a == arch)
+                        || (!targets.is_empty() && !targets.iter().any(|t| t == name))
+                }
+                None => false,
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+    }
+    for (name, arch, lf) in &locked {
+        lockfile
+            .targets
+            .insert(target_key(name, arch), lf.environments.clone());
+    }
+    let primary = locked
+        .iter()
+        .find(|(_, a, _)| *a == host)
+        .or_else(|| locked.first());
+    match primary {
+        Some((_, _, lf)) => lockfile.environments = lf.environments.clone(),
+        None => {
+            if let Some(ref prev) = prev_lock {
+                lockfile.environments = prev.environments.clone();
+            }
+        }
+    }
+    // One target on one architecture is exactly `environments`: keep the old format.
+    if lockfile.targets.len() == 1
+        && lockfile.targets.values().next() == Some(&lockfile.environments)
+    {
+        lockfile.targets.clear();
+    }
     lockfile.save(&output)?;
     println!(
-        "Wrote {} ({} environment(s) locked).",
+        "Wrote {} ({} target(s), {} environment(s) locked).",
         output.display(),
-        lockfile.environments.len()
+        locked.len(),
+        locked
+            .iter()
+            .map(|(_, _, lf)| lf.environments.len())
+            .sum::<usize>()
     );
-    for (k, env) in &lockfile.environments {
-        println!(
-            "  [{}] domain={} roots={:?} total_pkgs={}",
-            k,
-            env.domain,
-            env.roots,
-            env.packages.len()
-        );
+    for (name, arch, lf) in &locked {
+        for (k, env) in &lf.environments {
+            println!(
+                "  [{}@{}] {} domain={} roots={:?} total_pkgs={}",
+                name,
+                arch,
+                k,
+                env.domain,
+                env.roots,
+                env.packages.len()
+            );
+        }
     }
     if let Some(prev) = prev_lock {
         let diff = prev.render_diff(&lockfile);
@@ -70,6 +159,66 @@ pub fn cmd_lock(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Runs `f` with recipes resolving for `arch` (see [`set_arch_override`]).
+fn with_arch<T>(arch: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let override_arch = (arch != std::env::consts::ARCH).then_some(arch);
+    set_arch_override(override_arch)?;
+    let result = f();
+    set_arch_override(None)?;
+    result
+}
+
+/// Checks `lock` against `file`: with `targets` sections, every lockable target (or those named)
+/// on every recorded architecture (or those named); a single-target lockfile is checked against
+/// the default lock target, as before. Returns the number of environments checked.
+fn check_lockfile(
+    file: &Path,
+    lock: &Lockfile,
+    targets: &[String],
+    arches: &[String],
+) -> Result<usize, String> {
+    if lock.targets.is_empty() {
+        let host = default_arch().to_string();
+        let arch = arches.first().cloned().unwrap_or(host);
+        return with_arch(&arch, || {
+            let mut checked = 0;
+            for (name, val) in eval_lock_targets(file, targets)?
+                .into_iter()
+                .take(targets.len().max(1))
+            {
+                if !lockfile_matches_value(lock, &val) {
+                    return Err(format!("target '{}' ({}) does not match", name, arch));
+                }
+                checked += lock.environments.len();
+            }
+            Ok(checked)
+        });
+    }
+    let arches: Vec<String> = if arches.is_empty() {
+        lock.arches().into_iter().collect()
+    } else {
+        arches.to_vec()
+    };
+    let mut checked = 0;
+    for arch in &arches {
+        checked += with_arch(arch, || {
+            let mut n = 0;
+            for (name, val) in eval_lock_targets(file, targets)? {
+                let envs = lock
+                    .targets
+                    .get(&target_key(&name, arch))
+                    .ok_or_else(|| format!("target '{}' is not locked for {}", name, arch))?;
+                if !lockfile_matches_value(&Lockfile::from_environments(envs.clone()), &val) {
+                    return Err(format!("target '{}' ({}) does not match", name, arch));
+                }
+                n += envs.len();
+            }
+            Ok(n)
+        })?;
+    }
+    Ok(checked)
 }
 
 pub fn resolve_and_lock_value_opts(
@@ -377,13 +526,15 @@ pub fn load_or_resolve_lockfile_opts(
     {
         return Ok(Lockfile::new());
     }
+    let arch = default_arch();
     if strict_locked {
-        let existing = Lockfile::load(lock_path)?;
+        let existing = Lockfile::load_target(lock_path, name)?;
         if !lockfile_matches_value(&existing, val) {
             return Err(format!(
-                "lockfile {} does not match target '{}' (run `graft lock --target {}` to update it)",
+                "lockfile {} does not match target '{}' on {} (run `graft lock --target {}` to update it)",
                 lock_path.display(),
                 name,
+                arch,
                 name
             ));
         }
@@ -396,15 +547,23 @@ pub fn load_or_resolve_lockfile_opts(
     };
     if !refresh {
         if let Some(ref ex) = existing {
-            if lockfile_matches_value(ex, val) {
+            let view = ex.for_target(name, arch);
+            if lockfile_matches_value(&view, val) {
                 if !quiet {
                     eprintln!("==> Using matching lockfile {}", lock_path.display());
                 }
-                return Ok(ex.clone());
+                return Ok(view);
             }
         }
     }
     let lf = resolve_and_lock_value_opts(name, val, store, refresh, false)?;
+    // A multi-target lockfile gets this target's entry updated, nothing else.
+    if let Some(mut ex) = existing.clone().filter(|ex| !ex.targets.is_empty()) {
+        ex.targets
+            .insert(target_key(name, arch), lf.environments.clone());
+        let _ = ex.save(lock_path);
+        return Ok(lf);
+    }
     // Avoid clobbering an existing Build lockfile (written by `graft lock` for `let default = build`)
     // when resolving a separate `let dev = shell` target without explicit `--refresh`.
     let preserves_build_lock = !refresh

@@ -109,6 +109,10 @@ Lists:
 | `contains(xs, x)` | membership (also substring for strings) |
 | `optionals(cond, xs)` | `xs` if `cond`, else `[]` |
 
+`hostArch` is the architecture recipes resolve for (`"x86_64"` or `"aarch64"`): the host's, or
+the one `graft lock --arch` is locking. Registries without an `arch` use it too, so
+`optionals(hostArch == "x86_64", debian.{ qemu-system-x86 })` adds packages on one machine only.
+
 Records:
 
 | Builtin | Meaning |
@@ -354,9 +358,15 @@ closures only reference `/nix/store`, so they are normally used through `isolate
 - `graft eval --hashes` — canonical AST hashes that ignore comments, layout and local
   variable names.
 - `graft repl` — `:t expr`, `:env`, `:load file`, `:reset`, `:q`.
-- `graft lock [file.graft] [-o path] [--check]` — resolve and write `graft.lock` in the recipe's
-  directory by default (`-o` overrides); `develop`, `env`, `task`, `run`, `build`, `install`,
-  `home switch`, and `audit` all look for `graft.lock` next to the recipe.
+- `graft lock [file.graft] [-t target]... [--arch arch]... [-o path] [--check]` — resolve and
+  write `graft.lock` in the recipe's directory by default (`-o` overrides); `develop`, `env`,
+  `task`, `run`, `build`, `install`, `home switch`, and `audit` all look for `graft.lock` next to
+  the recipe. Without `-t` it locks `default` and every `shell`, `build`, `app` and `home`
+  binding, so `graft build` and `graft develop` (which prefers `dev`) both replay it; with
+  `--arch x86_64 --arch aarch64` it resolves them for each machine (entries for architectures not
+  named are kept). Such a lockfile records each closure under `targets."<name>@<arch>"`; one
+  target on one architecture keeps the plain single-closure format. `--check` verifies every
+  recorded architecture, so one CI job can check the other machine's lock.
 - `graft audit [graft.lock | file.graft | debian#openssl]` — known vulnerabilities of every
   package (Debian/Ubuntu/Alpine via OSV by source package, Arch/CachyOS via the Arch security
   tracker; Nix is reported as not audited). Exits 1 when a *fixable* finding reaches
