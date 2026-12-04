@@ -1106,6 +1106,8 @@ pub fn exec_build_output(
                 .arg("/proc")
                 .arg("--tmpfs")
                 .arg("/tmp")
+                .arg("--tmpfs")
+                .arg("/var/tmp")
                 .arg("--bind")
                 .arg(&cwd)
                 .arg("/work")
@@ -1493,6 +1495,16 @@ pub fn build_ergonomic_bwrap_args(
             args.push(dst_path.into());
         }
     }
+    // FHS scratch space over the read-only `/var` (QEMU, for one, always uses `/var/tmp`), and
+    // the host's KVM device when it has one.
+    if rootfs.join("var/tmp").is_dir() {
+        args.extend(["--tmpfs".into(), "/var/tmp".into()]);
+    }
+    args.extend([
+        "--dev-bind-try".into(),
+        "/dev/kvm".into(),
+        "/dev/kvm".into(),
+    ]);
 
     // Mirror rootfs `/etc` and overlay safe host identity/network files (never wholesale `/etc`).
     // Use `mirror_dir_avoiding` so directories along `/etc/ssl/certs/ca-certificates.crt` become
@@ -1791,6 +1803,8 @@ fn exec_in_rootfs_internal(
                     .arg("/proc")
                     .arg("--tmpfs")
                     .arg("/tmp")
+                    .arg("--tmpfs")
+                    .arg("/var/tmp")
                     .arg("--bind")
                     .arg(&cwd)
                     .arg("/work")
@@ -2199,7 +2213,8 @@ pub fn describe_dev_shell(
 
 /// Runs `chroot_bin` inside a Linux user+mount namespace with:
 /// - `rootfs` bind-mounted read-only (CAS objects cannot be mutated)
-/// - fresh writable `/tmp` and `/dev` (`tmpfs` with `/dev/{null,zero,urandom,random,full,tty}`)
+/// - fresh writable `/tmp` and `/var/tmp`, and `/dev/{null,zero,urandom,random,full,tty}` bound
+///   from the host (plus `/dev/kvm` in dev shells)
 /// - `/proc` recursively bound
 /// - `cwd` bound at `/work` and active working directory set to `/work`
 /// - optional `/etc/resolv.conf`, `/graft-shims`, `/graft-envs`, `/graft-out`
@@ -2265,7 +2280,8 @@ fn exec_via_unshare(
          \"$MOUNT\" --rbind \"$ROOT\" \"$ROOT\"\n\
          \"$MOUNT\" -o remount,bind,ro \"$ROOT\" 2>/dev/null || true\n\
          \"$MOUNT\" -t tmpfs tmpfs \"$ROOT/tmp\"\n\
-         for n in null zero urandom random full tty; do\n\
+         if [ -d \"$ROOT/var/tmp\" ]; then \"$MOUNT\" -t tmpfs tmpfs \"$ROOT/var/tmp\"; fi\n\
+         for n in null zero urandom random full tty{kvm}; do\n\
            if [ -e \"/dev/$n\" ] && [ -e \"$ROOT/dev/$n\" ]; then \"$MOUNT\" --bind \"/dev/$n\" \"$ROOT/dev/$n\" 2>/dev/null || true; fi\n\
          done\n\
          \"$MOUNT\" --rbind /proc \"$ROOT/proc\" 2>/dev/null || true\n\
@@ -2278,6 +2294,8 @@ fn exec_via_unshare(
         mount = sh_quote(&mount_bin.display().to_string()),
         unshare = sh_quote(&unshare_bin.display().to_string()),
         cwd = sh_quote(&cwd.display().to_string()),
+        // Dev shells (not builds or `--pure`) see the host's KVM device, as with bwrap.
+        kvm = if dev.is_some() { " kvm" } else { "" },
     );
 
     if let Some(scdir) = scripts_dir {
@@ -2940,6 +2958,7 @@ mod tests {
         fs::create_dir_all(rootfs.join("etc/ssl/certs")).unwrap();
         fs::write(rootfs.join("etc/ssl/certs/ca-certificates.crt"), b"CA").unwrap();
         fs::write(rootfs.join("etc/debian_version"), b"13.0\n").unwrap();
+        fs::create_dir_all(rootfs.join("var/tmp")).unwrap();
         fs::create_dir_all(&proj).unwrap();
         fs::create_dir_all(&scripts).unwrap();
 
@@ -2970,6 +2989,21 @@ mod tests {
             .windows(2)
             .any(|w| w[0] == "--chdir" && w[1] == proj.display().to_string()));
         assert!(!strs.iter().any(|s| s == "/work"));
+
+        // `/var/tmp` is writable scratch on top of the read-only `/var` (QEMU always uses it),
+        // and the host's KVM device is passed through when present.
+        let var_ro = strs
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind" && w[2] == "/var")
+            .expect("rootfs /var is mirrored");
+        let var_tmp = strs
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == "/var/tmp")
+            .expect("/var/tmp is a tmpfs");
+        assert!(var_tmp > var_ro, "/var/tmp must be mounted over /var");
+        assert!(strs
+            .windows(3)
+            .any(|w| w[0] == "--dev-bind-try" && w[1] == "/dev/kvm" && w[2] == "/dev/kvm"));
         assert!(strs
             .windows(3)
             .any(|w| w[0] == "--setenv" && w[1] == "HOME" && w[2] == home.display().to_string()));

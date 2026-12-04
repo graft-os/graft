@@ -2553,6 +2553,7 @@ fn ensure_fhs_compat_symlinks(rootfs: &Path) {
         "work",
         "out",
         "tmp",
+        "var/tmp",
         "proc",
         "dev",
         "inputs",
@@ -2571,7 +2572,8 @@ fn ensure_fhs_compat_symlinks(rootfs: &Path) {
     // Pre-create empty bind-mount targets under `/dev` so unshare sandboxes can bind host
     // character devices directly onto a read-only rootfs without mounting a `nodev` tmpfs.
     if rootfs.join("dev").is_dir() {
-        for node in ["null", "zero", "urandom", "random", "full", "tty"] {
+        // `kvm` is bound only in dev shells, when the host has it (QEMU guests at native speed).
+        for node in ["null", "zero", "urandom", "random", "full", "tty", "kvm"] {
             let p = rootfs.join("dev").join(node);
             if p.symlink_metadata().is_err() {
                 let _ = fs::write(&p, b"");

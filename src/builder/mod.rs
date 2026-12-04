@@ -947,6 +947,8 @@ fn run_bwrap_build(
         .arg("/proc")
         .arg("--tmpfs")
         .arg("/tmp")
+        .arg("--tmpfs")
+        .arg("/var/tmp")
         .arg("--bind")
         .arg(work_dir)
         .arg("/work")
@@ -1053,6 +1055,7 @@ fn run_unshare_build(
          \"$MOUNT\" --bind {work} \"$ROOT/work\"\n\
          \"$MOUNT\" --bind {out} \"$ROOT/out\"\n\
          \"$MOUNT\" -t tmpfs tmpfs \"$ROOT/tmp\"\n\
+         if [ -d \"$ROOT/var/tmp\" ]; then \"$MOUNT\" -t tmpfs tmpfs \"$ROOT/var/tmp\"; fi\n\
          for n in null zero urandom random full; do\n\
            if [ -e \"/dev/$n\" ] && [ -e \"$ROOT/dev/$n\" ]; then \"$MOUNT\" --bind \"/dev/$n\" \"$ROOT/dev/$n\" 2>/dev/null || true; fi\n\
          done\n\
