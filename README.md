@@ -45,7 +45,7 @@ Nix proved that purely functional, declarative environments are the right founda
            • builds/<input-hash>/out/           (cached hermetic builds + CA output hash)
         │
         ▼  Zero-Patch FHS Runtime
-           bwrap (user+mount ns) ─► unshare (ro-bind rootfs + tmpfs /tmp,/dev + /work)
+           bwrap (user+mount ns) ─► unshare (ro-bind rootfs + tmpfs /tmp,/var/tmp,/dev + /work)
            ─► direct ld-linux/ld-musl fallback
 ```
 
@@ -268,7 +268,7 @@ cargo run -- store clean-cache
 - **Verified third-party and Nix sources**: an extra apt repo with a `key` must pass `gpgv` (InRelease, or Release + Release.gpg); every Nix narinfo must carry a valid ed25519 signature from a trusted key (`GRAFT_NIX_PUBLIC_KEYS`, default cache.nixos.org's) and each NAR is checked against the signed `NarHash`.
 - **Pinned snapshots**: `registry.debian { release = "trixie@20251101T000000Z" }` resolves against `snapshot.debian.org` and `registry.opensuse { release = "tumbleweed@20261130" }` resolves against `download.opensuse.org/history/<date>/tumbleweed/repo/oss`, so `graft.lock` URLs remain reproducible.
 - **Constraint-aware backtracking solver**: dpkg version ordering, version intersection/re-selection, OR-dependency backtracking on transitive conflicts, versioned `Provides`, bidirectional concrete & virtual `Conflicts`/`Breaks`, and optional `Recommends`.
-- **Hermetic sandboxes**: builds disable network by default (`network = true` opts in with `/etc/resolv.conf` bound and a separate cache namespace); both `bwrap` and `unshare` mount the rootfs read-only with isolated `tmpfs` `/tmp` & `/dev` and bind `$PWD` at `/work`.
+- **Hermetic sandboxes**: builds disable network by default (`network = true` opts in with `/etc/resolv.conf` bound and a separate cache namespace); both `bwrap` and `unshare` mount the rootfs read-only with isolated `tmpfs` `/tmp`, `/var/tmp` & `/dev` and bind `$PWD` at `/work` (dev shells also see the host's `/dev/kvm`).
 - **Clean binary exposure**: `graft install`, `graft home`, and `isolate(...)` expose only the binaries of requested root packages (never leaking dependency tools like `ldd`/`iconv`), handling dynamic ELFs, static ELFs, symlinks, and `#!` scripts.
 - Package names that aren't identifiers can be quoted: `debian.{ "libstdc++6", gcc }`.
 
