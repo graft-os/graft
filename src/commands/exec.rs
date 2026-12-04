@@ -29,7 +29,7 @@ pub fn cmd_build(
     rebuild: bool,
     out_link: Option<PathBuf>,
 ) -> Result<ExitCode, String> {
-    let (_, val) = eval_target(&file, target.as_deref(), true)?;
+    let (name, val) = eval_target(&file, target.as_deref(), true)?;
     let spec = match val {
         Value::Build(b) => b,
         other => {
@@ -42,7 +42,7 @@ pub fn cmd_build(
     let store = Store::open(Store::default_root())?;
     let lock_path = default_lock_path(&file);
     let lock_opt = if locked {
-        Some(Lockfile::load(&lock_path)?)
+        Some(Lockfile::load_target(&lock_path, &name)?)
     } else {
         None
     };
@@ -1462,7 +1462,7 @@ pub fn run_installable(
             match val {
                 Value::Build(spec) => {
                     let lock_opt = if locked {
-                        Some(Lockfile::load(&lock_path)?)
+                        Some(Lockfile::load_target(&lock_path, &name)?)
                     } else {
                         None
                     };
@@ -1523,7 +1523,7 @@ pub fn run_installable(
                 }
                 Value::App(app) => {
                     let locked_env = if locked {
-                        let lf = Lockfile::load(&lock_path)?;
+                        let lf = Lockfile::load_target(&lock_path, &name)?;
                         lf.environments
                             .get("primary")
                             .or_else(|| lf.environments.values().next())
@@ -1597,7 +1597,7 @@ pub fn run_installable(
                 }
                 Value::Pkg(pkg) => {
                     let locked_env = if locked {
-                        let lf = Lockfile::load(&lock_path)?;
+                        let lf = Lockfile::load_target(&lock_path, &name)?;
                         lf.environments
                             .get("primary")
                             .or_else(|| lf.environments.values().next())

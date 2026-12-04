@@ -99,9 +99,14 @@ pub enum Commands {
         /// Target `.graft` file (defaults to `./graft.graft`)
         #[arg(default_value = "graft.graft")]
         file: PathBuf,
-        /// Target binding name (defaults to `default` or first Env/Shell/Build)
+        /// Target binding to lock (repeatable; defaults to `default` and every Shell, Build, App
+        /// and Home binding)
         #[arg(short, long)]
-        target: Option<String>,
+        target: Vec<String>,
+        /// Architecture to resolve for (repeatable: `--arch x86_64 --arch aarch64`; defaults to
+        /// the host's). Entries for architectures not named are kept
+        #[arg(long, value_name = "ARCH")]
+        arch: Vec<String>,
         /// Output lockfile path (defaults to `graft.lock` in the recipe's directory)
         #[arg(short, long)]
         output: Option<PathBuf>,

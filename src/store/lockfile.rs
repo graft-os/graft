@@ -1,15 +1,31 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Lockfile {
     pub version: u32,
+    /// The closure of one target on one architecture: the default target on the machine that
+    /// ran `graft lock` (what graft before multi-target locks reads).
     pub environments: BTreeMap<String, LockedEnv>,
+    /// Every locked target per architecture, keyed `<target>@<arch>` (see [`target_key`]).
+    /// Written only when a recipe locks more than one target or architecture.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub targets: BTreeMap<String, BTreeMap<String, LockedEnv>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The `targets` key for binding `name` resolved for `arch`.
+pub fn target_key(name: &str, arch: &str) -> String {
+    format!("{}@{}", name, arch)
+}
+
+/// Splits a `targets` key into binding name and architecture.
+pub fn split_target_key(key: &str) -> Option<(&str, &str)> {
+    key.rsplit_once('@')
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LockedEnv {
     pub domain: String,
     pub provider: String,
@@ -28,7 +44,7 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LockedPackage {
     pub name: String,
     pub version: String,
@@ -69,7 +85,53 @@ impl Lockfile {
         Self {
             version: 1,
             environments: BTreeMap::new(),
+            targets: BTreeMap::new(),
         }
+    }
+
+    /// A lockfile holding only `environments`.
+    pub fn from_environments(environments: BTreeMap<String, LockedEnv>) -> Self {
+        Self {
+            environments,
+            ..Self::new()
+        }
+    }
+
+    /// The closure of target `name` on `arch`: its `targets` entry, else the single-target
+    /// `environments` (which callers then check against the target, as before).
+    pub fn for_target(&self, name: &str, arch: &str) -> Lockfile {
+        match self.targets.get(&target_key(name, arch)) {
+            Some(envs) => Self::from_environments(envs.clone()),
+            None => Self::from_environments(self.environments.clone()),
+        }
+    }
+
+    /// [`Lockfile::load`] then [`Lockfile::for_target`] for the architecture graft resolves for.
+    pub fn load_target(path: &Path, name: &str) -> Result<Self, String> {
+        Ok(Self::load(path)?.for_target(name, crate::lang::types::default_arch()))
+    }
+
+    /// Architectures with entries in `targets`.
+    pub fn arches(&self) -> BTreeSet<String> {
+        self.targets
+            .keys()
+            .filter_map(|k| split_target_key(k).map(|(_, a)| a.to_string()))
+            .collect()
+    }
+
+    /// Every locked environment, keyed `env` (single-target) or `target@arch/env`.
+    pub fn all_environments(&self) -> BTreeMap<String, &LockedEnv> {
+        let mut out: BTreeMap<String, &LockedEnv> = self
+            .environments
+            .iter()
+            .map(|(k, e)| (k.clone(), e))
+            .collect();
+        for (tk, envs) in &self.targets {
+            for (k, e) in envs {
+                out.insert(format!("{}/{}", tk, k), e);
+            }
+        }
+        out
     }
 
     #[allow(dead_code)]
@@ -85,7 +147,7 @@ impl Lockfile {
                 path.display()
             ));
         }
-        for (env_key, env) in &lf.environments {
+        for (env_key, env) in lf.all_environments() {
             for pkg in &env.packages {
                 if pkg.name.is_empty() {
                     return Err(format!(
@@ -145,12 +207,13 @@ impl Lockfile {
     /// (`next`), showing added, removed, and version-changed packages per environment.
     pub fn render_diff(&self, next: &Lockfile) -> String {
         let mut out = String::new();
-        let mut env_keys = std::collections::BTreeSet::new();
-        for k in self.environments.keys().chain(next.environments.keys()) {
+        let (old_envs, new_envs) = (self.all_environments(), next.all_environments());
+        let mut env_keys = BTreeSet::new();
+        for k in old_envs.keys().chain(new_envs.keys()) {
             env_keys.insert(k.as_str());
         }
         for key in env_keys {
-            match (self.environments.get(key), next.environments.get(key)) {
+            match (old_envs.get(key).copied(), new_envs.get(key).copied()) {
                 (None, Some(new_env)) => {
                     out.push_str(&format!(
                         "  + env [{}] ({}, {} package(s))\n",
@@ -211,6 +274,53 @@ impl Lockfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn env(arch: &str, roots: &[&str]) -> LockedEnv {
+        LockedEnv {
+            domain: format!("debian:trixie:{}", arch),
+            provider: "debian".into(),
+            release: "trixie".into(),
+            arch: arch.into(),
+            roots: roots.iter().map(|r| r.to_string()).collect(),
+            packages: vec![],
+            variant: None,
+        }
+    }
+
+    #[test]
+    fn targets_are_per_binding_and_arch_and_optional_on_disk() {
+        let tmp =
+            std::env::temp_dir().join(format!("graft-lf-targets-{}.lock", std::process::id()));
+        let mut lf = Lockfile::new();
+        lf.environments
+            .insert("toolchain".into(), env("x86_64", &["gcc"]));
+        // A single-target lockfile keeps the old format: no `targets` key.
+        lf.save(&tmp).unwrap();
+        assert!(!fs::read_to_string(&tmp).unwrap().contains("\"targets\""));
+
+        let dev = BTreeMap::from([("primary".to_string(), env("x86_64", &["git"]))]);
+        let dev_arm = BTreeMap::from([("primary".to_string(), env("aarch64", &["git"]))]);
+        lf.targets.insert(target_key("dev", "x86_64"), dev.clone());
+        lf.targets
+            .insert(target_key("dev", "aarch64"), dev_arm.clone());
+        lf.save(&tmp).unwrap();
+        let loaded = Lockfile::load(&tmp).unwrap();
+        assert_eq!(loaded.for_target("dev", "x86_64").environments, dev);
+        assert_eq!(loaded.for_target("dev", "aarch64").environments, dev_arm);
+        // Unknown targets fall back to the single-target closure.
+        assert_eq!(
+            loaded.for_target("default", "x86_64").environments,
+            lf.environments
+        );
+        assert_eq!(
+            loaded.arches().into_iter().collect::<Vec<_>>(),
+            ["aarch64", "x86_64"]
+        );
+        let all = loaded.all_environments();
+        assert!(all.contains_key("toolchain") && all.contains_key("dev@aarch64/primary"));
+        assert_eq!(split_target_key("dev@aarch64"), Some(("dev", "aarch64")));
+        let _ = fs::remove_file(&tmp);
+    }
 
     #[test]
     fn load_validates_version_and_sha256() {

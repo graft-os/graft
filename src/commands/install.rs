@@ -290,7 +290,10 @@ pub fn cmd_home(action: HomeAction) -> Result<ExitCode, String> {
             };
             let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
             let lock_opt = if locked {
-                Some(Lockfile::load(&default_lock_path(&file))?)
+                Some(Lockfile::load_target(
+                    &default_lock_path(&file),
+                    target.as_deref().unwrap_or("default"),
+                )?)
             } else {
                 None
             };
@@ -409,7 +412,7 @@ pub fn cmd_gc(dry_run: bool, keep_generations: Option<usize>) -> Result<ExitCode
             for entry in rd.flatten() {
                 let lf_path = entry.path().join("graft.lock");
                 if let Ok(lf) = Lockfile::load(&lf_path) {
-                    for env in lf.environments.values() {
+                    for env in lf.all_environments().into_values() {
                         for p in &env.packages {
                             live_pkgs.insert(p.sha256.clone());
                         }
@@ -685,7 +688,10 @@ pub fn install_installable(
 
             let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
             let lock_opt = if locked_mode {
-                Some(Lockfile::load(&default_lock_path(&file))?)
+                Some(Lockfile::load_target(
+                    &default_lock_path(&file),
+                    &binding_name,
+                )?)
             } else {
                 None
             };

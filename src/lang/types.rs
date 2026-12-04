@@ -240,6 +240,7 @@ impl TypeChecker {
         env.insert("archive".to_string(), Type::Any);
         env.insert("github".to_string(), Type::Any);
         env.insert("system".to_string(), Type::Any);
+        env.insert("hostArch".to_string(), Type::Str);
         env.insert("home".to_string(), Type::Any);
         env.insert("map".to_string(), Type::Any);
         env.insert("filter".to_string(), Type::Any);
@@ -2878,8 +2879,37 @@ pub fn resolve_import_path(base_dir: Option<&Path>, raw: &str) -> PathBuf {
     }
 }
 
+static ARCH_OVERRIDE: std::sync::RwLock<Option<&'static str>> = std::sync::RwLock::new(None);
+
+/// The architecture recipes resolve for when they name none: the host's, or the one
+/// `graft lock --arch` set with [`set_arch_override`]. Recipes see it as `hostArch`.
 pub fn default_arch() -> &'static str {
-    std::env::consts::ARCH
+    ARCH_OVERRIDE
+        .read()
+        .ok()
+        .and_then(|a| *a)
+        .unwrap_or(std::env::consts::ARCH)
+}
+
+/// The architectures graft resolves and locks for.
+pub const SUPPORTED_ARCHES: [&str; 2] = ["x86_64", "aarch64"];
+
+/// Makes [`default_arch`] return `arch` (`None` restores the host's). Only `graft lock` uses
+/// it, to resolve a recipe for another machine; nothing runs for that architecture.
+pub fn set_arch_override(arch: Option<&str>) -> Result<(), String> {
+    let arch = match arch {
+        None => None,
+        Some(a) => Some(*SUPPORTED_ARCHES.iter().find(|s| **s == a).ok_or_else(|| {
+            format!(
+                "unsupported architecture '{}' (expected x86_64 or aarch64)",
+                a
+            )
+        })?),
+    };
+    *ARCH_OVERRIDE
+        .write()
+        .map_err(|_| "architecture override lock poisoned")? = arch;
+    Ok(())
 }
 
 pub fn default_release_for_provider(provider: &str) -> &'static str {

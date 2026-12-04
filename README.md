@@ -248,6 +248,7 @@ cargo run -- audit graft.lock --fixable --json   # CI: exits 1 on fixable >= --f
 # 10. Lock, CI-check & replay offline (defaults to `graft.lock` next to the `.graft` file; supports full Build DAGs too!)
 cargo run -- lock examples/devshell.graft
 cargo run -- lock examples/devshell.graft --check
+cargo run -- lock graft.graft --arch x86_64 --arch aarch64   # every target, both machines, one graft.lock
 GRAFT_OFFLINE=1 cargo run -- run examples/devshell.graft --locked -- jq --version
 
 # 11. Inspect CAS deduplication stats, verify integrity & clean cached indices
