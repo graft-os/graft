@@ -24,6 +24,8 @@ pub struct Inventory {
     /// Every installed RPM package name.
     #[serde(skip)]
     pub rpm_installed: BTreeSet<String>,
+    /// Installed comps groups and environments (libdnf5's system state).
+    pub dnf_comps: DnfComps,
     /// `cargo install` crates: name -> (version, bins).
     pub cargo: BTreeMap<String, CargoCrate>,
     pub rustup_toolchains: Vec<String>,
@@ -103,6 +105,7 @@ impl Inventory {
             apt_installed,
             dnf_requested,
             rpm_installed,
+            dnf_comps: DnfComps::load(Path::new(LIBDNF5_STATE)),
             cargo: cargo_installs(&cargo_home()),
             rustup_toolchains: rustup_toolchains(),
             host_npm_global: host_npm_global(),
@@ -302,6 +305,114 @@ pub fn rpm_versions() -> BTreeMap<String, String> {
             (name != "gpg-pubkey").then(|| (name.to_string(), ver.to_string()))
         })
         .collect()
+}
+
+/// Where libdnf5 keeps the system state (installed groups and environments).
+pub const LIBDNF5_STATE: &str = "/usr/lib/sysimage/libdnf5";
+
+/// One installed comps group, as libdnf5 records it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DnfGroup {
+    /// The packages installing the group brought in (packages excluded at the time are not
+    /// listed, so a listed package that is gone was removed afterwards).
+    pub packages: Vec<String>,
+    /// Installed on its own (`dnf install @group`), not only as part of an environment.
+    pub userinstalled: bool,
+}
+
+/// Installed comps groups and environments: the base a Fedora system was built from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DnfComps {
+    pub groups: BTreeMap<String, DnfGroup>,
+    /// Environment id -> the groups it is made of.
+    pub environments: BTreeMap<String, Vec<String>>,
+}
+
+impl DnfComps {
+    /// Reads `groups.toml` and `environments.toml` in `dir`; missing or unreadable files give an
+    /// empty state (dnf4 systems and non-Fedora hosts).
+    pub fn load(dir: &Path) -> DnfComps {
+        let read = |name: &str| {
+            fs::read_to_string(dir.join(name))
+                .ok()
+                .and_then(|src| super::minitoml::parse(&src).ok())
+        };
+        let strings = |v: &serde_json::Value| -> Vec<String> {
+            v.as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut comps = DnfComps::default();
+        if let Some(v) = read("groups.toml") {
+            if let Some(groups) = v.get("groups").and_then(|g| g.as_object()) {
+                for (id, g) in groups {
+                    comps.groups.insert(
+                        id.clone(),
+                        DnfGroup {
+                            packages: strings(&g["packages"]),
+                            userinstalled: g["userinstalled"].as_bool().unwrap_or(false),
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(v) = read("environments.toml") {
+            if let Some(envs) = v.get("environments").and_then(|g| g.as_object()) {
+                for (id, e) in envs {
+                    comps.environments.insert(id.clone(), strings(&e["groups"]));
+                }
+            }
+        }
+        comps
+    }
+
+    /// Whether `id` is an installed group or environment.
+    pub fn has(&self, id: &str) -> bool {
+        self.groups.contains_key(id) || self.environments.contains_key(id)
+    }
+
+    /// The base to record, as `@id`: every environment, plus the groups installed on their own
+    /// that no installed environment already brings.
+    pub fn base(&self) -> Vec<String> {
+        let in_env: BTreeSet<&str> = self
+            .environments
+            .values()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        self.environments
+            .keys()
+            .map(|e| format!("@{}", e))
+            .chain(
+                self.groups
+                    .iter()
+                    .filter(|(id, g)| g.userinstalled && !in_env.contains(id.as_str()))
+                    .map(|(id, _)| format!("@{}", id)),
+            )
+            .collect()
+    }
+
+    /// Packages an installed group brought in that are no longer installed: removed from the
+    /// base by hand.
+    pub fn removed(&self, installed: &BTreeSet<String>) -> BTreeSet<String> {
+        self.groups
+            .values()
+            .flat_map(|g| &g.packages)
+            .filter(|p| !installed.contains(*p))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether some installed group lists `pkg` among the packages it brought in.
+    pub fn brought_in(&self, pkg: &str) -> bool {
+        self.groups
+            .values()
+            .any(|g| g.packages.iter().any(|p| p == pkg))
+    }
 }
 
 /// Packages explicitly requested through dnf, minus those removed or demoted later.
@@ -721,6 +832,61 @@ End-Date: 2026-12-03  09:00:01
         let got: Vec<String> = parse_dnf_history(json).into_iter().collect();
         assert_eq!(got, vec!["fcitx5", "fcitx5-hangul", "gcc"]);
         assert!(parse_dnf_history("not json").is_empty());
+    }
+
+    #[test]
+    fn comps_base_and_removals() {
+        let dir = std::env::temp_dir().join(format!("graft-comps-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("groups.toml"),
+            r#"version = "1.0"
+
+[groups]
+[groups.anaconda-tools]
+packages = ["chrony"]
+userinstalled = true
+
+[groups.kde-apps]
+packages = [
+    "kcalc",
+    "kmahjongg",
+]
+userinstalled = false
+
+[groups.kde-desktop]
+packages = ["plasma-desktop"]
+userinstalled = true
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("environments.toml"),
+            "version = \"1.0\"\n\n[environments]\nkde-desktop-environment = {groups = [\n    \"kde-apps\",\n    \"kde-desktop\",\n]}\n",
+        )
+        .unwrap();
+        let comps = DnfComps::load(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            comps.base(),
+            vec!["@kde-desktop-environment", "@anaconda-tools"],
+            "kde-desktop comes with the environment"
+        );
+        assert!(comps.has("kde-apps") && comps.has("kde-desktop-environment"));
+        assert!(!comps.has("gnome-desktop"));
+        let installed: BTreeSet<String> = ["chrony", "kcalc", "plasma-desktop"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            comps.removed(&installed).into_iter().collect::<Vec<_>>(),
+            vec!["kmahjongg"]
+        );
+        assert!(comps.brought_in("kmahjongg") && !comps.brought_in("gh"));
+        assert_eq!(
+            DnfComps::load(Path::new("/nonexistent")),
+            DnfComps::default()
+        );
     }
 
     #[test]

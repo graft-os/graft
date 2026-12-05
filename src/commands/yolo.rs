@@ -242,7 +242,17 @@ fn phase_record() -> Result<Vec<Proposal>, String> {
     for (kind, item, _) in &report.untracked {
         let (spec, why, default_yes) = match kind.as_str() {
             "apt" => (format!("apt:{}", item), "you installed it with apt", true),
-            "dnf" => (format!("dnf:{}", item), "you installed it with dnf", true),
+            "dnf" => (
+                format!("dnf:{}", item),
+                if item.starts_with('@') {
+                    "the dnf group this system is built from"
+                } else if item.starts_with('-') {
+                    "a group brought it in and you removed it: `graft apply` leaves it out"
+                } else {
+                    "you installed it with dnf"
+                },
+                true,
+            ),
             "cargo" => (
                 format!("cargo:{}", item),
                 "installed with cargo install",

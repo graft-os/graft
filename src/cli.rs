@@ -339,17 +339,17 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Install and record in the world file: `node@24`, `npm:pnpm`, `apt:htop`, `dnf:htop`, `cargo:<crate>`, or a known tool (`claude`)
+    /// Install and record in the world file: `node@24`, `npm:pnpm`, `apt:htop`, `dnf:htop`, `dnf:@<group>`, `cargo:<crate>`, or a known tool (`claude`)
     Add {
         /// World specs to install and record
         #[arg(required = true)]
         specs: Vec<String>,
     },
-    /// Record something already installed in the world file (`claude`, `apt:gh`, `dnf:gh`, `cargo:<crate>`), without reinstalling it
+    /// Record something already installed in the world file (`claude`, `apt:gh`, `dnf:gh`, `dnf:@<group>`, `dnf:-<removed pkg>`, `cargo:<crate>`), without reinstalling it
     Adopt {
         /// World specs to record (a bare name is a tool: its executable and the paths it owns)
         specs: Vec<String>,
-        /// Record every untracked apt/dnf package, cargo crate, and known tool that `graft status` shows
+        /// Record every untracked apt/dnf package, dnf group and removal, cargo crate, and known tool that `graft status` shows
         #[arg(long)]
         all: bool,
         /// Shell command that installs the tool (run by `graft apply` when it is missing)

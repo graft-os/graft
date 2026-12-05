@@ -17,6 +17,7 @@ graft add node@24            install, then record
 graft add npm:pnpm           a global npm CLI (or just `npm install -g pnpm`)
 graft add apt:htop           sudo apt install htop, then record
 graft add dnf:htop           sudo dnf install htop, then record (Fedora)
+graft adopt dnf:@kde-desktop-environment   record the dnf group the system is built from
 graft add cargo:cargo-nextest
 graft remove npm:pnpm        uninstall, then drop from the record
 graft remove claude --purge  run its uninstaller or trash what it owns (and, with --purge, its settings)
@@ -96,7 +97,8 @@ store's profile, and a test or sandbox store never touches your own record.
 | `npm` | graft | Each tool gets its own prefix under `~/.graft/world/npm/<name>` and stays pinned to the Node.js release it was installed with, so changing the default Node.js never breaks it. Its executables are linked into the profile. |
 | `cargo` | `cargo install` | graft runs `cargo install` / `cargo uninstall` and records the crate. |
 | `apt` | apt | graft runs `sudo apt install` / `apt remove` and records the package. |
-| `dnf` | dnf | graft runs `sudo dnf install` / `dnf remove` and records the package (Fedora). The field is left out of the file while it is empty. |
+| `dnf` | dnf | graft runs `sudo dnf install` / `dnf remove` and records the package (Fedora). `@id` entries are comps environments and groups (see below). The field is left out of the file while it is empty. |
+| `dnf_removed` | dnf | Packages a recorded group brings in that you removed. `graft apply` installs groups with `--exclude` for them, and removes them where they are installed. |
 | `install` | `graft install` | Every `graft install debian#jq` (or `file.graft#target`) records its origin; `graft remove` drops it, and `graft apply` installs what is missing. Origins pointing at a local `.graft` file only replay where that file exists. |
 | `vendor` | the tool's own installer | For tools that install and update themselves (rustup, Claude Code, Codex, ...). graft records how to install them and which paths they own, leaves updates to them, and can remove them cleanly. |
 
@@ -137,6 +139,38 @@ Switching the default (`graft add node@26`) leaves existing tools on the release
 with; `graft status` shows which ones. `graft upgrade` (or `npm update -g`) reinstalls a tool when
 it has a newer version or is not on the current default Node.js; `graft upgrade` also moves
 `node@24` to the newest 24.x. Releases nothing uses any more are deleted automatically.
+
+### Fedora: the base as groups, then what you changed
+
+A Fedora system is built from comps groups: Fedora KDE is the `kde-desktop-environment`
+environment, which pulls in `core`, `kde-desktop`, `kde-apps`, `libreoffice` and more. graft
+records that base as groups instead of the two thousand packages it consists of, then what you
+added and what you took away:
+
+```ml
+let world = {
+  dnf = ["@anaconda-tools", "@kde-desktop-environment", "fcitx5", "fcitx5-hangul", "gh"],
+  dnf_removed = ["kmahjongg", "kpat"],
+  ...
+}
+```
+
+- `graft status` lists as untracked every installed environment (`@kde-desktop-environment`),
+  and every group installed on its own that no environment brings (`@anaconda-tools`). Groups an
+  environment brings are not listed separately.
+- A package a group brought in that is no longer installed shows up as `-<pkg>`
+  (`graft adopt dnf:-kmahjongg`). Packages left out with `--exclude` when the system was built
+  are not listed: libdnf5 records only what the group actually installed.
+- `graft remove dnf:kmahjongg` on a group member records `dnf:-kmahjongg` by itself.
+  `graft add dnf:kmahjongg` (or `graft remove dnf:-kmahjongg`) installs it again and drops the
+  removal from the record.
+- `graft add dnf:@kde-pim` installs a group; `graft remove dnf:@kde-pim` asks first, then runs
+  `dnf remove @kde-pim`.
+- `graft apply` installs missing groups with the recorded removals excluded, then removes recorded
+  removals that are installed.
+
+graft reads the installed groups from libdnf5's state (`/usr/lib/sysimage/libdnf5/groups.toml`
+and `environments.toml`), so this needs dnf5 (Fedora 41 and later).
 
 ## How `graft status` finds untracked things
 

@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod doctor;
 pub mod dotfiles;
 pub mod inventory;
+pub mod minitoml;
 pub mod node;
 pub mod presets;
 pub mod track;
@@ -37,9 +38,14 @@ pub struct WorldRecord {
     /// Debian packages installed with apt.
     #[serde(default)]
     pub apt: Vec<String>,
-    /// Fedora (RPM) packages installed with dnf.
+    /// Fedora (RPM) packages installed with dnf, and the comps environments and groups the
+    /// system is built from (`@kde-desktop-environment`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dnf: Vec<String>,
+    /// Packages those groups bring in that were removed by hand: `graft apply` leaves them out
+    /// when it installs a group, and removes them where they are installed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dnf_removed: Vec<String>,
     /// Packages and builds installed with `graft install`, by origin (`debian:trixie:x86_64#jq`,
     /// `/path/app.graft#default`), so `graft apply` can install them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -82,15 +88,18 @@ pub enum Spec {
     Npm(String),
     Cargo(String),
     Apt(String),
+    /// A dnf package, or a comps group or environment (`@kde-apps`).
     Dnf(String),
+    /// A package a recorded group brings in, removed on purpose (`dnf:-kmahjongg`).
+    DnfRemoved(String),
     /// A `graft install` origin.
     Install(String),
     Vendor(String),
 }
 
 impl Spec {
-    /// Parses `node[@ver]`, `npm:<pkg>`, `cargo:<crate>`, `apt:<pkg>`, `dnf:<pkg>`, or a bare
-    /// vendor name.
+    /// Parses `node[@ver]`, `npm:<pkg>`, `cargo:<crate>`, `apt:<pkg>`, `dnf:<pkg>`,
+    /// `dnf:@<group>`, `dnf:-<pkg>` (removed from the base), or a bare vendor name.
     pub fn parse(raw: &str) -> Result<Spec, String> {
         let raw = raw.trim();
         if raw.is_empty() {
@@ -116,7 +125,14 @@ impl Spec {
                 "npm" => Ok(Spec::Npm(rest.into())),
                 "cargo" => Ok(Spec::Cargo(rest.into())),
                 "apt" | "debian" => Ok(Spec::Apt(rest.into())),
-                "dnf" | "fedora" | "rpm" => Ok(Spec::Dnf(rest.into())),
+                "dnf" | "fedora" | "rpm" => match rest.strip_prefix('-') {
+                    Some(p) if p.is_empty() || p.starts_with(['-', '@']) => {
+                        Err(format!("invalid package name in '{}'", raw))
+                    }
+                    Some(p) => Ok(Spec::DnfRemoved(p.into())),
+                    None if rest == "@" => Err(format!("missing group name in '{}'", raw)),
+                    None => Ok(Spec::Dnf(rest.into())),
+                },
                 "install" => Ok(Spec::Install(rest.into())),
                 other => Err(format!(
                     "unknown kind `{}:` in '{}' (expected npm:, cargo:, apt:, dnf:, node@<ver>, or a tool name)",
@@ -140,6 +156,7 @@ impl Spec {
             Spec::Cargo(c) => format!("cargo:{}", c),
             Spec::Apt(p) => format!("apt:{}", p),
             Spec::Dnf(p) => format!("dnf:{}", p),
+            Spec::DnfRemoved(p) => format!("dnf:-{}", p),
             Spec::Install(o) => format!("install:{}", o),
             Spec::Vendor(n) => n.clone(),
         }
@@ -169,7 +186,14 @@ impl WorldRecord {
             Spec::Npm(s) => upsert(&mut self.npm, s, npm_name),
             Spec::Cargo(s) => upsert(&mut self.cargo, s, cargo_name),
             Spec::Apt(s) => upsert(&mut self.apt, s, |x| x),
-            Spec::Dnf(s) => upsert(&mut self.dnf, s, |x| x),
+            Spec::Dnf(s) => {
+                upsert(&mut self.dnf, s, |x| x);
+                remove_by(&mut self.dnf_removed, s, |x| x);
+            }
+            Spec::DnfRemoved(s) => {
+                upsert(&mut self.dnf_removed, s, |x| x);
+                remove_by(&mut self.dnf, s, |x| x);
+            }
             Spec::Install(o) => upsert(&mut self.install, o, |x| x),
             Spec::Vendor(n) => {
                 self.vendor.entry(n.clone()).or_default();
@@ -186,6 +210,7 @@ impl WorldRecord {
             Spec::Cargo(s) => remove_by(&mut self.cargo, cargo_name(s), cargo_name),
             Spec::Apt(s) => remove_by(&mut self.apt, s, |x| x),
             Spec::Dnf(s) => remove_by(&mut self.dnf, s, |x| x),
+            Spec::DnfRemoved(s) => remove_by(&mut self.dnf_removed, s, |x| x),
             Spec::Install(o) => remove_by(&mut self.install, o, |x| x),
             Spec::Vendor(n) => self.vendor.remove(n).is_some(),
         }
@@ -198,6 +223,7 @@ impl WorldRecord {
             Spec::Cargo(s) => self.cargo.iter().any(|e| cargo_name(e) == cargo_name(s)),
             Spec::Apt(s) => self.apt.iter().any(|e| e == s),
             Spec::Dnf(s) => self.dnf.iter().any(|e| e == s),
+            Spec::DnfRemoved(s) => self.dnf_removed.iter().any(|e| e == s),
             Spec::Install(o) => self.install.contains(o),
             Spec::Vendor(n) => self.vendor.contains_key(n),
         }
@@ -224,6 +250,9 @@ impl WorldRecord {
         render_list(&mut out, "apt", &self.apt, 1);
         if !self.dnf.is_empty() {
             render_list(&mut out, "dnf", &self.dnf, 1);
+        }
+        if !self.dnf_removed.is_empty() {
+            render_list(&mut out, "dnf_removed", &self.dnf_removed, 1);
         }
         if !self.install.is_empty() {
             render_list(&mut out, "install", &self.install, 1);
@@ -408,6 +437,18 @@ mod tests {
         assert_eq!(Spec::parse("dnf:htop").unwrap(), Spec::Dnf("htop".into()));
         assert_eq!(Spec::parse("fedora:gh").unwrap(), Spec::Dnf("gh".into()));
         assert_eq!(
+            Spec::parse("dnf:@kde-apps").unwrap(),
+            Spec::Dnf("@kde-apps".into())
+        );
+        assert_eq!(
+            Spec::parse("dnf:-kmahjongg").unwrap(),
+            Spec::DnfRemoved("kmahjongg".into())
+        );
+        assert!(Spec::parse("dnf:-").is_err());
+        assert!(Spec::parse("dnf:--purge").is_err());
+        assert!(Spec::parse("dnf:-@kde-apps").is_err());
+        assert!(Spec::parse("dnf:@").is_err());
+        assert_eq!(
             Spec::parse("install:debian:trixie:x86_64#jq").unwrap(),
             Spec::Install("debian:trixie:x86_64#jq".into())
         );
@@ -444,13 +485,26 @@ mod tests {
     }
 
     #[test]
+    fn dnf_package_and_its_removal_exclude_each_other() {
+        let mut w = WorldRecord::default();
+        w.insert(&Spec::Dnf("kmahjongg".into()));
+        assert!(w.insert(&Spec::DnfRemoved("kmahjongg".into())));
+        assert!(w.dnf.is_empty());
+        assert_eq!(w.dnf_removed, vec!["kmahjongg".to_string()]);
+        assert!(w.insert(&Spec::Dnf("kmahjongg".into())));
+        assert!(w.dnf_removed.is_empty());
+        assert_eq!(Spec::DnfRemoved("x".into()).display(), "dnf:-x");
+    }
+
+    #[test]
     fn render_round_trips_through_the_graft_evaluator() {
         let mut w = WorldRecord {
             node: Some("24".into()),
             npm: vec!["@biomejs/biome".into(), "pnpm@9".into()],
             cargo: vec![],
             apt: vec!["gh".into(), "curl".into()],
-            dnf: vec!["fcitx5".into(), "fcitx5-hangul".into()],
+            dnf: vec!["@kde-desktop-environment".into(), "fcitx5".into()],
+            dnf_removed: vec!["kmahjongg".into()],
             install: vec!["debian:trixie:x86_64#jq".into()],
             vendor: BTreeMap::new(),
             dotfiles: vec!["~/.config/nvim".into(), "~/.gitconfig".into()],

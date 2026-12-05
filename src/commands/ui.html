@@ -262,7 +262,9 @@ function renderInstalled() {
     if (pm !== hostPm() && !w[pm].length) continue;
     const ups = updates[pm] || {};
     const upNames = w[pm].filter((p) => ups[p]);
-    s.append(group(`${pm} (시스템 패키지)`, w[pm], (p) => row(p,
+    s.append(group(`${pm} (시스템 패키지)`, w[pm], (p) => p.startsWith("@") ? row(p,
+        "기본 구성 그룹: 이 시스템이 만들어진 바탕", el("span", { class: "chip" }, "그룹"),
+        [btn("기록에서 빼기", "forget", `${pm}:${p}`, { confirm: `${pm}:${p} 를 기록에서 뺄까요? (아무것도 지우지 않습니다)` })]) : row(p,
         ups[p] ? `${ups[p].old} → ${ups[p].new}` : null,
         ups[p] ? el("span", { class: "chip up" }, "업데이트") : null,
         [ups[p] ? btn("업데이트", "upgrade", `${pm}:${p}`) : null,
@@ -272,6 +274,12 @@ function renderInstalled() {
         actions: upNames.length ? [el("button", { class: "small act primary",
           onclick: () => run("upgrade", pm, `${pm} 업그레이드를 실행할까요? (${upNames.length}개 기록된 패키지 포함)`) }, `전부 업그레이드 (${upNames.length})`)] : [] }));
   }
+
+  if (w.dnf_removed.length)
+    s.append(group("dnf: 기본 구성에서 뺀 것", w.dnf_removed, (p) => row(p,
+        "그룹에 들어 있지만 지운 패키지. graft apply 가 설치하지 않고, 있으면 지웁니다.", null,
+        [btn("다시 설치", "remove", `dnf:-${p}`, { confirm: `${p} 를 다시 설치하고 '뺀 것' 기록에서 지울까요? (관리자 비밀번호 필요)` }),
+         btn("기록에서 빼기", "forget", `dnf:-${p}`, { confirm: `dnf:-${p} 를 기록에서 뺄까요? (아무것도 설치하지 않습니다)` })])));
 
   const installs = w.install.map((o) => ({ origin: o, name: (inst.install_names || {})[o] }));
   const extra = inst.graft_profile || [];
@@ -319,7 +327,10 @@ function renderUntracked() {
     el("code", {}, "graft apply"), " 로 그대로 설치할 수 있습니다."));
   s.append(group("기록 안 된 것", items, (it) => {
     const h = hintAction(it.hint);
-    const rm = ["apt", "dnf", "cargo"].includes(it.kind) ? `${it.kind}:${it.item}` : null;
+    // A group or a removal is never one click away from `remove` (that would drop a desktop, or
+    // reinstall something you removed).
+    const plain = !/^[@-]/.test(it.item);
+    const rm = plain && ["apt", "dnf", "cargo"].includes(it.kind) ? `${it.kind}:${it.item}` : null;
     return row(it.item, null, el("span", { class: "chip" }, it.kind),
       [h ? btn(h[0] === "add" ? "graft로 옮기기" : "기록", h[0], h[1]) : null,
        rm ? btn("삭제", "remove", rm, { danger: true, confirm: `${rm} 를 삭제할까요?` }) : null]);
@@ -344,7 +355,7 @@ function renderMissing() {
 
 function renderCards() {
   const w = status.world;
-  const tracked = w.apt.length + w.dnf.length + w.cargo.length + w.npm.length + w.install.length +
+  const tracked = w.apt.length + w.dnf.length + w.dnf_removed.length + w.cargo.length + w.npm.length + w.install.length +
     Object.keys(w.vendor || {}).length + (w.node ? 1 : 0);
   const pm = hostPm();
   const nUp = w[pm].filter((p) => (updates[pm] || {})[p]).length;
@@ -366,7 +377,7 @@ function renderCards() {
 function normalize(st) {
   st.world = st.world || {};
   st.installed = st.installed || {};
-  for (const k of ["apt", "dnf", "cargo", "npm", "install"]) st.world[k] = st.world[k] || [];
+  for (const k of ["apt", "dnf", "dnf_removed", "cargo", "npm", "install"]) st.world[k] = st.world[k] || [];
   st.world.vendor = st.world.vendor || {};
   for (const k of ["graft_profile", "rustup_toolchains"]) st.installed[k] = st.installed[k] || [];
   for (const k of ["npm", "install_names"]) st.installed[k] = st.installed[k] || {};

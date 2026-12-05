@@ -207,6 +207,38 @@ fn dnf(action: &str, pkgs: &[String]) -> Result<(), String> {
     dnf_run(&args)
 }
 
+/// `dnf install` of packages and `@groups`. When a group is among them, the packages recorded
+/// as removed from the base (`removed`) are excluded, so installing the group does not bring
+/// them back.
+fn dnf_install(pkgs: &[String], removed: &[String]) -> Result<(), String> {
+    dnf_run(&dnf_install_args(pkgs, removed))
+}
+
+fn dnf_install_args(pkgs: &[String], removed: &[String]) -> Vec<String> {
+    let mut args = Vec::new();
+    if pkgs.iter().any(|p| p.starts_with('@')) {
+        let exclude: Vec<&str> = removed
+            .iter()
+            .filter(|r| !pkgs.contains(r))
+            .map(String::as_str)
+            .collect();
+        if !exclude.is_empty() {
+            args.push(format!("--exclude={}", exclude.join(",")));
+        }
+    }
+    args.push("install".into());
+    args.extend(pkgs.iter().cloned());
+    args
+}
+
+/// Whether an entry of the record's `dnf` list (a package or an `@group`) is on this machine.
+fn dnf_entry_installed(inv: &Inventory, entry: &str) -> bool {
+    match entry.strip_prefix('@') {
+        Some(id) => inv.dnf_comps.has(id),
+        None => inv.rpm_installed.contains(entry),
+    }
+}
+
 /// Runs dnf as root (see [`root_run`]); without a terminal it is `dnf -y`.
 fn dnf_run(args: &[String]) -> Result<(), String> {
     root_run("dnf", &["dnf"], &["dnf", "-y"], args)
@@ -391,14 +423,34 @@ fn build_report(ctx: &Ctx, inv: &Inventory) -> Report {
         }
     }
 
-    for p in &inv.dnf_requested {
-        if !w.dnf.contains(p) {
-            untracked.push(("dnf".into(), p.clone(), format!("graft adopt dnf:{}", p)));
+    // The base (environments and groups) first, then what was added to and removed from it.
+    let dnf_untracked = inv
+        .dnf_comps
+        .base()
+        .into_iter()
+        .chain(inv.dnf_requested.iter().cloned())
+        .filter(|p| !w.dnf.contains(p));
+    for p in dnf_untracked {
+        untracked.push(("dnf".into(), p.clone(), format!("graft adopt dnf:{}", p)));
+    }
+    for p in inv.dnf_comps.removed(&inv.rpm_installed) {
+        if !w.dnf_removed.contains(&p) && !w.dnf.contains(&p) {
+            untracked.push((
+                "dnf".into(),
+                format!("-{}", p),
+                format!("graft adopt dnf:-{}", p),
+            ));
         }
     }
     for p in &w.dnf {
-        if !inv.rpm_installed.contains(p) {
+        if !dnf_entry_installed(inv, p) {
             missing.push(("dnf".into(), p.clone()));
+        }
+    }
+    // A removal is "missing" while the package is still installed: `graft apply` removes it.
+    for p in &w.dnf_removed {
+        if inv.rpm_installed.contains(p) {
+            missing.push(("dnf".into(), format!("-{}", p)));
         }
     }
 
@@ -577,8 +629,17 @@ pub fn cmd_status(json: bool) -> Result<ExitCode, String> {
     if !w.apt.is_empty() || !fedora {
         row("apt", w.apt.join(", "));
     }
-    if !w.dnf.is_empty() || fedora {
-        row("dnf", w.dnf.join(", "));
+    if !w.dnf.is_empty() || !w.dnf_removed.is_empty() || fedora {
+        let removed = w.dnf_removed.iter().map(|p| format!("-{}", p));
+        row(
+            "dnf",
+            w.dnf
+                .iter()
+                .cloned()
+                .chain(removed)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
     }
     row(
         "tools",
@@ -719,7 +780,7 @@ pub fn cmd_add(raw: &[String]) -> Result<ExitCode, String> {
         })
         .collect();
     if !dnf_pkgs.is_empty() {
-        dnf("install", &dnf_pkgs)?;
+        dnf_install(&dnf_pkgs, &ctx.world.dnf_removed)?;
         for p in dnf_pkgs {
             ctx.record(&Spec::Dnf(p))?;
         }
@@ -728,6 +789,10 @@ pub fn cmd_add(raw: &[String]) -> Result<ExitCode, String> {
     for spec in &specs {
         match spec {
             Spec::Apt(_) | Spec::Dnf(_) => {}
+            Spec::DnfRemoved(p) => {
+                dnf("remove", std::slice::from_ref(p))?;
+                ctx.record(spec)?;
+            }
             Spec::Node(v) => {
                 let version = node::install_node(&ctx.dirs, &ctx.profile, &mut ctx.state, v)?;
                 println!(
@@ -911,7 +976,7 @@ pub fn cmd_adopt(raw: &[String], all: bool, opts: AdoptOpts) -> Result<ExitCode,
         for (kind, item, _) in &report.untracked {
             match kind.as_str() {
                 "apt" => specs.push(Spec::Apt(item.clone())),
-                "dnf" => specs.push(Spec::Dnf(item.clone())),
+                "dnf" => specs.push(Spec::parse(&format!("dnf:{}", item))?),
                 "cargo" => specs.push(Spec::Cargo(item.clone())),
                 "install" => specs.push(Spec::Install(item.clone())),
                 "tool" => specs.push(Spec::Vendor(
@@ -949,10 +1014,21 @@ pub fn cmd_adopt(raw: &[String], all: bool, opts: AdoptOpts) -> Result<ExitCode,
                 ctx.record(spec)?;
             }
             Spec::Dnf(p) => {
-                if !installed.rpm_installed.contains(p) {
-                    return Err(format!("dnf package '{}' is not installed (use `graft add dnf:{}`)", p, p));
+                if !dnf_entry_installed(&installed, p) {
+                    let what = if p.starts_with('@') { "dnf group" } else { "dnf package" };
+                    return Err(format!("{} '{}' is not installed (use `graft add dnf:{}`)", what, p, p));
                 }
                 println!("ADOPTED dnf:{}", p);
+                ctx.record(spec)?;
+            }
+            Spec::DnfRemoved(p) => {
+                if installed.rpm_installed.contains(p) {
+                    return Err(format!(
+                        "dnf package '{}' is still installed (`graft remove dnf:{}` removes it and records that)",
+                        p, p
+                    ));
+                }
+                println!("ADOPTED dnf:-{} (left out of the base)", p);
                 ctx.record(spec)?;
             }
             Spec::Install(o) => {
@@ -1033,6 +1109,8 @@ pub fn remove_targets_world(name: &str) -> bool {
 pub fn cmd_remove(raw: &str, yes: bool, purge: bool) -> Result<ExitCode, String> {
     let spec = Spec::parse(raw)?;
     let mut ctx = Ctx::open(true)?;
+    // Recorded once the entry itself is dropped (a group member's removal).
+    let mut then_record: Option<Spec> = None;
     match &spec {
         Spec::Install(o) => {
             let origins = profile_origins(&ctx.profile);
@@ -1104,6 +1182,23 @@ pub fn cmd_remove(raw: &str, yes: bool, purge: bool) -> Result<ExitCode, String>
                 }
             }
         }
+        Spec::Dnf(g) if g.starts_with('@') => {
+            if !confirm(
+                &format!(
+                    "Remove the dnf group {} and every package it brought in?",
+                    g
+                ),
+                yes,
+            )? {
+                return Err("aborted".into());
+            }
+            dnf("remove", std::slice::from_ref(g))?;
+            println!("REMOVED dnf:{}", g);
+        }
+        Spec::DnfRemoved(p) => {
+            dnf_install(std::slice::from_ref(p), &[])?;
+            println!("REINSTALLED {} (no longer left out of the base)", p);
+        }
         Spec::Dnf(p) => {
             // dnf has no purge: `--purge` removes the package, then offers to trash what it left
             // in your home.
@@ -1121,6 +1216,11 @@ pub fn cmd_remove(raw: &str, yes: bool, purge: bool) -> Result<ExitCode, String>
             };
             dnf("remove", std::slice::from_ref(p))?;
             println!("REMOVED dnf:{}", p);
+            // A package an installed group brought in: record that it is left out on purpose,
+            // or `graft apply` on a new machine would install it with the group.
+            if inventory::DnfComps::load(Path::new(inventory::LIBDNF5_STATE)).brought_in(p) {
+                then_record = Some(Spec::DnfRemoved(p.clone()));
+            }
             if purge {
                 let mut left = named;
                 left.extend(pkg_leftovers("dnf", p));
@@ -1170,6 +1270,15 @@ pub fn cmd_remove(raw: &str, yes: bool, purge: bool) -> Result<ExitCode, String>
             spec.display(),
             contract_home(&ctx.path)
         );
+    }
+    if let Some(s) = then_record {
+        if ctx.world.insert(&s) {
+            println!(
+                "  recorded {} in {} (a group brought it in; `graft apply` leaves it out)",
+                s.display(),
+                contract_home(&ctx.path)
+            );
+        }
     }
     ctx.save()?;
     Ok(ExitCode::SUCCESS)
@@ -1339,7 +1448,13 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
     let dnf_todo: Vec<String> = w
         .dnf
         .iter()
-        .filter(|p| !inv.rpm_installed.contains(*p))
+        .filter(|p| !dnf_entry_installed(&inv, p))
+        .cloned()
+        .collect();
+    let dnf_remove_todo: Vec<String> = w
+        .dnf_removed
+        .iter()
+        .filter(|p| inv.rpm_installed.contains(*p))
         .cloned()
         .collect();
     let origins = profile_origins(&ctx.profile);
@@ -1386,6 +1501,12 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
     }
     if !dnf_todo.is_empty() {
         plan.push(format!("install  dnf: {}", dnf_todo.join(" ")));
+    }
+    if !dnf_remove_todo.is_empty() {
+        plan.push(format!(
+            "remove   dnf: {} (left out of the base in the record)",
+            dnf_remove_todo.join(" ")
+        ));
     }
     plan.extend(cargo_todo.iter().map(|s| format!("install  cargo:{}", s)));
     plan.extend(
@@ -1460,10 +1581,15 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
     }
     let replaces = link_todo.iter().any(|(_, r)| *r);
     let installers = !vendor_todo.iter().all(|(_, v)| v.installer.is_empty());
-    if (installers || replaces)
+    let removes = !dnf_remove_todo.is_empty();
+    if (installers || replaces || removes)
         && !confirm(
-            if installers {
+            if installers && removes {
+                "Run the installers and removals above?"
+            } else if installers {
                 "Run the installers above?"
+            } else if removes {
+                "Remove the packages above?"
             } else {
                 "Replace the files above with their tracked copies?"
             },
@@ -1493,7 +1619,10 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
         apt("install", &apt_todo)?;
     }
     if !dnf_todo.is_empty() {
-        dnf("install", &dnf_todo)?;
+        dnf_install(&dnf_todo, &w.dnf_removed)?;
+    }
+    if !dnf_remove_todo.is_empty() {
+        dnf("remove", &dnf_remove_todo)?;
     }
     for o in &install_todo {
         install_origin(&ctx, o)?;
@@ -1817,6 +1946,26 @@ pub fn cmd_npm_global(args: &[String]) -> Result<ExitCode, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dnf_group_installs_leave_out_recorded_removals() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let removed = v(&["kmahjongg", "kpat"]);
+        assert_eq!(
+            dnf_install_args(&v(&["@kde-apps", "kpat"]), &removed),
+            v(&["--exclude=kmahjongg", "install", "@kde-apps", "kpat"]),
+            "a package asked for by name is not excluded"
+        );
+        assert_eq!(
+            dnf_install_args(&v(&["htop"]), &removed),
+            v(&["install", "htop"]),
+            "no group, nothing to exclude"
+        );
+        assert_eq!(
+            dnf_install_args(&v(&["@kde-pim"]), &[]),
+            v(&["install", "@kde-pim"])
+        );
+    }
 
     #[test]
     fn npm_args_split() {
