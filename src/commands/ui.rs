@@ -289,6 +289,7 @@ fn route(server: &Server, req: &Request) -> Response {
             graft_json(server, &["search", q, "-r", reg, "-n", "40", "--json"])
         }
         ("POST", "/api/jobs") => start_job(server, &req.body),
+        ("POST", "/api/terminal") => open_terminal(server, &req.body),
         ("GET", "/api/jobs") => {
             let jobs = server.jobs.lock().unwrap();
             let list: Vec<_> = jobs
@@ -407,13 +408,76 @@ fn job_args(action: &str, target: &str) -> Result<Vec<String>, String> {
     })
 }
 
-fn start_job(server: &Server, body: &[u8]) -> Response {
-    let Ok(req) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return Response::error(400, "expected a JSON body");
+/// `action`/`target` of a dashboard button, from a JSON request body.
+fn button(body: &[u8]) -> Result<Vec<String>, String> {
+    let req: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "expected a JSON body".to_string())?;
+    job_args(
+        req["action"].as_str().unwrap_or(""),
+        req["target"].as_str().unwrap_or(""),
+    )
+}
+
+/// Quotes one word for `sh`.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// The user's terminal and the arguments that make it run a command: the desktop's choice
+/// (`xdg-terminal-exec`, Debian's `x-terminal-emulator`) first, then the common ones.
+fn find_terminal() -> Option<(std::path::PathBuf, &'static [&'static str])> {
+    const TERMINALS: &[(&str, &[&str])] = &[
+        ("xdg-terminal-exec", &[]),
+        ("x-terminal-emulator", &["-e"]),
+        ("konsole", &["-e"]),
+        ("gnome-terminal", &["--"]),
+        ("ptyxis", &["--"]),
+        ("kgx", &["--"]),
+        ("kitty", &[]),
+        ("alacritty", &["-e"]),
+        ("foot", &[]),
+        ("xterm", &["-e"]),
+    ];
+    TERMINALS.iter().find_map(|(name, flag)| {
+        let p = graft_core::runtime::find_host_binary(name);
+        p.is_absolute().then_some((p, *flag))
+    })
+}
+
+/// Runs a dashboard button's command in a terminal window instead, where sudo can ask for the
+/// password itself. The window waits for Enter so its output can be read.
+fn open_terminal(server: &Server, body: &[u8]) -> Response {
+    let args = match button(body) {
+        Ok(a) => a,
+        Err(e) => return Response::error(400, &e),
     };
-    let action = req["action"].as_str().unwrap_or("");
-    let target = req["target"].as_str().unwrap_or("");
-    let args = match job_args(action, target) {
+    let Some((term, flag)) = find_terminal() else {
+        return Response::error(500, "no terminal program found: copy the command instead");
+    };
+    let line = std::iter::once(server.exe.display().to_string())
+        .chain(args)
+        .map(|a| sh_quote(&a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = format!(
+        "{}; echo; printf '%s' 'Done. Press Enter to close this window. '; read _",
+        line
+    );
+    let spawned = Command::new(&term)
+        .args(flag)
+        .args(["sh", "-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match spawned {
+        Ok(_) => Response::json(200, &serde_json::json!({ "terminal": term })),
+        Err(e) => Response::error(500, &format!("running {}: {}", term.display(), e)),
+    }
+}
+
+fn start_job(server: &Server, body: &[u8]) -> Response {
+    let args = match button(body) {
         Ok(a) => a,
         Err(e) => return Response::error(400, &e),
     };
@@ -503,6 +567,12 @@ fn start_job(server: &Server, body: &[u8]) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_quoting() {
+        assert_eq!(sh_quote("apt:htop"), "'apt:htop'");
+        assert_eq!(sh_quote("it's"), r"'it'\''s'");
+    }
 
     #[test]
     fn percent_decoding() {

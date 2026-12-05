@@ -126,6 +126,8 @@ input.filter { width: 220px; padding: 4px 9px; }
 </main>
 <div id="log" class="min">
   <div class="bar"><span id="log-st"></span><span class="t" id="log-t">작업 기록</span>
+    <button id="b-term" hidden title="터미널 창에서 실행합니다. sudo가 거기서 비밀번호를 묻습니다">터미널에서 실행</button>
+    <button id="b-copy" hidden title="터미널에 붙여넣을 명령어를 복사합니다">명령어 복사</button>
     <button id="b-log">펼치기</button></div>
   <pre id="log-out"></pre>
 </div>
@@ -146,6 +148,7 @@ const el = (tag, attrs = {}, ...kids) => {
 };
 
 let running = false;
+let lastJob = null; // { action, target, title } of the last task, for the terminal/copy buttons
 let status = null, updates = { apt: {} };
 
 async function api(path, opts = {}) {
@@ -170,6 +173,8 @@ async function run(action, target = "", confirmText = "") {
   try { job = await api("/api/jobs", { method: "POST", body: JSON.stringify({ action, target }) }); }
   catch (e) { showErr(e.message); return; }
   setRunning(true);
+  lastJob = { action, target, title: "" };
+  $("#b-term").hidden = $("#b-copy").hidden = true;
   const out = $("#log-out");
   out.textContent = "";
   $("#log").classList.remove("min");
@@ -180,6 +185,7 @@ async function run(action, target = "", confirmText = "") {
     try { j = await api(`/api/jobs/${job.id}?from=${from}`); }
     catch (e) { out.textContent += `\n[연결 끊김: ${e.message}]`; break; }
     $("#log-t").textContent = j.title;
+    lastJob.title = j.title;
     if (j.lines.length) {
       const atEnd = out.scrollTop + out.clientHeight >= out.scrollHeight - 4;
       out.textContent += j.lines.map(stripAnsi).join("\n") + "\n";
@@ -189,6 +195,9 @@ async function run(action, target = "", confirmText = "") {
     if (j.done) {
       $("#log-st").className = j.code === 0 ? "st-ok" : "st-bad";
       $("#log-st").textContent = j.code === 0 ? "완료" : `실패 (${j.code})`;
+      // A failed task (most often: no way to ask for the root password here) can be re-run
+      // in a terminal window, or copied to run by hand.
+      $("#b-term").hidden = $("#b-copy").hidden = j.code === 0;
       break;
     }
     $("#log-st").className = "st-run";
@@ -393,6 +402,25 @@ document.querySelectorAll("[data-tab]").forEach((e) => e.addEventListener("click
 document.querySelectorAll("header button.act").forEach((b) =>
   b.addEventListener("click", () => run(b.dataset.a, b.dataset.t || "", b.dataset.confirm || "")));
 $("#b-refresh").addEventListener("click", refresh);
+$("#b-term").addEventListener("click", async () => {
+  if (!lastJob) return;
+  try {
+    await api("/api/terminal", { method: "POST", body: JSON.stringify({ action: lastJob.action, target: lastJob.target }) });
+    $("#log-out").textContent += "\n[터미널 창에서 실행했습니다. 끝나고 이 창으로 돌아오면 상태를 다시 읽습니다]\n";
+  } catch (e) { showErr(e.message); }
+});
+$("#b-copy").addEventListener("click", async () => {
+  if (!lastJob || !lastJob.title) return;
+  try { await navigator.clipboard.writeText(lastJob.title); }
+  catch {
+    const t = el("textarea", {}, lastJob.title);
+    document.body.append(t); t.select(); document.execCommand("copy"); t.remove();
+  }
+  $("#b-copy").textContent = "복사했습니다";
+  setTimeout(() => ($("#b-copy").textContent = "명령어 복사"), 1500);
+});
+// Coming back from a terminal window (or anything else) re-reads the machine's state.
+window.addEventListener("focus", () => { if (!running && status) refresh(); });
 $("#b-search").addEventListener("click", search);
 $("#q").addEventListener("keydown", (e) => { if (e.key === "Enter") search(); });
 $("#b-log").addEventListener("click", () => {

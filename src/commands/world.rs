@@ -193,7 +193,9 @@ fn apt(action: &str, pkgs: &[String]) -> Result<(), String> {
 
 /// Runs apt as root. At a terminal this is `sudo apt ...`, which can prompt there. Without one
 /// (`graft ui` runs graft with no terminal) it is `apt-get -y ...` through `pkexec`, so the
-/// desktop's polkit agent asks for the password, or through `sudo -n` when there is no pkexec.
+/// desktop's polkit agent asks for the password, else through `sudo -A` with a desktop askpass
+/// dialog (Debian does not install pkexec by default; KDE ships ksshaskpass). With neither it
+/// fails at once instead of hanging on a password prompt nobody can see.
 fn apt_run(args: &[String]) -> Result<(), String> {
     let what = format!("apt {}", args.join(" "));
     if std::io::stdin().is_terminal() {
@@ -212,10 +214,18 @@ fn apt_run(args: &[String]) -> Result<(), String> {
         Command::new("env")
     } else if pkexec.is_absolute() {
         Command::new(pkexec)
-    } else {
+    } else if let Some(askpass) = askpass_program() {
+        // `sudo -A` asks for the password in a desktop dialog (KDE's ksshaskpass, ...).
         let mut c = Command::new("sudo");
-        c.arg("-n");
+        c.arg("-A").env("SUDO_ASKPASS", askpass);
         c
+    } else {
+        return Err(format!(
+            "{} needs root, and there is no way to ask for the password here: no terminal, \
+             no pkexec, and no askpass program (ksshaskpass, ssh-askpass). Run it in a \
+             terminal, or install pkexec or ksshaskpass",
+            what
+        ));
     };
     if !is_root() {
         cmd.arg("env");
@@ -224,6 +234,28 @@ fn apt_run(args: &[String]) -> Result<(), String> {
         .args(args);
     println!("  $ {} (as root)", what);
     run(&mut cmd, &what)
+}
+
+/// A program `sudo -A` can run to ask for the password in a window: `$SUDO_ASKPASS` if set,
+/// else KDE's, GNOME's or the X11 one, and only when a graphical session is there to show it.
+fn askpass_program() -> Option<PathBuf> {
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return None;
+    }
+    if let Some(p) = std::env::var_os("SUDO_ASKPASS").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    [
+        "/usr/bin/ksshaskpass",
+        "/usr/libexec/openssh/gnome-ssh-askpass",
+        "/usr/lib/openssh/gnome-ssh-askpass",
+        "/usr/bin/ssh-askpass",
+        "/usr/lib/ssh/ssh-askpass",
+        "/usr/libexec/openssh/ssh-askpass",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
 }
 
 /// `graft upgrade apt` (apt update, then upgrade every package) or `graft upgrade apt:<pkg>`
