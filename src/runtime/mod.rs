@@ -541,16 +541,20 @@ pub fn detect_backend() -> IsolationBackend {
     IsolationBackend::DirectLoader
 }
 
+/// `bin` on the host: the first match on `$PATH`, else in the standard system directories.
+/// Debian leaves `/usr/sbin` off ordinary users' `$PATH`, but tools graft needs live there
+/// (`pivot_root` for host passthrough).
 pub fn find_host_binary(bin: &str) -> PathBuf {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(bin);
-            if cand.is_file() {
-                return cand;
-            }
-        }
-    }
-    PathBuf::from(bin)
+    let path_dirs = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let system_dirs = ["/usr/sbin", "/sbin", "/usr/bin", "/bin"].map(PathBuf::from);
+    path_dirs
+        .iter()
+        .chain(system_dirs.iter())
+        .map(|dir| dir.join(bin))
+        .find(|cand| cand.is_file())
+        .unwrap_or_else(|| PathBuf::from(bin))
 }
 
 fn command_succeeds(bin: &str, args: &[&str]) -> bool {
