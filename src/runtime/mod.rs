@@ -1830,6 +1830,10 @@ fn exec_in_rootfs_internal(
                     }
                     cmd.args(nix_store_bwrap_args(rootfs, shim_dir));
                 }
+                // A read-only rootfs cannot hold new mount points: `/inputs` gets a tmpfs.
+                if !mounted_inputs.is_empty() {
+                    cmd.arg("--tmpfs").arg("/inputs");
+                }
                 for (safe_dir, host_out) in mounted_inputs {
                     cmd.arg("--ro-bind")
                         .arg(host_out)

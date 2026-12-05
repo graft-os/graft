@@ -959,6 +959,11 @@ fn run_bwrap_build(
         .arg("--chdir")
         .arg("/work");
 
+    // The rootfs is bound read-only, so bwrap cannot create `/inputs/<name>` in it: give
+    // `/inputs` a tmpfs to make the mount points in.
+    if !mounted_inputs.is_empty() {
+        cmd.arg("--tmpfs").arg("/inputs");
+    }
     for (safe_dir, _, host_out) in mounted_inputs {
         cmd.arg("--ro-bind")
             .arg(host_out)
