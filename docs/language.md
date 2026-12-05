@@ -225,13 +225,13 @@ kernel-immutable CAS, and lock into `graft.lock` for offline replay:
 ```ml
 import debian from registry.debian { release = "trixie", arch = "x86_64" }
 
-let llvm = github {
-  name = "llvm",
-  repo = "llvm/llvm-project",
-  tag = "llvmorg-23.1.3",
+let nvim = github {
+  name = "nvim",
+  repo = "neovim/neovim",
+  tag = "v0.12.7",
   asset = {
-    x86_64 = "LLVM-23.1.3-Linux-X64.tar.zst",
-    aarch64 = "LLVM-23.1.3-Linux-ARM64.tar.zst",
+    x86_64 = "nvim-linux-x86_64.tar.gz",
+    aarch64 = "nvim-linux-arm64.tar.gz",
   },
   sha256 = {
     x86_64 = "0000000000000000000000000000000000000000000000000000000000000000",
@@ -239,13 +239,13 @@ let llvm = github {
   },
   strip = 1,
   domain = debian,
-  -- key = ./keys/llvm-release.asc,  -- optional: verify `<url>.sig` (or explicit `sig`) via `gpgv`
+  -- key = ./keys/release.asc,  -- optional: verify `<url>.sig` (or explicit `sig`) via `gpgv`
 }
 
 let dev = shell {
-  env = compose (debian.{ bash, coreutils, libc6-dev } ++ [llvm]),
+  env = compose (debian.{ bash, coreutils } ++ [nvim]),
   vars = {
-    JIHOO_LLVM = "${llvm}/lib/libLLVM.so.23.1",
+    EDITOR = "${nvim}/bin/nvim",
   },
 }
 ```
@@ -270,8 +270,8 @@ Fields:
   (`archive`); `version` defaults to `tag` (`github`) or `"archive"`; `arch` defaults to `domain.arch`
   (when `domain` is given) or the host architecture.
 - **ABI domain typing (`domain`):** Prebuilt Linux tarballs do not carry distro dependency metadata,
-  and even "generic glibc" binaries depend on a minimum glibc/libstdc++ baseline (e.g. LLVM 23 runs
-  on Debian Trixie but not on Alpine musl or older glibc). Accordingly:
+  and even "generic glibc" binaries depend on a minimum glibc/libstdc++ baseline (e.g. Neovim 0.12 needs
+  glibc 2.34: it runs on Debian Trixie but not on Alpine musl or older glibc). Accordingly:
   - **Without `domain`**: the archive has type `Pkg<archive:standalone:<arch>>`. It *cannot* join a
     distro `compose` (compile-time ABI domain mismatch), keeping cross-libc mixing impossible by
     default; self-contained or static tools can be wrapped with `isolate(tool)`.
@@ -282,13 +282,13 @@ Fields:
 - **Rootfs layout & `${pkg}` interpolation:** An archive is mounted intact at `/graft/pkg/<name>-<sha12>`,
   with its `bin/` executables exposed in `/usr/bin` via relative symlinks (preserving `/proc/self/exe`
   and `$ORIGIN/../lib` RPATHs) and its `lib/` added to the sandbox `LD_LIBRARY_PATH` and loader
-  library search paths. Interpolating `"${llvm}/lib/libLLVM.so.23.1"` in a `String` or `cmd` expands
-  to the archive's mount prefix (`/graft/pkg/<name>-<sha12>/lib/libLLVM.so.23.1` inside sandboxes,
+  library search paths. Interpolating `"${nvim}/bin/nvim"` in a `String` or `cmd` expands
+  to the archive's mount prefix (`/graft/pkg/<name>-<sha12>/bin/nvim` inside sandboxes,
   automatically rewritten to the host CAS rootfs path in `graft env` and the direct-loader fallback).
-- **Examples:** [`examples/github_release.graft`](../examples/github_release.graft) composes LLVM
-  23.1.3's official GitHub Release tarball with Debian Trixie. That tarball unpacks to about
-  12 GB; when a distro packages the version you need (Debian forky's `clang-23`, `lld-23`,
-  `libllvm23`), its packages are far smaller and ship `libLLVM.so` ready to load.
+- **Examples:** [`examples/github_release.graft`](../examples/github_release.graft) composes
+  Neovim's official GitHub Release tarball with Debian Trixie. Prefer distro packages when they
+  carry the version you need: release tarballs can be huge (LLVM's unpacks to about 12 GB, while
+  Debian forky's `clang-23`, `lld-23` and `libllvm23` are a fraction of that).
 
 ## Generating configuration from data
 
