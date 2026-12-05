@@ -45,6 +45,24 @@ pub fn suite_and_mirror(release: &str) -> (String, String) {
     }
 }
 
+/// The live-mirror URL of a `.deb` that a snapshot-pinned lock names, if it has one.
+///
+/// snapshot.debian.org keeps every upload forever but is slow and drops connections; the live
+/// mirror serves the same `pool/` path, for as long as the version is still current there.
+/// Callers try this first and fall back to the snapshot URL when the mirror no longer has the
+/// file (or serves different bytes), so a pinned lock stays reproducible without paying the
+/// snapshot's speed on every fetch.
+pub fn live_mirror_url(snapshot_url: &str) -> Option<String> {
+    let rest = snapshot_url
+        .strip_prefix(DEBIAN_SNAPSHOT)?
+        .strip_prefix('/')?;
+    let (ts, path) = rest.split_once('/')?;
+    if ts.is_empty() || !path.starts_with("pool/") {
+        return None;
+    }
+    Some(format!("{}/{}", default_debian_mirror(), path))
+}
+
 pub fn map_debian_arch(arch: &str) -> &str {
     match arch {
         "x86_64" => "amd64",
@@ -938,6 +956,36 @@ mod tests {
         assert_eq!(clean_debian_dep_name("foo (<< 1:2.0-1)"), "foo<1:2.0-1");
         assert_eq!(clean_debian_dep_name("bar:amd64"), "bar");
         assert_eq!(clean_debian_dep_name("baz (= 1.0)"), "baz=1.0");
+    }
+
+    #[test]
+    fn live_mirror_url_maps_snapshot_pool_paths_only() {
+        let mirror = default_debian_mirror();
+        assert_eq!(
+            live_mirror_url(
+                "https://snapshot.debian.org/archive/debian/20261204T000000Z/pool/main/c/curl/curl_8.24.0-1_amd64.deb"
+            ),
+            Some(format!("{}/pool/main/c/curl/curl_8.24.0-1_amd64.deb", mirror))
+        );
+        // Not a snapshot URL, or not a pool file: nothing to try first.
+        assert_eq!(
+            live_mirror_url(
+                "https://deb.debian.org/debian/pool/main/c/curl/curl_8.24.0-1_amd64.deb"
+            ),
+            None
+        );
+        assert_eq!(
+            live_mirror_url(
+                "https://snapshot.debian.org/archive/debian/20261204T000000Z/dists/forky/InRelease"
+            ),
+            None
+        );
+        assert_eq!(
+            live_mirror_url(
+                "https://snapshot.debian.org/archive/debian-security/20261204T000000Z/pool/x.deb"
+            ),
+            None
+        );
     }
 
     #[test]

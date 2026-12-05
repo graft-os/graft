@@ -38,7 +38,6 @@ fn cli_check_passes_all_valid_examples_and_rejects_type_error() {
         "examples/override.graft",
         "examples/module_match.graft",
         "examples/github_release.graft",
-        "examples/llvm_shared.graft",
     ] {
         let out = Command::new(graft_bin())
             .arg("check")

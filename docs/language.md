@@ -286,10 +286,9 @@ Fields:
   to the archive's mount prefix (`/graft/pkg/<name>-<sha12>/lib/libLLVM.so.23.1` inside sandboxes,
   automatically rewritten to the host CAS rootfs path in `graft env` and the direct-loader fallback).
 - **Examples:** [`examples/github_release.graft`](../examples/github_release.graft) composes LLVM
-  23.1.3's official GitHub Release tarball with Debian Trixie;
-  [`examples/llvm_shared.graft`](../examples/llvm_shared.graft) builds a shared `libLLVM.so.23.1`
-  (plus `libLLVM-23.so` and `libLLVM.so` symlinks) from that tarball's static PIC archives and
-  exposes it to a dev shell via `shell.inputs` and `${llvm_shared}` interpolation.
+  23.1.3's official GitHub Release tarball with Debian Trixie. That tarball unpacks to about
+  12 GB; when a distro packages the version you need (Debian forky's `clang-23`, `lld-23`,
+  `libllvm23`), its packages are far smaller and ship `libLLVM.so` ready to load.
 
 ## Generating configuration from data
 

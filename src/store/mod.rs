@@ -768,20 +768,42 @@ impl Store {
         let _dl_guard = TempFileGuard(dl_path.clone());
 
         let mut last_seen = 0u64;
-        let downloaded = crate::registry::http_get_to_file_with_progress(
-            &meta.download_url,
-            &dl_path,
-            |written, _total| {
-                if let Some(p) = progress {
-                    if written < last_seen {
-                        p.sub_bytes(last_seen - written);
-                    } else if written > last_seen {
-                        p.add_bytes(written - last_seen, &meta.name);
-                    }
-                    last_seen = written;
+        let mut on_progress = |written: u64, _total: Option<u64>| {
+            if let Some(p) = progress {
+                if written < last_seen {
+                    p.sub_bytes(last_seen - written);
+                } else if written > last_seen {
+                    p.add_bytes(written - last_seen, &meta.name);
                 }
-            },
-        )?;
+                last_seen = written;
+            }
+        };
+        // A snapshot-pinned `.deb` comes from the live mirror while it is still there and has the
+        // bytes the lock (or the index) expects; otherwise from the snapshot itself.
+        let want = expected_sha256.map(str::to_string).or_else(|| {
+            let up = &meta.upstream_checksum;
+            (up.len() == 64 && up.chars().all(|c| c.is_ascii_hexdigit()))
+                .then(|| up.to_ascii_lowercase())
+        });
+        let from_mirror = match (
+            crate::registry::debian::live_mirror_url(&meta.download_url),
+            &want,
+        ) {
+            (Some(live), Some(want)) => {
+                crate::registry::http_get_to_file_with_progress(&live, &dl_path, &mut on_progress)
+                    .ok()
+                    .filter(|d| d.sha256.eq_ignore_ascii_case(want))
+            }
+            _ => None,
+        };
+        let downloaded = match from_mirror {
+            Some(d) => d,
+            None => crate::registry::http_get_to_file_with_progress(
+                &meta.download_url,
+                &dl_path,
+                &mut on_progress,
+            )?,
+        };
         let sha256 = downloaded.sha256;
 
         if let Some(expected) = expected_sha256 {

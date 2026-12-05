@@ -124,6 +124,15 @@ pub fn parse_file_url(url: &str) -> Result<std::path::PathBuf, String> {
     Ok(std::path::PathBuf::from(path_str))
 }
 
+/// Tries per HTTP request. Mirrors such as snapshot.debian.org drop connections mid-body often
+/// enough that three quick tries were not enough; five with backoff ride out a bad minute.
+const HTTP_ATTEMPTS: u32 = 5;
+
+/// Wait before retry `attempt + 1`: 0.5 s, 1 s, 2 s, 4 s.
+fn retry_delay(attempt: u32) -> Duration {
+    Duration::from_millis(500u64 << attempt.min(4))
+}
+
 /// HTTP GET with timeouts, pooled connections, and bounded retries for transient network / 5xx errors.
 /// Also supports local `file://` URLs. Refuses network requests immediately when `GRAFT_OFFLINE=1`.
 pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
@@ -142,7 +151,7 @@ pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
     // Fragments are client-side only (graft uses them to annotate Nix NAR URLs in lockfiles).
     let url = url.split('#').next().unwrap_or(url);
     let mut last_err = String::new();
-    for attempt in 0..3u32 {
+    for attempt in 0..HTTP_ATTEMPTS {
         match agent.get(url).call() {
             Ok(resp) => {
                 let mut buf = Vec::new();
@@ -161,9 +170,8 @@ pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
                 last_err = format!("HTTP error fetching {}: {}", url, e);
             }
         }
-        if attempt < 2 {
-            let delay_ms = 250u64 << attempt;
-            std::thread::sleep(Duration::from_millis(delay_ms));
+        if attempt + 1 < HTTP_ATTEMPTS {
+            std::thread::sleep(retry_delay(attempt));
         }
     }
     Err(last_err)
@@ -226,7 +234,7 @@ where
     let mut last_err = String::new();
     let mut chunk = vec![0u8; 64 * 1024];
 
-    for attempt in 0..3u32 {
+    for attempt in 0..HTTP_ATTEMPTS {
         match agent.get(url).call() {
             Ok(resp) => {
                 let total_expected = resp
@@ -282,9 +290,8 @@ where
                 last_err = format!("HTTP error fetching {}: {}", url, e);
             }
         }
-        if attempt < 2 {
-            let delay_ms = 250u64 << attempt;
-            std::thread::sleep(Duration::from_millis(delay_ms));
+        if attempt + 1 < HTTP_ATTEMPTS {
+            std::thread::sleep(retry_delay(attempt));
         }
     }
     Err(last_err)
