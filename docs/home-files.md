@@ -14,7 +14,7 @@ Known
   gh (apt)                       1    12K  ~/.config/gh
   ...
 Unknown: graft cannot tell who made these  -> graft home claim <path> <owner>
-  ~/.gemini      73M  created 2026-12-01; maybe agy (tool): created less than a minute after it was installed
+  ~/.gemini      73M  created 2026-12-01
 
 Caches: 958M in 30 entries, regenerated on demand  -> graft home clean --cache
 ```
@@ -34,8 +34,9 @@ knows, most specific first:
    shells, and common programs, matched by name (`kwinrc`, `.bashrc`, `mesa_shader_cache`).
 5. An installed **Debian package or command of the same name** (`~/.config/gh` -> `gh`).
 
-For anything still unknown, graft compares the entry's creation time with when apt packages and
-tools were installed and suggests the install that happened just before (within an hour).
+Anything still unknown is yours to name: `graft yolo` asks for each one, and
+`graft home claim <path> <owner>` records it. graft does not guess from creation times; an
+entry made an hour after an install is as likely a desktop program's as that tool's.
 
 An entry whose owner is no longer installed (a tool whose files are gone, a catalog program none of
 whose Debian packages is installed, a claim naming an uninstalled tool or `apt:<pkg>`) is an

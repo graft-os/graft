@@ -7,11 +7,11 @@
 //! 4. the built-in catalog (desktop environments, shells, common programs),
 //! 5. an installed Debian package or command of the same name (`~/.config/gh` -> `gh`).
 //!
-//! Anything else is *unknown*; for those, the entry's creation time is compared with when apt
-//! packages and tools were installed to suggest a likely owner. An entry whose owner is no longer
-//! installed is an *orphan*.
+//! Anything else is *unknown*: its owner is named by the user (`graft yolo` asks,
+//! `graft home claim` records it). Guessing from creation times named the wrong program too
+//! often. An entry whose owner is no longer installed is an *orphan*.
 
-use super::inventory::{self, dpkg_installed};
+use super::inventory::dpkg_installed;
 use super::{catalog, contract_home, expand_home, home_dir, presets, WorldRecord};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -187,8 +187,6 @@ pub struct Context {
     pub world: WorldRecord,
     pub home_managed: BTreeSet<PathBuf>,
     pub apt_installed: BTreeSet<String>,
-    /// (time, owner label) of installs, for guessing the owner of unknown entries.
-    pub events: Vec<(i64, String)>,
     /// Tool name -> (paths it owns or uses, installed?)
     pub tools: BTreeMap<String, (Vec<PathBuf>, bool)>,
 }
@@ -197,7 +195,6 @@ impl Context {
     pub fn collect(world: WorldRecord, home_managed: BTreeSet<PathBuf>) -> Context {
         let apt_installed = dpkg_installed();
         let mut tools: BTreeMap<String, (Vec<PathBuf>, bool)> = BTreeMap::new();
-        let mut events = Vec::new();
         let mut add_tool = |name: &str, owns: &[String], data: &[String]| {
             let owns_p: Vec<PathBuf> = owns.iter().map(|o| expand_home(o)).collect();
             let installed =
@@ -206,14 +203,6 @@ impl Context {
             slot.0.extend(owns_p.iter().cloned());
             slot.0.extend(data.iter().map(|d| expand_home(d)));
             slot.1 |= installed;
-            for p in &owns_p {
-                if let Some(t) = fs::symlink_metadata(p)
-                    .ok()
-                    .and_then(|m| epoch(m.created()))
-                {
-                    events.push((t, format!("{} (tool)", name)));
-                }
-            }
         };
         for (name, v) in &world.vendor {
             add_tool(name, &v.owns, &v.data);
@@ -224,18 +213,10 @@ impl Context {
                 add_tool(p.name, &e.owns, &e.data);
             }
         }
-        let offset = local_utc_offset();
-        for (pkg, date) in inventory::parse_apt_install_dates(&inventory::apt_history_text()) {
-            if let Some(t) = parse_local_datetime(&date) {
-                events.push((t - offset, format!("{} (apt)", pkg)));
-            }
-        }
-        events.sort();
         Context {
             world,
             home_managed,
             apt_installed,
-            events,
             tools,
         }
     }
@@ -332,25 +313,6 @@ impl Context {
         let _ = area;
         (Owner::Unknown, None)
     }
-
-    /// The install that most closely precedes `created` (within an hour).
-    fn guess(&self, created: i64) -> Option<String> {
-        let (t, who) = self
-            .events
-            .iter()
-            .rev()
-            .find(|(t, _)| *t <= created + 60 && created - *t <= 3600)?;
-        let mins = (created - t).max(0) / 60;
-        Some(format!(
-            "maybe {}: created {} after it was installed",
-            who,
-            if mins == 0 {
-                "less than a minute".to_string()
-            } else {
-                format!("{} min", mins)
-            }
-        ))
-    }
 }
 
 /// `.Foo-cli.conf` -> `foo`: the program name an entry most likely belongs to.
@@ -385,13 +347,10 @@ pub fn scan(ctx: &Context, sizes: bool) -> Vec<DotEntry> {
         let modified = meta.as_ref().and_then(|m| epoch(m.modified()));
         let (owner, kind_override) = ctx.classify(&path, area);
         let kind = kind_override.unwrap_or(area);
-        let (orphan, mut note) = match ctx.owner_installed(&owner) {
+        let (orphan, note) = match ctx.owner_installed(&owner) {
             Ok(()) => (false, None),
             Err(why) => (true, Some(why)),
         };
-        if owner == Owner::Unknown {
-            note = created.and_then(|c| ctx.guess(c));
-        }
         out.push(DotEntry {
             display: contract_home(&path),
             size: if sizes { disk_usage(&path) } else { 0 },
@@ -548,7 +507,6 @@ mod tests {
             apt_installed: ["gh".to_string(), "plasma-workspace".to_string()]
                 .into_iter()
                 .collect(),
-            events: vec![(1_000, "agy (tool)".into())],
             tools: [(
                 "claude".to_string(),
                 (vec![home_dir().join(".claude")], false),
@@ -587,13 +545,5 @@ mod tests {
             .owner_installed(&Owner::Group("Firefox".into()))
             .is_err());
         assert!(ctx.owner_installed(&Owner::Group("bash".into())).is_ok());
-    }
-
-    #[test]
-    fn guesses_owner_from_creation_time() {
-        let ctx = ctx_with(WorldRecord::default());
-        assert!(ctx.guess(1_000 + 90).unwrap().contains("agy (tool)"));
-        assert!(ctx.guess(1_000 + 7200).is_none(), "too late");
-        assert!(ctx.guess(500).is_none(), "before the install");
     }
 }

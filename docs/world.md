@@ -32,10 +32,13 @@ $ graft yolo
   (1/8) record apt:gh  -- you installed it with apt  [Y/n/a/q]
   ...
 2. Tidy up $HOME
-  (1/3) claim ~/.gemini as agy  -- maybe agy (tool): created less than a minute after it was installed  [Y/n/a/q]
-  (2/3) move cache ~/.cache/mozilla (549M) to the trash  -- Firefox; regenerated on demand  [y/N/a/q]
-3. Install what is missing
-4. Maintenance
+  (1/1) move cache ~/.cache/mozilla (549M) to the trash  -- Firefox; regenerated on demand  [y/N/a/q]
+3. Name the owners graft cannot tell
+  Type who each belongs to (a tool, apt:<package>, or a label such as keep); Enter skips, ? helps.
+  (1/2) ~/.gemini (124M)  owner? agy
+  (2/2) ~/.freehand (29M)  owner? freehand
+4. Install what is missing
+5. Maintenance
   (1/1) check for upgrades (graft install packages, Node.js, npm tools)  [y/N/a/q]
 ```
 
@@ -43,7 +46,8 @@ graft gathers everything `graft status` and `graft home status` would point at, 
 each item: Enter takes the capital letter, `a` says yes to the rest of the step, `q` stops. Steps
 that only edit the record default to yes; moving files, installing and upgrading default to no.
 Each step runs right after its questions, so a tool recorded in step 1 already explains its files
-in step 2. Files only ever move to graft's trash. `--dry-run` lists the proposals; `--yes` accepts
+in step 2. For files graft cannot place, step 3 asks you to type the owner (a tool, `apt:<pkg>`, or
+a label such as `keep`): Enter skips one, `.` skips the rest, `q` stops. Files only ever move to graft's trash. `--dry-run` lists the proposals; `--yes` accepts
 them all.
 
 ## The file

@@ -94,6 +94,77 @@ impl Asker<'_> {
     }
 }
 
+/// What the user typed for an entry graft cannot place.
+enum Named {
+    Owner(String),
+    Skip,
+    SkipRest,
+    Quit,
+}
+
+impl Asker<'_> {
+    /// Asks who owns `display`: a name claims it, Enter skips it.
+    fn ask_owner(&mut self, display: &str, n: usize, total: usize) -> Named {
+        loop {
+            print!("  ({}/{}) {}  owner? ", n, total, display);
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            if self.input.read_line(&mut line).unwrap_or(0) == 0 {
+                println!();
+                return Named::Quit;
+            }
+            match line.trim() {
+                "" => return Named::Skip,
+                "." => return Named::SkipRest,
+                "q" => return Named::Quit,
+                "?" => println!(
+                    "    a tool (agy), apt:<package>, or any label (keep, mine); \
+                     Enter = skip, . = skip the rest, q = stop"
+                ),
+                name => return Named::Owner(name.to_string()),
+            }
+        }
+    }
+}
+
+/// Asks the owner of each entry graft cannot place. Returns the claims to make and the entries
+/// left unnamed, or `None` on quit.
+fn name_owners(
+    asker: &mut Asker,
+    title: &str,
+    unknown: &[Unknown],
+) -> Option<(Vec<Action>, Vec<String>)> {
+    if unknown.is_empty() {
+        return Some((Vec::new(), Vec::new()));
+    }
+    if asker.mode != Mode::Ask {
+        // Nobody to ask: leave them for `graft home claim`.
+        return Some((Vec::new(), unknown.iter().map(|(_, d)| d.clone()).collect()));
+    }
+    println!();
+    println!("{}", title);
+    println!("  Type who each belongs to (a tool, apt:<package>, or a label such as keep); Enter skips, ? helps.");
+    let mut claims = Vec::new();
+    let mut left = Vec::new();
+    let mut rest = false;
+    for (i, (path, display)) in unknown.iter().enumerate() {
+        if rest {
+            left.push(display.clone());
+            continue;
+        }
+        match asker.ask_owner(display, i + 1, unknown.len()) {
+            Named::Owner(o) => claims.push(Action::Claim(path.clone(), o)),
+            Named::Skip => left.push(display.clone()),
+            Named::SkipRest => {
+                rest = true;
+                left.push(display.clone());
+            }
+            Named::Quit => return None,
+        }
+    }
+    Some((claims, left))
+}
+
 /// Asks about every proposal of a phase; returns the accepted actions, or `None` on quit.
 fn ask_phase(asker: &mut Asker, title: &str, proposals: &[Proposal]) -> Option<Vec<Action>> {
     if proposals.is_empty() {
@@ -120,18 +191,6 @@ fn ask_phase(asker: &mut Asker, title: &str, proposals: &[Proposal]) -> Option<V
         }
     }
     Some(accepted)
-}
-
-/// `maybe agy (tool): created ...` -> `agy`; `maybe gh (apt): ...` -> `apt:gh`.
-fn owner_from_guess(note: &str) -> Option<String> {
-    let rest = note.strip_prefix("maybe ")?;
-    let label = rest.split(':').next()?.trim();
-    let (name, kind) = label.rsplit_once(" (")?;
-    match kind.trim_end_matches(')') {
-        "tool" => Some(name.to_string()),
-        "apt" => Some(format!("apt:{}", name)),
-        _ => None,
-    }
 }
 
 fn run_actions(actions: Vec<Action>) -> Result<(), String> {
@@ -211,23 +270,25 @@ fn phase_record() -> Result<Vec<Proposal>, String> {
     Ok(out)
 }
 
-fn phase_home() -> Result<(Vec<Proposal>, Vec<String>), String> {
+/// An entry graft cannot place: its path and how it is shown (`~/.gemini (124M)`).
+type Unknown = (PathBuf, String);
+
+/// Proposals for `$HOME`, and the entries whose owner graft cannot tell.
+fn phase_home() -> Result<(Vec<Proposal>, Vec<Unknown>), String> {
     let (ctx, entries) = home_files::scan(true)?;
     let mut out = Vec::new();
-    let mut left = Vec::new();
-    for e in &entries {
-        if e.owner == Owner::Unknown {
-            match e.note.as_deref().and_then(owner_from_guess) {
-                Some(owner) => out.push(Proposal {
-                    text: format!("claim {} as {}", e.display, owner),
-                    why: e.note.clone().unwrap_or_default(),
-                    default_yes: true,
-                    action: Action::Claim(e.path.clone(), owner),
-                }),
-                None => left.push(e.display.clone()),
-            }
-        }
-    }
+    // Guessing an owner from creation times named the wrong program too often (a KDE file
+    // created an hour after claude was installed is not claude's): the user names them.
+    let unknown = entries
+        .iter()
+        .filter(|e| e.owner == Owner::Unknown)
+        .map(|e| {
+            (
+                e.path.clone(),
+                format!("{} ({})", e.display, human_size(e.size)),
+            )
+        })
+        .collect();
     for e in entries.iter().filter(|e| e.orphan) {
         out.push(Proposal {
             text: format!("move {} ({}) to the trash", e.display, human_size(e.size)),
@@ -282,7 +343,7 @@ fn phase_home() -> Result<(Vec<Proposal>, Vec<String>), String> {
             action: Action::Trash(e.path.clone()),
         });
     }
-    Ok((out, left))
+    Ok((out, unknown))
 }
 
 fn phase_install() -> Result<Vec<Proposal>, String> {
@@ -391,22 +452,30 @@ pub fn cmd_yolo(yes: bool, dry_run: bool) -> Result<ExitCode, String> {
         None => return Ok(ExitCode::SUCCESS),
     }
 
-    let (home, left) = phase_home()?;
+    let (home, unknown) = phase_home()?;
     match ask_phase(&mut asker, "2. Tidy up $HOME", &home) {
         Some(actions) if mode != Mode::DryRun => run_actions(actions)?,
         Some(_) => {}
         None => return Ok(ExitCode::SUCCESS),
     }
 
+    let left = match name_owners(&mut asker, "3. Name the owners graft cannot tell", &unknown) {
+        Some((claims, left)) => {
+            run_actions(claims)?;
+            left
+        }
+        None => return Ok(ExitCode::SUCCESS),
+    };
+
     let install = phase_install()?;
-    match ask_phase(&mut asker, "3. Install what is missing", &install) {
+    match ask_phase(&mut asker, "4. Install what is missing", &install) {
         Some(actions) if mode != Mode::DryRun => run_actions(actions)?,
         Some(_) => {}
         None => return Ok(ExitCode::SUCCESS),
     }
 
     let maint = phase_maintenance(!graft::registry::is_offline());
-    match ask_phase(&mut asker, "4. Maintenance", &maint) {
+    match ask_phase(&mut asker, "5. Maintenance", &maint) {
         Some(actions) if mode != Mode::DryRun => run_actions(actions)?,
         Some(_) => {}
         None => return Ok(ExitCode::SUCCESS),
@@ -415,6 +484,7 @@ pub fn cmd_yolo(yes: bool, dry_run: bool) -> Result<ExitCode, String> {
     println!();
     if record.is_empty()
         && home.is_empty()
+        && unknown.is_empty()
         && install.is_empty()
         && maint.is_empty()
         && left.is_empty()
@@ -423,7 +493,7 @@ pub fn cmd_yolo(yes: bool, dry_run: bool) -> Result<ExitCode, String> {
     }
     if !left.is_empty() {
         println!(
-            "Left for you (graft cannot guess their owner): {}  -> graft home claim <path> <owner>",
+            "Owner not named yet: {}  -> graft home claim <path> <owner>",
             left.join(", ")
         );
     }
@@ -435,18 +505,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guesses_become_claim_owners() {
+    fn owners_are_typed_not_guessed() {
+        let unknown: Vec<(PathBuf, String)> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|n| (PathBuf::from(format!("/h/.{}", n)), format!("~/.{}", n)))
+            .collect();
+        // a name, Enter, help then a name, skip the rest
+        let mut asker = Asker {
+            mode: Mode::Ask,
+            input: Box::new(&b"freehand\n\n?\napt:konqueror\n.\n"[..]),
+        };
+        let (claims, left) = name_owners(&mut asker, "t", &unknown).unwrap();
+        let got: Vec<_> = claims
+            .iter()
+            .map(|a| match a {
+                Action::Claim(p, o) => (p.display().to_string(), o.clone()),
+                _ => unreachable!(),
+            })
+            .collect();
         assert_eq!(
-            owner_from_guess("maybe agy (tool): created less than a minute after it was installed")
-                .as_deref(),
-            Some("agy")
+            got,
+            [
+                ("/h/.a".to_string(), "freehand".to_string()),
+                ("/h/.c".to_string(), "apt:konqueror".to_string())
+            ]
         );
-        assert_eq!(
-            owner_from_guess("maybe fcitx5-hangul (apt): created 3 min after it was installed")
-                .as_deref(),
-            Some("apt:fcitx5-hangul")
-        );
-        assert_eq!(owner_from_guess("Docker is not installed"), None);
+        assert_eq!(left, ["~/.b", "~/.d"]);
+
+        let mut asker = Asker {
+            mode: Mode::Ask,
+            input: Box::new(&b"q\n"[..]),
+        };
+        assert!(name_owners(&mut asker, "t", &unknown).is_none(), "q stops");
+
+        // --yes and --dry-run cannot ask: everything is left for `graft home claim`.
+        let mut asker = Asker {
+            mode: Mode::Yes,
+            input: Box::new(&b""[..]),
+        };
+        let (claims, left) = name_owners(&mut asker, "t", &unknown).unwrap();
+        assert!(claims.is_empty() && left.len() == 4);
     }
 
     #[test]
