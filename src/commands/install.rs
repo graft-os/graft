@@ -422,6 +422,13 @@ pub fn cmd_gc(dry_run: bool, keep_generations: Option<usize>) -> Result<ExitCode
         }
     }
 
+    // Roots from projects (`graft develop`, `build`, `task`, ...): their lockfiles' packages
+    // and the envs and builds they used under their current lockfile.
+    let projects = graft::store::gcroots::collect(&store.root, dry_run);
+    live_pkgs.extend(projects.packages);
+    live_envs.extend(projects.envs);
+    live_builds.extend(projects.builds);
+
     let rep = store.gc(&live_pkgs, &live_envs, &live_builds, dry_run)?;
     println!(
         "{} Graft CAS Garbage Collection:",

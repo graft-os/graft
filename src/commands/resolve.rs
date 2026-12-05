@@ -24,6 +24,7 @@ pub fn cmd_lock(
 ) -> Result<ExitCode, String> {
     let output_explicit = output.is_some();
     let output = output.unwrap_or_else(|| default_lock_path(&file));
+    graft::store::gcroots::set_project(&file, &output);
     let mut rerun_hint = format!("graft lock {}", file.display());
     for t in &targets {
         rerun_hint.push_str(&format!(" -t {}", t));
@@ -73,6 +74,8 @@ pub fn cmd_lock(
     };
     let prev_lock = Lockfile::load(&output).ok();
     let store = Store::open(Store::default_root())?;
+    // Another architecture's packages are only recorded, never unpacked here.
+    let foreign_store = Store::open(Store::default_root())?.lock_only();
     // (target, arch) -> closure, in locking order; the first target of the host's architecture
     // (else of the first architecture) also becomes the single-target `environments`.
     let mut locked: Vec<(String, String, Lockfile)> = Vec::new();
@@ -80,7 +83,12 @@ pub fn cmd_lock(
         let resolved = with_arch(arch, || -> Result<Vec<(String, Lockfile)>, String> {
             let mut out = Vec::new();
             for (name, val) in eval_lock_targets(&file, &targets)? {
-                let lf = resolve_and_lock_value_opts(&name, &val, &store, refresh, recommends)?;
+                let store = if *arch == host {
+                    &store
+                } else {
+                    &foreign_store
+                };
+                let lf = resolve_and_lock_value_opts(&name, &val, store, refresh, recommends)?;
                 out.push((name, lf));
             }
             Ok(out)

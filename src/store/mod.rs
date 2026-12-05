@@ -1,3 +1,4 @@
+pub mod gcroots;
 pub mod lockfile;
 
 use crate::registry::PackageMeta;
@@ -351,6 +352,8 @@ pub struct VerifyReport {
 #[derive(Debug, Clone)]
 pub struct Store {
     pub root: PathBuf,
+    /// Record packages for a lockfile without unpacking them (see [`Store::lock_only`]).
+    lock_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -421,7 +424,45 @@ impl Store {
             fs::create_dir_all(root.join(sub))
                 .map_err(|e| format!("failed initializing store dir: {}", e))?;
         }
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            lock_only: false,
+        })
+    }
+
+    /// A store that locks without unpacking: for an architecture this machine does not run,
+    /// nothing it fetches would ever be used here. A package whose index gives its SHA-256
+    /// (the index itself is signature-checked) is not downloaded at all; anything else (remote
+    /// archives, whose hash a recipe author typed) is downloaded and hashed, then dropped. The
+    /// machine that runs it fetches, verifies and unpacks it then.
+    pub fn lock_only(mut self) -> Self {
+        self.lock_only = true;
+        self
+    }
+
+    /// The lock entry for `meta` from its index's SHA-256 alone, when [`Store::lock_only`] lets
+    /// it skip the download.
+    fn lock_only_entry(&self, meta: &PackageMeta) -> Option<LockedPackage> {
+        let up = &meta.upstream_checksum;
+        if !self.lock_only || up.len() != 64 || !up.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(LockedPackage {
+            name: meta.name.clone(),
+            version: meta.version.clone(),
+            arch: meta.arch.clone(),
+            url: meta.download_url.clone(),
+            sha256: up.to_ascii_lowercase(),
+            upstream_checksum: meta.upstream_checksum.clone(),
+            size: meta.size,
+            depends: meta.depends.clone(),
+            source: meta.source.clone(),
+            source_version: meta.source_version.clone(),
+            alternatives: meta.alternatives.clone(),
+            strip: 0,
+            prefix: None,
+            sig_url: None,
+        })
     }
 
     pub fn default_root() -> PathBuf {
@@ -587,12 +628,15 @@ impl Store {
         meta: &PackageMeta,
         expected_sha256: Option<&str>,
     ) -> Result<LockedPackage, String> {
+        if let Some(lp) = self.lock_only_entry(meta) {
+            return Ok(lp);
+        }
         let cached_sha = expected_sha256
             .map(|s| s.to_string())
             .or_else(|| self.lookup_cached_sha(&meta.download_url, &meta.upstream_checksum));
 
         if let Some(sha) = cached_sha {
-            if self.package_ready(&sha) {
+            if self.package_ready(&sha) || self.lock_only {
                 return Ok(LockedPackage {
                     name: meta.name.clone(),
                     version: meta.version.clone(),
@@ -645,10 +689,11 @@ impl Store {
         let mut uncached_bytes = 0u64;
         for meta in metas {
             let key = format!("{}|{}", meta.download_url, meta.upstream_checksum);
-            let ready = sha_map
-                .get(&key)
-                .map(|sha| self.package_ready(sha))
-                .unwrap_or(false);
+            let ready = self.lock_only_entry(meta).is_some()
+                || sha_map
+                    .get(&key)
+                    .map(|sha| self.lock_only || self.package_ready(sha))
+                    .unwrap_or(false);
             if !ready {
                 uncached_count += 1;
                 uncached_bytes = uncached_bytes.saturating_add(meta.size);
@@ -675,8 +720,10 @@ impl Store {
                     let meta = &metas[idx];
                     let key = format!("{}|{}", meta.download_url, meta.upstream_checksum);
                     let cached_sha = sha_map.get(&key).cloned();
-                    let res = if let Some(ref sha) = cached_sha {
-                        if self.package_ready(sha) {
+                    let res = if let Some(lp) = self.lock_only_entry(meta) {
+                        Ok((lp, false))
+                    } else if let Some(ref sha) = cached_sha {
+                        if self.lock_only || self.package_ready(sha) {
                             Ok((
                                 LockedPackage {
                                     name: meta.name.clone(),
@@ -855,7 +902,7 @@ impl Store {
         }
 
         let pkg_dir = self.package_dir(&sha256);
-        if !self.package_ready(&sha256) {
+        if !self.lock_only && !self.package_ready(&sha256) {
             let tmp_dir =
                 self.root
                     .join("packages")
@@ -1002,7 +1049,7 @@ impl Store {
         }
 
         let pkg_dir = self.package_dir_for(&actual_sha, spec.strip);
-        if !self.package_ready_for(&actual_sha, spec.strip) {
+        if !self.lock_only && !self.package_ready_for(&actual_sha, spec.strip) {
             let tmp_dir = self.root.join("packages").join(format!(
                 ".tmp-archive-{}-{}",
                 &actual_sha[..16],
@@ -2206,6 +2253,7 @@ impl Store {
         let env_dir = self.root.join("envs").join(&env_hash);
         let rootfs = env_dir.join("rootfs");
         let marker = env_dir.join(".graft-complete");
+        gcroots::note_env(&self.root, &env_hash);
 
         if marker.exists() {
             apply_package_alternatives(&rootfs, packages);
@@ -3983,6 +4031,82 @@ mod tests {
             out.extend_from_slice(ch);
         }
         out
+    }
+
+    #[test]
+    fn lock_only_store_records_packages_without_unpacking() {
+        let base = std::env::temp_dir().join(format!("graft-lock-only-test-{}", next_tmp_tag()));
+        let _ = fs::remove_dir_all(&base);
+        let store = Store::open(base.join("store")).unwrap().lock_only();
+
+        // An index SHA-256 is enough: the URL is never fetched.
+        let sha = "ab".repeat(32);
+        let meta = PackageMeta {
+            name: "clang-23".into(),
+            version: "1:23.1.6-1".into(),
+            arch: "arm64".into(),
+            description: String::new(),
+            license: String::new(),
+            size: 1234,
+            installed_size: 0,
+            upstream_checksum: sha.to_uppercase(),
+            download_url: "http://127.0.0.1:9/pool/clang-23.deb".into(),
+            depends: vec!["libc6".into()],
+            recommends: Vec::new(),
+            provides: Vec::new(),
+            provider_priority: 0,
+            conflicts: Vec::new(),
+            essential: false,
+            source: None,
+            source_version: None,
+            alternatives: BTreeMap::new(),
+        };
+        let one = store.fetch_and_store_package(&meta, None).unwrap();
+        assert_eq!(one.sha256, sha);
+        assert_eq!(one.size, 1234);
+        let batch = store.fetch_and_store_packages(&[meta], 2).unwrap();
+        assert_eq!(batch[0].sha256, sha);
+
+        // A remote archive is downloaded and its hash checked, but not unpacked.
+        let tar_path = base.join("tool.tar");
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(3);
+            hdr.set_mode(0o755);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, "tool/bin/t", &b"t\n\n"[..])
+                .unwrap();
+            b.finish().unwrap();
+        }
+        fs::write(&tar_path, &tar_bytes).unwrap();
+        let tar_sha = sha256_hex(&tar_bytes);
+        let url = format!("file://{}", tar_path.display());
+        let wrong = "0".repeat(64);
+        let spec = |sha: &str| {
+            store.fetch_and_store_archive(&ArchiveFetchSpec {
+                name: "tool",
+                version: "1",
+                arch: "aarch64",
+                url: &url,
+                expected_sha256: sha,
+                strip: 1,
+                sig_url: None,
+                key_path: None,
+            })
+        };
+        let lp = spec(&tar_sha).unwrap();
+        assert_eq!(lp.sha256, tar_sha);
+        assert_eq!(lp.size, tar_bytes.len() as u64);
+        assert!(!store.package_ready_for(&tar_sha, 1));
+        assert!(spec(&wrong).is_err());
+
+        assert_eq!(
+            fs::read_dir(store.root.join("packages")).unwrap().count(),
+            0
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

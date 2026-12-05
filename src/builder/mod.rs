@@ -601,6 +601,7 @@ fn run_build_with_inputs_opts(
     let input_hash = hex::encode(hasher.finalize())[..24].to_string();
 
     let build_root = store.root.join("builds").join(&input_hash);
+    crate::store::gcroots::note_build(&store.root, &input_hash);
     let out_dir = build_root.join("out");
     let ca_marker = build_root.join(".graft-ca-hash");
 

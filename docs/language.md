@@ -363,9 +363,16 @@ closures only reference `/nix/store`, so they are normally used through `isolate
   the recipe. Without `-t` it locks `default` and every `shell`, `build`, `app` and `home`
   binding, so `graft build` and `graft develop` (which prefers `dev`) both replay it; with
   `--arch x86_64 --arch aarch64` it resolves them for each machine (entries for architectures not
-  named are kept). Such a lockfile records each closure under `targets."<name>@<arch>"`; one
+  named are kept). Another machine's packages are only recorded, never unpacked: a package whose
+  signed index gives its SHA-256 is not even downloaded, and a remote archive is downloaded only
+  to check its `sha256`. Such a lockfile records each closure under `targets."<name>@<arch>"`; one
   target on one architecture keeps the plain single-closure format. `--check` verifies every
   recorded architecture, so one CI job can check the other machine's lock.
+- `graft gc [--dry-run] [--keep-generations n]` — remove what nothing uses. Besides profile, home
+  and GraftOS generations, every project that `develop`, `build`, `task`, `run`, `env` or `lock`
+  has worked on is a root (`<store>/gcroots/`) while its recipe exists: gc keeps the packages
+  its `graft.lock` pins for this machine and the envs and builds it used under that same
+  lockfile. Envs and builds from before the lockfile last changed are collected.
 - `graft audit [graft.lock | file.graft | debian#openssl]` — known vulnerabilities of every
   package (Debian/Ubuntu/Alpine via OSV by source package, Arch/CachyOS via the Arch security
   tracker; Nix is reported as not audited). Exits 1 when a *fixable* finding reaches

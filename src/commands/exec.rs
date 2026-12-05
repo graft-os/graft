@@ -6,7 +6,8 @@ use crate::commands::resolve::{
     resolve_and_fetch_env,
 };
 use crate::commands::{
-    create_out_link, default_lock_path, eval_target, eval_target_with_priority, TargetMode,
+    create_out_link, default_lock_path, eval_target, eval_target_with_priority, project_lock_path,
+    TargetMode,
 };
 use graft::builder;
 use graft::lang::eval::{BuildSpec, EnvSpec, PkgRef, ShellScript, ShellSpec, Value};
@@ -40,7 +41,7 @@ pub fn cmd_build(
         }
     };
     let store = Store::open(Store::default_root())?;
-    let lock_path = default_lock_path(&file);
+    let lock_path = project_lock_path(&file);
     let lock_opt = if locked {
         Some(Lockfile::load_target(&lock_path, &name)?)
     } else {
@@ -251,7 +252,7 @@ pub fn run_develop(
         InstallableRef::File { path, target } => {
             let (name, val) =
                 eval_target_with_priority(&path, target.as_deref(), TargetMode::Develop)?;
-            let lock_path = default_lock_path(&path);
+            let lock_path = project_lock_path(&path);
 
             let lockfile = load_or_resolve_lockfile_opts(
                 &lock_path, &name, &val, &store, locked, refresh, quiet,
@@ -1155,7 +1156,7 @@ pub fn run_env(
         InstallableRef::File { path, target } => {
             let (name, val) =
                 eval_target_with_priority(&path, target.as_deref(), TargetMode::Develop)?;
-            let lock_path = default_lock_path(&path);
+            let lock_path = project_lock_path(&path);
             let lockfile = load_or_resolve_lockfile_opts(
                 &lock_path, &name, &val, &store, locked, refresh, false,
             )?;
@@ -1269,7 +1270,7 @@ pub fn run_task(
     }
 
     let store = Store::open(Store::default_root())?;
-    let lock_path = default_lock_path(&path);
+    let lock_path = project_lock_path(&path);
     let force_backend = parse_backend(backend)?;
 
     // Run on host when `--host` is passed or when the shell has no primary `env` (host-overlay shell).
@@ -1457,7 +1458,7 @@ pub fn run_installable(
         }
         InstallableRef::File { path, target } => {
             let (name, val) = eval_target_with_priority(&path, target.as_deref(), TargetMode::Run)?;
-            let lock_path = default_lock_path(&path);
+            let lock_path = project_lock_path(&path);
 
             match val {
                 Value::Build(spec) => {

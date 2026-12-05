@@ -35,6 +35,14 @@ pub fn read_source(file: &Path) -> Result<String, String> {
 }
 
 /// Default lockfile path for a `.graft` recipe: `graft.lock` in the recipe's directory.
+/// [`default_lock_path`] for a project command: also names the project as a GC root, so
+/// `graft gc` keeps what this run uses (see [`graft::store::gcroots`]).
+pub fn project_lock_path(recipe: &Path) -> PathBuf {
+    let lock = default_lock_path(recipe);
+    graft::store::gcroots::set_project(recipe, &lock);
+    lock
+}
+
 pub fn default_lock_path(recipe: &Path) -> PathBuf {
     match recipe.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.join("graft.lock"),

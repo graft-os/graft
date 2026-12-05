@@ -211,7 +211,7 @@ cargo run -- upgrade jq                  # fast SHA256-verified refresh + atomic
 cargo run -- remove jq
 cargo run -- profile diff 1 2
 cargo run -- profile rollback
-cargo run -- gc --keep-generations 1     # prune old generations and reclaim CAS space
+cargo run -- gc --keep-generations 1     # prune old generations; keep what projects use under their current graft.lock
 cargo run -- self-install
 # Or build & install graft from its self-hosting recipe:
 # graft install graft.graft
