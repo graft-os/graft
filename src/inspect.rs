@@ -1,13 +1,13 @@
 use crate::cli::{parse_installable, parse_registry_spec, InstallableRef};
 use crate::{eval_target_with_priority, TargetMode};
-use graft::audit::{self, AuditPackage, Severity};
-use graft::home::HomeManager;
-use graft::lang::eval::{BuildSpec, EnvSpec, PkgRef, Value};
-use graft::lang::types::default_arch;
-use graft::profile::ProfileManager;
-use graft::registry::{self, solver};
-use graft::runtime;
-use graft::store::Store;
+use graft_core::audit::{self, AuditPackage, Severity};
+use graft_core::home::HomeManager;
+use graft_core::lang::eval::{BuildSpec, EnvSpec, PkgRef, Value};
+use graft_core::lang::types::default_arch;
+use graft_core::profile::ProfileManager;
+use graft_core::registry::{self, solver};
+use graft_core::runtime;
+use graft_core::store::Store;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -248,7 +248,7 @@ pub fn run_doctor(json: bool) -> Result<(), String> {
         .map(|p| std::env::split_paths(&p).any(|d| d == profile_bin))
         .unwrap_or(false);
 
-    let world_checks = graft::world::doctor::run(&store, &profile);
+    let world_checks = graft_world::doctor::run(&store, &profile);
     if json {
         let doc = serde_json::json!({
             "world": world_checks,
@@ -846,7 +846,7 @@ pub fn run_audit(args: &AuditArgs) -> Result<std::process::ExitCode, String> {
     });
     let pkgs: Vec<AuditPackage> = if let Some(lock) = &lock_path {
         eprintln!("==> Auditing locked environments in {}", lock.display());
-        let lf = graft::store::lockfile::Lockfile::load(lock)?;
+        let lf = graft_core::store::lockfile::Lockfile::load(lock)?;
         audit::packages_from_lockfile(&lf, &store.root, args.refresh)
     } else {
         let envs = collect_installable_envs(args.installable.as_deref(), args.target.as_deref())?;

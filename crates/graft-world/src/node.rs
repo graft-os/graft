@@ -10,9 +10,9 @@
 //!   (`~/.graft/profile/bin`). The `npm` shim hands `npm install -g` / `npm uninstall -g` to graft,
 //!   so the usual command keeps working and lands in the world record.
 
-use crate::profile::{InstallRoots, ProfileManager};
-use crate::registry;
-use crate::store::{sha256_hex, Store};
+use graft_core::profile::{InstallRoots, ProfileManager};
+use graft_core::registry;
+use graft_core::store::{sha256_hex, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

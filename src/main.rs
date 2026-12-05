@@ -7,9 +7,9 @@ pub(crate) use commands::{eval_target_with_priority, TargetMode};
 use clap::Parser as ClapParser;
 use cli::{parse_env_overrides, Cli, Commands};
 use commands::{exec, install, lang_tools, resolve, world};
-use graft::profile::ProfileManager;
-use graft::runtime;
-use graft::store::Store;
+use graft_core::profile::ProfileManager;
+use graft_core::runtime;
+use graft_core::store::Store;
 use inspect::{render_completions, run_doctor, run_info, run_init, run_search, run_tree};
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -332,9 +332,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             print!("{}", render_completions(&shell)?);
             Ok(ExitCode::SUCCESS)
         }
-        Commands::HostExec { argv } => Ok(ExitCode::from(graft::runtime::hostexec::client_main(
-            &argv,
-        ) as u8)),
+        Commands::HostExec { argv } => Ok(ExitCode::from(
+            graft_core::runtime::hostexec::client_main(&argv) as u8,
+        )),
         Commands::ExecRootfs {
             rootfs,
             program,
@@ -357,12 +357,12 @@ mod tests {
     use crate::commands::exec::resolve_build_binary;
     use crate::commands::resolve::lockfile_matches_value;
     use crate::inspect::generate_init_template;
-    use graft::lang;
-    use graft::lang::eval::Value;
-    use graft::lang::types::{default_arch, AbiDomain, Type};
-    use graft::registry;
-    use graft::registry::solver;
-    use graft::store::lockfile::{LockedEnv, Lockfile};
+    use graft_core::lang;
+    use graft_core::lang::eval::Value;
+    use graft_core::lang::types::{default_arch, AbiDomain, Type};
+    use graft_core::registry;
+    use graft_core::registry::solver;
+    use graft_core::store::lockfile::{LockedEnv, Lockfile};
     use std::fs;
     use std::path::PathBuf;
 

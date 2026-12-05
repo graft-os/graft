@@ -1,15 +1,15 @@
 //! `graft home status`: who owns the dotfiles and XDG directories in `$HOME`.
 
 use super::world as world_cmd;
-use graft::home::HomeManager;
-use graft::store::Store;
-use graft::store::StoreLock;
-use graft::world::dotfiles::{self, human_size, Context, DotEntry, Kind, Owner};
-use graft::world::node::WorldDirs;
-use graft::world::presets;
-use graft::world::track;
-use graft::world::trash::Trash;
-use graft::world::{self, home_dir};
+use graft_core::home::HomeManager;
+use graft_core::store::Store;
+use graft_core::store::StoreLock;
+use graft_world::dotfiles::{self, human_size, Context, DotEntry, Kind, Owner};
+use graft_world::node::WorldDirs;
+use graft_world::presets;
+use graft_world::track;
+use graft_world::trash::Trash;
+use graft_world::{self as world, home_dir};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;

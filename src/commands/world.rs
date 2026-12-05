@@ -1,13 +1,13 @@
 //! `graft status`, `graft add`, `graft adopt`, `graft forget`, `graft apply`, world-aware
 //! `graft remove`, and the hidden `graft __npm-global` used by the npm shim.
 
-use graft::profile::ProfileManager;
-use graft::store::{Store, StoreLock};
-use graft::world::inventory::{self, BinOwner, Inventory};
-use graft::world::node::{self, WorldDirs, WorldState};
-use graft::world::{
-    self, cargo_name, contract_home, expand_home, home_dir, npm_name, presets, Spec, VendorEntry,
-    WorldRecord,
+use graft_core::profile::ProfileManager;
+use graft_core::store::{Store, StoreLock};
+use graft_world::inventory::{self, BinOwner, Inventory};
+use graft_world::node::{self, WorldDirs, WorldState};
+use graft_world::{
+    self as world, cargo_name, contract_home, expand_home, home_dir, npm_name, presets, Spec,
+    VendorEntry, WorldRecord,
 };
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
@@ -112,7 +112,7 @@ fn install_origin(ctx: &Ctx, origin: &str) -> Result<(), String> {
 }
 
 /// After `graft install`: records the origins it added or changed (and drops replaced ones).
-pub fn record_profile_install(before: &graft::profile::ProfileManifest) {
+pub fn record_profile_install(before: &graft_core::profile::ProfileManifest) {
     let res = (|| -> Result<(), String> {
         let mut ctx = Ctx::open(true)?;
         let after = ctx.profile.load_current_manifest();
@@ -207,7 +207,7 @@ fn apt_run(args: &[String]) -> Result<(), String> {
         cmd.args(args);
         return run(&mut cmd, &what);
     }
-    let pkexec = graft::runtime::find_host_binary("pkexec");
+    let pkexec = graft_core::runtime::find_host_binary("pkexec");
     let mut cmd = if is_root() {
         Command::new("env")
     } else if pkexec.is_absolute() {
@@ -575,8 +575,8 @@ struct HomeSummary {
 }
 
 fn home_summary() -> HomeSummary {
-    use graft::world::dotfiles::Owner;
-    use graft::world::track;
+    use graft_world::dotfiles::Owner;
+    use graft_world::track;
     let entries = super::home_files::scan(false)
         .map(|(_, es)| es)
         .unwrap_or_default();
@@ -966,7 +966,7 @@ pub fn cmd_remove(raw: &str, yes: bool, purge: bool) -> Result<ExitCode, String>
                 super::home_files::scan(false)
                     .map(|(_, es)| {
                         es.into_iter()
-                            .filter(|e| e.owner == graft::world::dotfiles::Owner::Apt(p.clone()))
+                            .filter(|e| e.owner == graft_world::dotfiles::Owner::Apt(p.clone()))
                             .map(|e| e.path)
                             .collect()
                     })
@@ -1048,7 +1048,7 @@ pub(crate) fn trash_paths(paths: &[PathBuf], reason: &str) -> Result<(), String>
     if paths.is_empty() {
         return Ok(());
     }
-    let trash = graft::world::trash::Trash::open(&Store::default_root());
+    let trash = graft_world::trash::Trash::open(&Store::default_root());
     let batch = trash.put(paths, reason)?;
     let bytes: u64 = batch.items.iter().map(|i| i.size).sum();
     let n = batch.items.len();
@@ -1056,7 +1056,7 @@ pub(crate) fn trash_paths(paths: &[PathBuf], reason: &str) -> Result<(), String>
         "  moved {} entr{} ({}) to the trash as {}: `graft home restore {}` puts {} back, `graft home empty-trash` frees the space",
         n,
         if n == 1 { "y" } else { "ies" },
-        graft::world::dotfiles::human_size(bytes),
+        graft_world::dotfiles::human_size(bytes),
         batch.id,
         batch.id,
         if n == 1 { "it" } else { "them" }
@@ -1137,8 +1137,8 @@ fn remove_vendor(
 
 /// After `apt purge <pkg>`: home entries that only that package explained.
 fn apt_leftovers(pkg: &str) -> Vec<PathBuf> {
-    use graft::world::catalog;
-    use graft::world::dotfiles::Owner;
+    use graft_world::catalog;
+    use graft_world::dotfiles::Owner;
     let Ok((_, entries)) = super::home_files::scan(false) else {
         return Vec::new();
     };
@@ -1253,7 +1253,7 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
     // Tracked dotfiles: link what is not linked. A home copy older than the repository's (a
     // fresh machine's default ~/.bashrc) is replaced; a newer one (a program rewrote it) is kept
     // and left to `graft home sync`.
-    use graft::world::track::{self, State};
+    use graft_world::track::{self, State};
     let mut link_todo: Vec<(PathBuf, bool)> = Vec::new(); // (path, replaces a home copy)
     let mut drift_kept: Vec<PathBuf> = Vec::new();
     for p in track::tracked_paths(&w.dotfiles) {
@@ -1353,7 +1353,7 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
         }
     }
     if !link_todo.is_empty() {
-        let trash = graft::world::trash::Trash::open(&Store::default_root());
+        let trash = graft_world::trash::Trash::open(&Store::default_root());
         for (p, _) in &link_todo {
             track::link_from_repo(p, &trash, "graft apply (replaced by a tracked dotfile)")?;
             println!("LINKED {}", contract_home(p));

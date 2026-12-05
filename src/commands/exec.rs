@@ -9,12 +9,12 @@ use crate::commands::{
     create_out_link, default_lock_path, eval_target, eval_target_with_priority, project_lock_path,
     TargetMode,
 };
-use graft::builder;
-use graft::lang::eval::{BuildSpec, EnvSpec, PkgRef, ShellScript, ShellSpec, Value};
-use graft::registry::solver;
-use graft::runtime::{self, DevShellOptions, IsolationBackend};
-use graft::store::lockfile::{LockedEnv, Lockfile};
-use graft::store::Store;
+use graft_core::builder;
+use graft_core::lang::eval::{BuildSpec, EnvSpec, PkgRef, ShellScript, ShellSpec, Value};
+use graft_core::registry::solver;
+use graft_core::runtime::{self, DevShellOptions, IsolationBackend};
+use graft_core::store::lockfile::{LockedEnv, Lockfile};
+use graft_core::store::Store;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1958,7 +1958,7 @@ pub fn resolve_build_binary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use graft::store::lockfile::LockedPackage;
+    use graft_core::store::lockfile::LockedPackage;
     use std::os::unix::fs::PermissionsExt;
 
     fn make_pkg(store: &Store, name: &str, sha: &str, bins: &[&str]) -> LockedPackage {

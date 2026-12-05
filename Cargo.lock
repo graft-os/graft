@@ -362,6 +362,19 @@ name = "graft"
 version = "0.3.3"
 dependencies = [
  "clap",
+ "flate2",
+ "graft-core",
+ "graft-world",
+ "hex",
+ "serde_json",
+ "sha2",
+ "tar",
+]
+
+[[package]]
+name = "graft-core"
+version = "0.3.3"
+dependencies = [
  "ed25519-dalek",
  "flate2",
  "hex",
@@ -378,6 +391,17 @@ dependencies = [
 [[package]]
 name = "graft-exec"
 version = "0.3.3"
+
+[[package]]
+name = "graft-world"
+version = "0.3.3"
+dependencies = [
+ "flate2",
+ "graft-core",
+ "serde",
+ "serde_json",
+ "tar",
+]
 
 [[package]]
 name = "heck"

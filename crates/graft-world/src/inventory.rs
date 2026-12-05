@@ -72,7 +72,7 @@ fn rustup_home() -> PathBuf {
 
 /// Paths graft itself manages (shims, node, npm prefixes); never reported as untracked.
 pub fn graft_managed_roots() -> Vec<PathBuf> {
-    let store = crate::store::Store::default_root();
+    let store = graft_core::store::Store::default_root();
     vec![store]
 }
 

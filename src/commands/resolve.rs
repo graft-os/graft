@@ -1,11 +1,11 @@
 use crate::commands::{default_lock_path, eval_lock_targets};
 use crate::inspect::collect_build_toolchains;
-use graft::lang::eval::{AppSpec, EnvSpec, Value};
-use graft::lang::types::{default_arch, set_arch_override, SUPPORTED_ARCHES};
-use graft::registry::{self, solver};
-use graft::runtime;
-use graft::store::lockfile::{split_target_key, target_key, LockedEnv, Lockfile};
-use graft::store::Store;
+use graft_core::lang::eval::{AppSpec, EnvSpec, Value};
+use graft_core::lang::types::{default_arch, set_arch_override, SUPPORTED_ARCHES};
+use graft_core::registry::{self, solver};
+use graft_core::runtime;
+use graft_core::store::lockfile::{split_target_key, target_key, LockedEnv, Lockfile};
+use graft_core::store::Store;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -24,7 +24,7 @@ pub fn cmd_lock(
 ) -> Result<ExitCode, String> {
     let output_explicit = output.is_some();
     let output = output.unwrap_or_else(|| default_lock_path(&file));
-    graft::store::gcroots::set_project(&file, &output);
+    graft_core::store::gcroots::set_project(&file, &output);
     let mut rerun_hint = format!("graft lock {}", file.display());
     for t in &targets {
         rerun_hint.push_str(&format!(" -t {}", t));
@@ -600,7 +600,7 @@ pub fn resolve_and_fetch_env_opts(
     recommends: bool,
 ) -> Result<LockedEnv, String> {
     let mut distro_reqs: Vec<String> = Vec::new();
-    let mut archive_pkgs: Vec<&graft::lang::eval::PkgRef> = Vec::new();
+    let mut archive_pkgs: Vec<&graft_core::lang::eval::PkgRef> = Vec::new();
     for p in &env.packages {
         if p.archive.is_some() {
             archive_pkgs.push(p);
@@ -627,7 +627,7 @@ pub fn resolve_and_fetch_env_opts(
 
     for p in archive_pkgs {
         let spec = p.archive.as_ref().expect("checked is_some");
-        let fetch_spec = graft::store::ArchiveFetchSpec {
+        let fetch_spec = graft_core::store::ArchiveFetchSpec {
             name: &p.name,
             version: &spec.version,
             arch: &p.domain.arch,

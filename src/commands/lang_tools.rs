@@ -1,6 +1,6 @@
 use crate::cli::{CheckFormat, PkgbuildAction};
 use crate::commands::read_source;
-use graft::lang;
+use graft_core::lang;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -199,8 +199,8 @@ pub fn cmd_fmt(
 }
 
 pub fn run_pkgbuild_command(action: PkgbuildAction) -> Result<ExitCode, String> {
-    use graft::registry::pkgbuild::{dep_names, fetch_recipe, list_recipes, RecipeSource};
-    let carch = graft::lang::types::default_arch();
+    use graft_core::registry::pkgbuild::{dep_names, fetch_recipe, list_recipes, RecipeSource};
+    let carch = graft_core::lang::types::default_arch();
     match action {
         PkgbuildAction::Fetch {
             source,
@@ -268,7 +268,7 @@ pub fn run_pkgbuild_command(action: PkgbuildAction) -> Result<ExitCode, String> 
 }
 
 pub fn run_repl(file: Option<PathBuf>) -> Result<ExitCode, String> {
-    use graft::lang::repl::{Outcome, Session};
+    use graft_core::lang::repl::{Outcome, Session};
     use std::io::{BufRead, IsTerminal, Write};
 
     let interactive = std::io::stdin().is_terminal();

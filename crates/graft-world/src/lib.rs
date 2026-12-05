@@ -16,7 +16,7 @@ pub mod presets;
 pub mod track;
 pub mod trash;
 
-use crate::lang;
+use graft_core::lang;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;

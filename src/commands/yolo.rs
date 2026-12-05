@@ -4,11 +4,11 @@
 //! phase 1 explains its dotfiles in phase 2).
 
 use super::{home_files, world as world_cmd};
-use graft::profile::ProfileManager;
-use graft::store::Store;
-use graft::world::dotfiles::{human_size, Kind, Owner};
-use graft::world::trash::Trash;
-use graft::world::{self, track};
+use graft_core::profile::ProfileManager;
+use graft_core::store::Store;
+use graft_world::dotfiles::{human_size, Kind, Owner};
+use graft_world::trash::Trash;
+use graft_world::{self as world, track};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -302,7 +302,7 @@ fn phase_home() -> Result<(Vec<Proposal>, Vec<Unknown>), String> {
         });
     }
     let home_dir = world::home_dir();
-    for (path, of) in graft::world::inventory::leftover_bins() {
+    for (path, of) in graft_world::inventory::leftover_bins() {
         if !path.starts_with(&home_dir) {
             continue;
         }
@@ -310,7 +310,7 @@ fn phase_home() -> Result<(Vec<Proposal>, Vec<Unknown>), String> {
             text: format!(
                 "move {} ({}) to the trash",
                 world::contract_home(&path),
-                human_size(graft::world::dotfiles::disk_usage(&path))
+                human_size(graft_world::dotfiles::disk_usage(&path))
             ),
             why: format!("an old copy left behind by {} (an update or a backup)", of),
             default_yes: false,
@@ -349,7 +349,7 @@ fn phase_home() -> Result<(Vec<Proposal>, Vec<Unknown>), String> {
     }
     // Caches that tools keep inside their own directories, outside ~/.cache.
     for (path, what) in tool_caches() {
-        let size = graft::world::dotfiles::disk_usage(&path);
+        let size = graft_world::dotfiles::disk_usage(&path);
         if size < CACHE_MIN {
             continue;
         }
@@ -380,7 +380,7 @@ fn tool_caches() -> Vec<(PathBuf, &'static str)> {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(default))
     };
-    let cargo = graft::world::inventory::cargo_home();
+    let cargo = graft_world::inventory::cargo_home();
     let rustup = env_or("RUSTUP_HOME", ".rustup");
     let gopath = env_or("GOPATH", "go");
     [
@@ -544,7 +544,7 @@ pub fn cmd_yolo(yes: bool, dry_run: bool) -> Result<ExitCode, String> {
         None => return Ok(ExitCode::SUCCESS),
     }
 
-    let maint = phase_maintenance(!graft::registry::is_offline());
+    let maint = phase_maintenance(!graft_core::registry::is_offline());
     match ask_phase(&mut asker, "5. Maintenance", &maint) {
         Some(actions) if mode != Mode::DryRun => run_actions(actions)?,
         Some(_) => {}

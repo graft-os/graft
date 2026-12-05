@@ -16,7 +16,7 @@ Priorities:
 ## P0: Correctness and security
 
 ### ~~Fedora package signatures are not verified~~ (implemented)
-Implemented in `src/registry/rpm.rs` and `src/store/mod.rs`: RPM packages are verified with `gpgv`
+Implemented in `crates/graft-core/src/registry/rpm.rs` and `crates/graft-core/src/store/mod.rs`: RPM packages are verified with `gpgv`
 against the OpenPGP signature header (`RSAHEADER` / `DSAHEADER` / `OPENPGP` / legacy `PGP`/`GPG`)
 over the main header bytes, followed by mandatory `PAYLOADDIGEST` (tag 5092, SHA-256/384/512)
 verification over the compressed payload. Uses `GRAFT_FEDORA_KEYRING` (falling back to host
@@ -25,7 +25,7 @@ to openSUSE (`GRAFT_OPENSUSE_KEYRING` / `/usr/lib/rpm/gnupg/keys/`) as defense i
 consider pinning official Fedora/openSUSE keys in source like Void.
 
 ### ~~Void `alternatives` are ignored (e.g. `/usr/bin/sh`, `awk`)~~ (implemented)
-Implemented in `src/registry/void.rs`, `src/store/lockfile.rs`, and `src/store/mod.rs`: `alternatives`
+Implemented in `crates/graft-core/src/registry/void.rs`, `crates/graft-core/src/store/lockfile.rs`, and `crates/graft-core/src/store/mod.rs`: `alternatives`
 dicts are parsed into `PackageMeta`/`LockedPackage` and materialized as rootfs symlinks with
 deterministic group ownership (and exposed in `collect_root_bins`). When several packages provide
 one group, the alphabetically first package name owns it; real `xbps-alternatives` gives it to the
@@ -33,7 +33,7 @@ first package installed, so the owner can differ (e.g. `sh` -> `bash` rather tha
 prefer explicitly requested root packages, or allow an explicit per-group override.
 
 ### ~~Sandbox extra packages fail silently~~ (implemented)
-Implemented in `src/runtime/sandbox.rs`: `augment_sandbox_env` now warns whenever requested extra
+Implemented in `crates/graft-core/src/runtime/sandbox.rs`: `augment_sandbox_env` now warns whenever requested extra
 packages are absent from the provider index (while also accepting virtual `provides`), and unit tests
 verify every provider's GPU/fcitx5/ibus list against index fixtures.
 
@@ -68,7 +68,7 @@ Leap 16.0 environments currently get **no updates**. Find the real Leap 16 updat
 `rpm_repo_plan`.
 
 ### ~~End-of-life openSUSE Leap releases~~ (implemented)
-Implemented in `src/registry/rpm.rs`: Leap repositories now fall back to the discontinued archive
+Implemented in `crates/graft-core/src/registry/rpm.rs`: Leap repositories now fall back to the discontinued archive
 mirror (`OPENSUSE_ARCHIVE_MIRROR` / `GRAFT_OPENSUSE_ARCHIVE_MIRROR`) with immutable caching.
 
 ### Default Fedora release will go stale again
@@ -80,7 +80,7 @@ Changing the default also changes what an unpinned `registry.fedora {}` locks to
 in release notes.
 
 ### ~~Signing for Void overlay `repos`~~ (implemented)
-Implemented in `src/lang/eval.rs` and `src/registry/void.rs`: `registry.void` overlay `repos`
+Implemented in `crates/graft-core/src/lang/eval.rs` and `crates/graft-core/src/registry/void.rs`: `registry.void` overlay `repos`
 accept `key` (PEM public key path) verified against `<pkg>.xbps.sig2`; overlay repos without `key`
 warn once and error under `GRAFT_REQUIRE_SIGNATURES=1`.
 
@@ -90,18 +90,18 @@ warn once and error under `GRAFT_REQUIRE_SIGNATURES=1`.
 official openSUSE signing keys in source for non-openSUSE hosts.
 
 ### ~~Void signing key rotation~~ (implemented)
-Implemented in `src/registry/void.rs`: `index-meta.plist` is parsed alongside `index.plist` and,
+Implemented in `crates/graft-core/src/registry/void.rs`: `index-meta.plist` is parsed alongside `index.plist` and,
 when the advertised public key differs from the pinned `VOID_SIGNING_KEY_PEM`, graft warns and
 reports a clear key-rotation diagnostic pointing to `GRAFT_VOID_PUBKEY`.
 
 ### ~~Host graphics domain on musl Void~~ (implemented)
-Implemented in `src/registry/solver.rs`: `detect_host_graphics_domain` detects `ld-musl-*.so.1`
+Implemented in `crates/graft-core/src/registry/solver.rs`: `detect_host_graphics_domain` detects `ld-musl-*.so.1`
 under `/lib` or `/usr/lib` and maps musl Void hosts to `void:musl:<arch>`.
 
 ---
 
 ### World record follow-ups
-`graft status` / `add` / `adopt` / `remove` / `forget` / `apply` (`src/world/`,
+`graft status` / `add` / `adopt` / `remove` / `forget` / `apply` (`crates/graft-world/src/`,
 `src/commands/world.rs`, [docs/world.md](docs/world.md)) shipped with these gaps:
 - Node.js tarballs are checked against `SHASUMS256.txt` over HTTPS only; verify
   `SHASUMS256.txt.sig` against the Node.js release keys, as the distro providers do with `gpgv`.
@@ -112,7 +112,7 @@ under `/lib` or `/usr/lib` and maps musl Void hosts to `void:musl:<arch>`.
   `--installer` and `--owns` by hand.
 - npm options given to `npm install -g` (`--registry`, ...) apply to that install but are not
   kept in the world record, so `graft apply` does not repeat them.
-- `graft home status` knows owners from a hand-written catalog (`src/world/catalog.rs`); importing
+- `graft home status` knows owners from a hand-written catalog (`crates/graft-world/src/catalog.rs`); importing
   a community database such as xdg-ninja's would cover far more programs.
 - The trash lives in the graft store, so cleaning only frees space after `graft home empty-trash`,
   and an entry on another filesystem than the store cannot be moved.
@@ -124,7 +124,7 @@ under `/lib` or `/usr/lib` and maps musl Void hosts to `void:musl:<arch>`.
 ## P2: Robustness and maintenance
 
 ### RPM dependency semantics are approximated (partially improved)
-In `src/registry/rpm.rs`:
+In `crates/graft-core/src/registry/rpm.rs`:
 
 - ~~`and` / `with` inside an `or` branch keeps only the left term.~~ **(implemented)** Exact CNF
   distribution (`(A or (B and C))` → `A|B` and `A|C`, bounded to 64 clauses).
@@ -160,7 +160,7 @@ verification self-contained. An OpenPGP crate could do the same for gpgv, at a m
 dependency cost. Follow-up for remote archives: optional Sigstore bundle (`.jsonl`) verification alongside detached OpenPGP `.sig` files.
 
 ### ~~Hand-written XML scanner~~ (hardened)
-`XmlScanner` in `src/registry/rpm.rs` now scans tags quote-aware (handling raw `>` inside quoted
+`XmlScanner` in `crates/graft-core/src/registry/rpm.rs` now scans tags quote-aware (handling raw `>` inside quoted
 attribute values) and skips DOCTYPE internal subsets (`<!DOCTYPE ... [ ... ]>`), comments, and
 CDATA cleanly. Follow-up: fuzz against full distro `primary.xml` files or migrate to `quick-xml`
 if more XML features are ever needed.

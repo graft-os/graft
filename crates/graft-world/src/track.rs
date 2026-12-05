@@ -297,7 +297,7 @@ pub fn check_trackable(path: &Path, protected: impl Fn(&Path) -> bool) -> Result
             contract_home(path)
         ));
     }
-    let store = crate::store::Store::default_root();
+    let store = graft_core::store::Store::default_root();
     if path.starts_with(&store) || store.starts_with(path) {
         return Err(format!("{} holds the graft store", contract_home(path)));
     }

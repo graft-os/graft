@@ -1,25 +1,29 @@
 [workspace]
-members = [".", "crates/graft-exec"]
+members = [".", "crates/graft-core", "crates/graft-world", "crates/graft-exec"]
 resolver = "3"
 
-[package]
-name = "graft"
+[workspace.package]
 version = "0.3.3"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
+
+[package]
+name = "graft"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "A next-gen functional package manager that grafts existing distro registries onto a typed functional core with CAS and zero-patch FHS isolation"
 
 [dependencies]
+graft-core = { path = "crates/graft-core" }
+graft-world = { path = "crates/graft-world" }
 clap = { version = "4", features = ["derive"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
-flate2 = "1"
 hex = "0.4"
-libc = "0.2"
-lzma-rs = "0.3"
-ruzstd = "0.7"
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+
+[dev-dependencies]
+flate2 = "1"
 tar = "0.4"
-ureq = "2"

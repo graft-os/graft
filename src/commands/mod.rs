@@ -7,8 +7,8 @@ pub mod ui;
 pub mod world;
 pub mod yolo;
 
-use graft::lang;
-use graft::lang::eval::Value;
+use graft_core::lang;
+use graft_core::lang::eval::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,10 +37,10 @@ pub fn read_source(file: &Path) -> Result<String, String> {
 
 /// Default lockfile path for a `.graft` recipe: `graft.lock` in the recipe's directory.
 /// [`default_lock_path`] for a project command: also names the project as a GC root, so
-/// `graft gc` keeps what this run uses (see [`graft::store::gcroots`]).
+/// `graft gc` keeps what this run uses (see [`graft_core::store::gcroots`]).
 pub fn project_lock_path(recipe: &Path) -> PathBuf {
     let lock = default_lock_path(recipe);
-    graft::store::gcroots::set_project(recipe, &lock);
+    graft_core::store::gcroots::set_project(recipe, &lock);
     lock
 }
 

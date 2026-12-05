@@ -3,8 +3,8 @@
 use super::node::WorldDirs;
 use super::trash::Trash;
 use super::{contract_home, dotfiles, track, world_path};
-use crate::profile::ProfileManager;
-use crate::store::Store;
+use graft_core::profile::ProfileManager;
+use graft_core::store::Store;
 use serde::Serialize;
 use std::path::Path;
 

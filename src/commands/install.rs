@@ -1,14 +1,14 @@
 use crate::cli::{parse_installable, HomeAction, InstallableRef, ProfileAction, StoreAction};
 use crate::commands::resolve::{resolve_and_fetch_app_opts, resolve_and_fetch_env};
 use crate::commands::{default_lock_path, read_source};
-use graft::builder;
-use graft::home::HomeManager;
-use graft::lang;
-use graft::lang::eval::{EnvSpec, PkgRef, Value};
-use graft::profile::{InstallRoots, ProfileManager};
-use graft::runtime;
-use graft::store::lockfile::Lockfile;
-use graft::store::Store;
+use graft_core::builder;
+use graft_core::home::HomeManager;
+use graft_core::lang;
+use graft_core::lang::eval::{EnvSpec, PkgRef, Value};
+use graft_core::profile::{InstallRoots, ProfileManager};
+use graft_core::runtime;
+use graft_core::store::lockfile::Lockfile;
+use graft_core::store::Store;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -409,7 +409,7 @@ pub fn gc_roots(
 
     // Roots from projects (`graft develop`, `build`, `task`, ...): their lockfiles' packages
     // and the envs and builds they used under their current lockfile.
-    let projects = graft::store::gcroots::collect(&store.root, dry_run);
+    let projects = graft_core::store::gcroots::collect(&store.root, dry_run);
     live_pkgs.extend(projects.packages);
     live_envs.extend(projects.envs);
     live_builds.extend(projects.builds);
@@ -418,7 +418,7 @@ pub fn gc_roots(
 }
 
 /// What `graft gc` would remove now, without removing anything.
-pub fn gc_preview() -> Result<graft::store::GcReport, String> {
+pub fn gc_preview() -> Result<graft_core::store::GcReport, String> {
     let store = Store::open(Store::default_root())?;
     let profile = ProfileManager::open(&store)?;
     let hm = HomeManager::open(&store)?;

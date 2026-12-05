@@ -1,6 +1,6 @@
 use clap::{Parser as ClapParser, Subcommand, ValueEnum};
-use graft::lang::types::{default_arch, default_release_for_provider, AbiDomain};
-use graft::runtime::IsolationBackend;
+use graft_core::lang::types::{default_arch, default_release_for_provider, AbiDomain};
+use graft_core::runtime::IsolationBackend;
 use std::path::{Path, PathBuf};
 
 /// Output style of `graft check`.
@@ -759,11 +759,11 @@ pub fn parse_registry_spec(spec: &str) -> Result<AbiDomain, String> {
         ));
     }
     let provider = parts[0];
-    if !graft::lang::types::SUPPORTED_PROVIDERS.contains(&provider) {
+    if !graft_core::lang::types::SUPPORTED_PROVIDERS.contains(&provider) {
         return Err(format!(
             "unsupported registry provider '{}' (supported: {})",
             provider,
-            graft::lang::types::SUPPORTED_PROVIDERS.join(", ")
+            graft_core::lang::types::SUPPORTED_PROVIDERS.join(", ")
         ));
     }
     let release = parts
@@ -814,7 +814,7 @@ pub fn parse_installable(
         if looks_like_registry {
             let parts: Vec<&str> = lhs.split(':').collect();
             let provider = parts[0];
-            if graft::lang::types::SUPPORTED_PROVIDERS.contains(&provider) {
+            if graft_core::lang::types::SUPPORTED_PROVIDERS.contains(&provider) {
                 if target_flag.is_some() {
                     return Err(
                         "`--target` cannot be combined with a registry installable like `debian#jq`"
