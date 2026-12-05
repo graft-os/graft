@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "graft"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "clap",
  "ed25519-dalek",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "graft-exec"
-version = "0.3.2"
+version = "0.3.3"
 
 [[package]]
 name = "heck"
