@@ -122,10 +122,17 @@ impl Response {
     }
 }
 
-fn read_request(stream: &TcpStream) -> Result<Request, String> {
+/// The request on `stream`, or `None` when the browser closed the connection without sending
+/// one (browsers open connections ahead of time and drop the ones they do not use).
+fn read_request(stream: &TcpStream) -> Result<Option<Request>, String> {
     let mut r = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut line = String::new();
-    r.read_line(&mut line).map_err(|e| e.to_string())?;
+    match r.read_line(&mut line) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(e) if hung_up(&e) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    }
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
@@ -159,13 +166,20 @@ fn read_request(stream: &TcpStream) -> Result<Request, String> {
     r.read_exact(&mut body).map_err(|e| e.to_string())?;
 
     let (path, qs) = target.split_once('?').unwrap_or((&target, ""));
-    Ok(Request {
+    Ok(Some(Request {
         method,
         path: path.to_string(),
         query: parse_query(qs),
         headers,
         body,
-    })
+    }))
+}
+
+/// The browser went away (closed the tab, reloaded, dropped a request it no longer wanted):
+/// nothing is wrong with the server, and there is nobody left to answer.
+fn hung_up(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted)
 }
 
 fn parse_query(qs: &str) -> BTreeMap<String, String> {
@@ -223,14 +237,19 @@ fn write_response(mut stream: &TcpStream, resp: Response) -> Result<(), String> 
         resp.content_type,
         resp.body.len()
     );
-    stream
+    match stream
         .write_all(head.as_bytes())
         .and_then(|_| stream.write_all(&resp.body))
-        .map_err(|e| e.to_string())
+    {
+        Err(e) if !hung_up(&e) => Err(e.to_string()),
+        _ => Ok(()),
+    }
 }
 
 fn handle(server: &Server, stream: TcpStream) -> Result<(), String> {
-    let req = read_request(&stream)?;
+    let Some(req) = read_request(&stream)? else {
+        return Ok(());
+    };
     let resp = route(server, &req);
     write_response(&stream, resp)
 }
@@ -567,6 +586,35 @@ fn start_job(server: &Server, body: &[u8]) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connected pair of sockets on 127.0.0.1: (client, server side).
+    fn socket_pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (server, _) = l.accept().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn a_browser_that_hangs_up_early_is_not_an_error() {
+        let (client, mut server) = socket_pair();
+        // Closing a socket with unread data makes the kernel answer with a reset (RST), as a
+        // browser does when it drops a request it no longer wants.
+        server.write_all(b"unread").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        drop(client);
+        std::thread::sleep(Duration::from_millis(50));
+        let big = Response::raw_json(vec![b' '; 256 * 1024]);
+        assert_eq!(write_response(&server, big), Ok(()));
+    }
+
+    #[test]
+    fn a_connection_closed_without_a_request_is_not_an_error() {
+        // Browsers open connections ahead of time and may close them unused.
+        let (client, server) = socket_pair();
+        drop(client);
+        assert!(matches!(read_request(&server), Ok(None)));
+    }
 
     #[test]
     fn shell_quoting() {
