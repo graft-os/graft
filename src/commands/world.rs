@@ -191,22 +191,48 @@ fn apt(action: &str, pkgs: &[String]) -> Result<(), String> {
     apt_run(&args)
 }
 
-/// Runs apt as root. At a terminal this is `sudo apt ...`, which can prompt there. Without one
-/// (`graft ui` runs graft with no terminal) it is `apt-get -y ...` through `pkexec`, so the
-/// desktop's polkit agent asks for the password, else through `sudo -A` with a desktop askpass
-/// dialog (Debian does not install pkexec by default; KDE ships ksshaskpass). With neither it
-/// fails at once instead of hanging on a password prompt nobody can see.
+/// Runs apt as root (see [`root_run`]); without a terminal it is `apt-get -y`.
 fn apt_run(args: &[String]) -> Result<(), String> {
-    let what = format!("apt {}", args.join(" "));
+    root_run(
+        "apt",
+        &["apt"],
+        &["DEBIAN_FRONTEND=noninteractive", "apt-get", "-y"],
+        args,
+    )
+}
+
+fn dnf(action: &str, pkgs: &[String]) -> Result<(), String> {
+    let mut args = vec![action.to_string()];
+    args.extend(pkgs.iter().cloned());
+    dnf_run(&args)
+}
+
+/// Runs dnf as root (see [`root_run`]); without a terminal it is `dnf -y`.
+fn dnf_run(args: &[String]) -> Result<(), String> {
+    root_run("dnf", &["dnf"], &["dnf", "-y"], args)
+}
+
+/// Runs a package manager as root. At a terminal this is `sudo <interactive> ...`, which can
+/// prompt there. Without one (`graft ui` runs graft with no terminal) it is `<batch> ...` through
+/// `pkexec`, so the desktop's polkit agent asks for the password, else through `sudo -A` with a
+/// desktop askpass dialog (Debian does not install pkexec by default; KDE ships ksshaskpass).
+/// With neither it fails at once instead of hanging on a password prompt nobody can see.
+fn root_run(
+    name: &str,
+    interactive: &[&str],
+    batch: &[&str],
+    args: &[String],
+) -> Result<(), String> {
+    let what = format!("{} {}", name, args.join(" "));
     if std::io::stdin().is_terminal() {
         let mut cmd = if is_root() {
-            Command::new("apt")
+            Command::new(interactive[0])
         } else {
             let mut c = Command::new("sudo");
-            c.arg("apt");
+            c.arg(interactive[0]);
             c
         };
-        cmd.args(args);
+        cmd.args(&interactive[1..]).args(args);
         return run(&mut cmd, &what);
     }
     let pkexec = graft_core::runtime::find_host_binary("pkexec");
@@ -230,8 +256,7 @@ fn apt_run(args: &[String]) -> Result<(), String> {
     if !is_root() {
         cmd.arg("env");
     }
-    cmd.args(["DEBIAN_FRONTEND=noninteractive", "apt-get", "-y"])
-        .args(args);
+    cmd.args(batch).args(args);
     println!("  $ {} (as root)", what);
     run(&mut cmd, &what)
 }
@@ -272,6 +297,20 @@ pub fn cmd_upgrade_apt(only: Option<&str>) -> Result<(), String> {
             apt_run(&["update".into()])?;
             apt_run(&["upgrade".into()])
         }
+    }
+}
+
+/// `graft upgrade dnf` (refresh the metadata, then upgrade every package) or
+/// `graft upgrade dnf:<pkg>` (upgrade one package, installing nothing new).
+pub fn cmd_upgrade_dnf(only: Option<&str>) -> Result<(), String> {
+    match only {
+        Some(pkg) => {
+            if pkg.is_empty() || pkg.starts_with('-') {
+                return Err(format!("invalid package name '{}'", pkg));
+            }
+            dnf_run(&["upgrade".into(), pkg.into()])
+        }
+        None => dnf_run(&["upgrade".into(), "--refresh".into()]),
     }
 }
 
@@ -349,6 +388,17 @@ fn build_report(ctx: &Ctx, inv: &Inventory) -> Report {
     for p in &w.apt {
         if !inv.apt_installed.contains(p) {
             missing.push(("apt".into(), p.clone()));
+        }
+    }
+
+    for p in &inv.dnf_requested {
+        if !w.dnf.contains(p) {
+            untracked.push(("dnf".into(), p.clone(), format!("graft adopt dnf:{}", p)));
+        }
+    }
+    for p in &w.dnf {
+        if !inv.rpm_installed.contains(p) {
+            missing.push(("dnf".into(), p.clone()));
         }
     }
 
@@ -522,7 +572,14 @@ pub fn cmd_status(json: bool) -> Result<ExitCode, String> {
             .join(", "),
     );
     row("cargo", w.cargo.join(", "));
-    row("apt", w.apt.join(", "));
+    // The host's package manager always gets a row; the other one only when it has entries.
+    let fedora = !inv.rpm_installed.is_empty() && inv.apt_installed.is_empty();
+    if !w.apt.is_empty() || !fedora {
+        row("apt", w.apt.join(", "));
+    }
+    if !w.dnf.is_empty() || fedora {
+        row("dnf", w.dnf.join(", "));
+    }
     row(
         "tools",
         w.vendor
@@ -566,7 +623,7 @@ pub fn cmd_status(json: bool) -> Result<ExitCode, String> {
             println!("  {:<8} {:<width$}  -> {}", kind, what, hint, width = width);
         }
         println!(
-            "  (`graft adopt --all` records every untracked apt package, crate, and known tool)"
+            "  (`graft adopt --all` records every untracked system package, crate, and known tool)"
         );
     }
     if !report.missing.is_empty() {
@@ -631,7 +688,7 @@ fn home_summary() -> HomeSummary {
 pub fn cmd_add(raw: &[String]) -> Result<ExitCode, String> {
     if raw.is_empty() {
         return Err(
-            "nothing to add (e.g. `graft add node@24 npm:pnpm apt:htop cargo:cargo-nextest`)"
+            "nothing to add (e.g. `graft add node@24 npm:pnpm apt:htop dnf:htop cargo:cargo-nextest`)"
                 .into(),
         );
     }
@@ -654,10 +711,23 @@ pub fn cmd_add(raw: &[String]) -> Result<ExitCode, String> {
             ctx.record(&Spec::Apt(p))?;
         }
     }
+    let dnf_pkgs: Vec<String> = specs
+        .iter()
+        .filter_map(|s| match s {
+            Spec::Dnf(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    if !dnf_pkgs.is_empty() {
+        dnf("install", &dnf_pkgs)?;
+        for p in dnf_pkgs {
+            ctx.record(&Spec::Dnf(p))?;
+        }
+    }
 
     for spec in &specs {
         match spec {
-            Spec::Apt(_) => {}
+            Spec::Apt(_) | Spec::Dnf(_) => {}
             Spec::Node(v) => {
                 let version = node::install_node(&ctx.dirs, &ctx.profile, &mut ctx.state, v)?;
                 println!(
@@ -820,7 +890,7 @@ fn adopt_vendor(ctx: &mut Ctx, name: &str, opts: &AdoptOpts) -> Result<(), Strin
 
 pub fn cmd_adopt(raw: &[String], all: bool, opts: AdoptOpts) -> Result<ExitCode, String> {
     if raw.is_empty() && !all {
-        return Err("nothing to adopt (e.g. `graft adopt claude`, `graft adopt apt:gh`, or `graft adopt --all`)".into());
+        return Err("nothing to adopt (e.g. `graft adopt claude`, `graft adopt apt:gh`, `graft adopt dnf:gh`, or `graft adopt --all`)".into());
     }
     let has_flags = opts.installer.is_some()
         || opts.uninstall.is_some()
@@ -841,6 +911,7 @@ pub fn cmd_adopt(raw: &[String], all: bool, opts: AdoptOpts) -> Result<ExitCode,
         for (kind, item, _) in &report.untracked {
             match kind.as_str() {
                 "apt" => specs.push(Spec::Apt(item.clone())),
+                "dnf" => specs.push(Spec::Dnf(item.clone())),
                 "cargo" => specs.push(Spec::Cargo(item.clone())),
                 "install" => specs.push(Spec::Install(item.clone())),
                 "tool" => specs.push(Spec::Vendor(
@@ -875,6 +946,13 @@ pub fn cmd_adopt(raw: &[String], all: bool, opts: AdoptOpts) -> Result<ExitCode,
                     return Err(format!("apt package '{}' is not installed (use `graft add apt:{}`)", p, p));
                 }
                 println!("ADOPTED apt:{}", p);
+                ctx.record(spec)?;
+            }
+            Spec::Dnf(p) => {
+                if !installed.rpm_installed.contains(p) {
+                    return Err(format!("dnf package '{}' is not installed (use `graft add dnf:{}`)", p, p));
+                }
+                println!("ADOPTED dnf:{}", p);
                 ctx.record(spec)?;
             }
             Spec::Install(o) => {
@@ -1013,7 +1091,7 @@ pub fn cmd_remove(raw: &str, yes: bool, purge: bool) -> Result<ExitCode, String>
             println!("REMOVED apt:{}", p);
             if purge {
                 let mut left = named;
-                left.extend(apt_leftovers(p));
+                left.extend(pkg_leftovers("apt", p));
                 let left = top_level_existing(left);
                 if !left.is_empty() {
                     println!("Its files in your home:");
@@ -1022,6 +1100,38 @@ pub fn cmd_remove(raw: &str, yes: bool, purge: bool) -> Result<ExitCode, String>
                     }
                     if confirm("Move them to the trash?", yes)? {
                         trash_paths(&left, &format!("graft remove apt:{} --purge", p))?;
+                    }
+                }
+            }
+        }
+        Spec::Dnf(p) => {
+            // dnf has no purge: `--purge` removes the package, then offers to trash what it left
+            // in your home.
+            let named: Vec<PathBuf> = if purge {
+                super::home_files::scan(false)
+                    .map(|(_, es)| {
+                        es.into_iter()
+                            .filter(|e| e.owner == graft_world::dotfiles::Owner::Dnf(p.clone()))
+                            .map(|e| e.path)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            dnf("remove", std::slice::from_ref(p))?;
+            println!("REMOVED dnf:{}", p);
+            if purge {
+                let mut left = named;
+                left.extend(pkg_leftovers("dnf", p));
+                let left = top_level_existing(left);
+                if !left.is_empty() {
+                    println!("Its files in your home:");
+                    for x in &left {
+                        println!("  trash    {}", contract_home(x));
+                    }
+                    if confirm("Move them to the trash?", yes)? {
+                        trash_paths(&left, &format!("graft remove dnf:{} --purge", p))?;
                     }
                 }
             }
@@ -1167,8 +1277,9 @@ fn remove_vendor(
     Ok(())
 }
 
-/// After `apt purge <pkg>`: home entries that only that package explained.
-fn apt_leftovers(pkg: &str) -> Vec<PathBuf> {
+/// After `apt purge <pkg>` / `dnf remove <pkg>`: home entries that only that package explained.
+/// `kind` is the claim prefix (`apt`, `dnf`).
+fn pkg_leftovers(kind: &str, pkg: &str) -> Vec<PathBuf> {
     use graft_world::catalog;
     use graft_world::dotfiles::Owner;
     let Ok((_, entries)) = super::home_files::scan(false) else {
@@ -1178,10 +1289,12 @@ fn apt_leftovers(pkg: &str) -> Vec<PathBuf> {
         .into_iter()
         .filter(|e| e.orphan)
         .filter(|e| match &e.owner {
-            Owner::Claimed(l) => l.strip_prefix("apt:") == Some(pkg),
+            Owner::Claimed(l) => {
+                l.strip_prefix(kind).and_then(|r| r.strip_prefix(':')) == Some(pkg)
+            }
             Owner::Group(g) => catalog::GROUPS
                 .iter()
-                .any(|gr| gr.label == g && gr.apt.contains(&pkg)),
+                .any(|gr| gr.label == g && gr.pkgs.contains(&pkg)),
             _ => false,
         })
         .map(|e| e.path)
@@ -1221,6 +1334,12 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
         .apt
         .iter()
         .filter(|p| !inv.apt_installed.contains(*p))
+        .cloned()
+        .collect();
+    let dnf_todo: Vec<String> = w
+        .dnf
+        .iter()
+        .filter(|p| !inv.rpm_installed.contains(*p))
         .cloned()
         .collect();
     let origins = profile_origins(&ctx.profile);
@@ -1264,6 +1383,9 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
     );
     if !apt_todo.is_empty() {
         plan.push(format!("install  apt: {}", apt_todo.join(" ")));
+    }
+    if !dnf_todo.is_empty() {
+        plan.push(format!("install  dnf: {}", dnf_todo.join(" ")));
     }
     plan.extend(cargo_todo.iter().map(|s| format!("install  cargo:{}", s)));
     plan.extend(
@@ -1369,6 +1491,9 @@ pub fn cmd_apply(dry_run: bool, yes: bool) -> Result<ExitCode, String> {
     }
     if !apt_todo.is_empty() {
         apt("install", &apt_todo)?;
+    }
+    if !dnf_todo.is_empty() {
+        dnf("install", &dnf_todo)?;
     }
     for o in &install_todo {
         install_origin(&ctx, o)?;

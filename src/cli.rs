@@ -305,7 +305,8 @@ pub enum Commands {
     /// Upgrade installed packages (re-fetches upstream indices / rebuilds from origin), the default
     /// Node.js (`node@24` -> newest 24.x) and global npm tools
     Upgrade {
-        /// A profile package, `node`, `npm:<pkg>`, `apt:<pkg>`, or `apt` (apt update + upgrade);
+        /// A profile package, `node`, `npm:<pkg>`, `apt:<pkg>`, `apt` (apt update + upgrade),
+        /// `dnf:<pkg>`, or `dnf` (dnf upgrade --refresh);
         /// everything graft manages if omitted
         name: Option<String>,
     },
@@ -319,7 +320,7 @@ pub enum Commands {
         #[arg(long)]
         no_open: bool,
     },
-    /// Remove a `graft install` package, or a world entry (`npm:pnpm`, `node`, `apt:htop`,
+    /// Remove a `graft install` package, or a world entry (`npm:pnpm`, `node`, `apt:htop`, `dnf:htop`,
     /// `cargo:foo`, or a tool such as `claude`) and drop it from the world record
     Remove {
         /// Package name (as shown by `graft profile list`) or world spec (as shown by `graft status`)
@@ -327,7 +328,8 @@ pub enum Commands {
         /// Do not ask before running a tool's uninstaller or deleting its files
         #[arg(short, long)]
         yes: bool,
-        /// Also delete a tool's settings and state (`data`), or `apt purge` a Debian package
+        /// Also delete a tool's settings and state (`data`), or `apt purge` a Debian package (a dnf package is
+        /// removed, then its files in your home are offered for the trash)
         #[arg(long)]
         purge: bool,
     },
@@ -337,17 +339,17 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Install and record in the world file: `node@24`, `npm:pnpm`, `apt:htop`, `cargo:<crate>`, or a known tool (`claude`)
+    /// Install and record in the world file: `node@24`, `npm:pnpm`, `apt:htop`, `dnf:htop`, `cargo:<crate>`, or a known tool (`claude`)
     Add {
         /// World specs to install and record
         #[arg(required = true)]
         specs: Vec<String>,
     },
-    /// Record something already installed in the world file (`claude`, `apt:gh`, `cargo:<crate>`), without reinstalling it
+    /// Record something already installed in the world file (`claude`, `apt:gh`, `dnf:gh`, `cargo:<crate>`), without reinstalling it
     Adopt {
         /// World specs to record (a bare name is a tool: its executable and the paths it owns)
         specs: Vec<String>,
-        /// Record every untracked apt package, cargo crate, and known tool that `graft status` shows
+        /// Record every untracked apt/dnf package, cargo crate, and known tool that `graft status` shows
         #[arg(long)]
         all: bool,
         /// Shell command that installs the tool (run by `graft apply` when it is missing)
@@ -603,11 +605,11 @@ pub enum HomeAction {
         #[arg(long)]
         no_size: bool,
     },
-    /// Record who owns a file in `$HOME` (a tool such as `agy`, `apt:<pkg>`, or any label such as `keep`)
+    /// Record who owns a file in `$HOME` (a tool such as `agy`, `apt:<pkg>`, `dnf:<pkg>`, or any label such as `keep`)
     Claim {
         /// The file or directory (e.g. `~/.gemini`)
         path: PathBuf,
-        /// Its owner: a tool name, `apt:<pkg>`, or a free label
+        /// Its owner: a tool name, `apt:<pkg>`, `dnf:<pkg>`, or a free label
         owner: String,
     },
     /// Keep dotfiles in `dotfiles/` next to world.graft (git-friendly) and symlink them back into `$HOME`

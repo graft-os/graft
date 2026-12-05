@@ -119,7 +119,7 @@ impl Asker<'_> {
                 "." => return Named::SkipRest,
                 "q" => return Named::Quit,
                 "?" => println!(
-                    "    a tool (agy), apt:<package>, or any label (keep, mine); \
+                    "    a tool (agy), apt:<package>, dnf:<package>, or any label (keep, mine); \
                      Enter = skip, . = skip the rest, q = stop"
                 ),
                 name => return Named::Owner(name.to_string()),
@@ -144,7 +144,7 @@ fn name_owners(
     }
     println!();
     println!("{}", title);
-    println!("  Type who each belongs to (a tool, apt:<package>, or a label such as keep); Enter skips, ? helps.");
+    println!("  Type who each belongs to (a tool, apt:<package>, dnf:<package>, or a label such as keep); Enter skips, ? helps.");
     let mut claims = Vec::new();
     let mut left = Vec::new();
     let mut rest = false;
@@ -242,6 +242,7 @@ fn phase_record() -> Result<Vec<Proposal>, String> {
     for (kind, item, _) in &report.untracked {
         let (spec, why, default_yes) = match kind.as_str() {
             "apt" => (format!("apt:{}", item), "you installed it with apt", true),
+            "dnf" => (format!("dnf:{}", item), "you installed it with dnf", true),
             "cargo" => (
                 format!("cargo:{}", item),
                 "installed with cargo install",

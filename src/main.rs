@@ -190,6 +190,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             world::cmd_upgrade_apt(name.as_deref().and_then(|n| n.strip_prefix("apt:")))?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Upgrade { name } if name.as_deref() == Some("dnf") => {
+            world::cmd_upgrade_dnf(None)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Upgrade { name } if name.as_deref().is_some_and(|n| n.starts_with("dnf:")) => {
+            world::cmd_upgrade_dnf(name.as_deref().and_then(|n| n.strip_prefix("dnf:")))?;
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Upgrade { name } => {
             let world_only = name
                 .as_deref()

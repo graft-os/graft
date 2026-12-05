@@ -34,10 +34,11 @@ pub fn run(store: &Store, profile: &ProfileManager) -> Vec<Check> {
         Ok(r) => {
             let detail = if wpath.exists() {
                 format!(
-                    "{} ({} npm, {} apt, {} cargo, {} install, {} tools, {} dotfiles)",
+                    "{} ({} npm, {} apt, {} dnf, {} cargo, {} install, {} tools, {} dotfiles)",
                     contract_home(&wpath),
                     r.npm.len(),
                     r.apt.len(),
+                    r.dnf.len(),
                     r.cargo.len(),
                     r.install.len(),
                     r.vendor.len(),

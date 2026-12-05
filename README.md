@@ -21,7 +21,7 @@ Nix proved that purely functional, declarative environments are the right founda
 
 📖 **Language reference:** [docs/language.md](docs/language.md) — syntax, types, records/`self`/`super`, every builtin, and tooling.
 
-📖 **Machine record:** [docs/world.md](docs/world.md) — `graft status` / `add` / `adopt` / `apply`: install with ordinary commands (apt, cargo, Node.js, `npm install -g`, self-updating tools like rustup or Claude Code) and graft writes down what you asked for.
+📖 **Machine record:** [docs/world.md](docs/world.md) — `graft status` / `add` / `adopt` / `apply`: install with ordinary commands (apt, dnf, cargo, Node.js, `npm install -g`, self-updating tools like rustup or Claude Code) and graft writes down what you asked for.
 
 ---
 
@@ -217,10 +217,11 @@ cargo run -- self-install
 # graft install graft.graft
 
 # 9a. Keep track of what you install outside devshells (docs/world.md)
-cargo run -- status                      # tracked / untracked / missing (apt, cargo, npm -g, ~/.local/bin, ...)
+cargo run -- status                      # tracked / untracked / missing (apt, dnf, cargo, npm -g, ~/.local/bin, ...)
 cargo run -- yolo                        # graft proposes everything it would tidy up; you answer y/n
 cargo run -- ui                          # the same in a browser dashboard: upgrade/remove/adopt/install with a click
 cargo run -- upgrade apt                 # apt update + upgrade (`upgrade apt:htop` for one package)
+cargo run -- upgrade dnf                 # dnf upgrade --refresh (`upgrade dnf:htop` for one package)
 cargo run -- adopt --all                 # record what is already installed in ~/.config/graft/world.graft
 cargo run -- add node@24 npm:pnpm        # nodejs.org build + isolated global npm tool, both recorded
 npm install -g typescript                # the graft-managed npm records this as `graft add npm:typescript`

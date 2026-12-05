@@ -11,16 +11,18 @@ it in git, and replay it on a new machine.
 
 ```text
 graft status                 what is tracked, untracked, or missing on this machine
-graft adopt --all            record what is already installed (apt, cargo, known tools)
+graft adopt --all            record what is already installed (apt, dnf, cargo, known tools)
 graft adopt claude           record one tool that is already installed
 graft add node@24            install, then record
 graft add npm:pnpm           a global npm CLI (or just `npm install -g pnpm`)
 graft add apt:htop           sudo apt install htop, then record
+graft add dnf:htop           sudo dnf install htop, then record (Fedora)
 graft add cargo:cargo-nextest
 graft remove npm:pnpm        uninstall, then drop from the record
 graft remove claude --purge  run its uninstaller or trash what it owns (and, with --purge, its settings)
 graft forget apt:htop        drop from the record, leave it installed
 graft apply [--dry-run]      install whatever the record has and the machine lacks
+graft upgrade apt | dnf      upgrade every system package (`apt:htop` / `dnf:htop` for one)
 graft upgrade [node|npm:pnpm] newest Node.js for the recorded spec (node@24 -> 24.x), newer npm tools
 ```
 
@@ -94,6 +96,7 @@ store's profile, and a test or sandbox store never touches your own record.
 | `npm` | graft | Each tool gets its own prefix under `~/.graft/world/npm/<name>` and stays pinned to the Node.js release it was installed with, so changing the default Node.js never breaks it. Its executables are linked into the profile. |
 | `cargo` | `cargo install` | graft runs `cargo install` / `cargo uninstall` and records the crate. |
 | `apt` | apt | graft runs `sudo apt install` / `apt remove` and records the package. |
+| `dnf` | dnf | graft runs `sudo dnf install` / `dnf remove` and records the package (Fedora). The field is left out of the file while it is empty. |
 | `install` | `graft install` | Every `graft install debian#jq` (or `file.graft#target`) records its origin; `graft remove` drops it, and `graft apply` installs what is missing. Origins pointing at a local `.graft` file only replay where that file exists. |
 | `vendor` | the tool's own installer | For tools that install and update themselves (rustup, Claude Code, Codex, ...). graft records how to install them and which paths they own, leaves updates to them, and can remove them cleanly. |
 
@@ -143,6 +146,11 @@ It only reads records that already exist:
   dependencies, not what the Debian installer set up) that are still installed and still marked
   manual. apt rotates these logs (twelve months by default), so older installs can be missing:
   record them with `graft adopt apt:<pkg>`.
+- **dnf**: `dnf history info --json`, keeping packages installed with reason `User` (not their
+  dependencies, not group members) that are still installed. Transactions that built the system
+  (an image build with `--config`/`--installroot`, kiwi, or the installer) are skipped, so
+  the live image's own packages do not show up as yours. Installs made through Discover or GNOME
+  Software (PackageKit) are in the same history and count too.
 - **cargo**: `~/.cargo/.crates2.json`.
 - **npm**: `npm ls -g` of a Node.js that graft does not manage.
 - **executables** in `~/.local/bin`, `~/bin`, `~/.cargo/bin`, `~/go/bin` and `/usr/local/bin`,
@@ -153,6 +161,6 @@ graft's profile generations.
 
 ## Where this stops
 
-graft does not intercept `apt install` or `cargo install`: it reports them as untracked until you
+graft does not intercept `apt install`, `dnf install` or `cargo install`: it reports them as untracked until you
 adopt them. Only npm is wrapped, because a graft-managed Node.js would otherwise put global
 packages somewhere unrecorded.

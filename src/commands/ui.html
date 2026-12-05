@@ -81,7 +81,7 @@ input.filter { width: 220px; padding: 4px 9px; }
   <button id="b-refresh" title="상태 다시 읽기">새로고침</button>
   <span class="spacer"></span>
   <button class="act" data-a="upgrade" data-confirm="graft가 관리하는 패키지(graft install, Node.js, npm 도구)를 전부 업데이트할까요?">graft 전체 업데이트</button>
-  <button class="act" data-a="upgrade" data-t="apt" data-confirm="apt update 후 시스템 패키지를 전부 업그레이드할까요? (관리자 비밀번호를 물어봅니다)">apt 전체 업그레이드</button>
+  <button id="b-sysup" class="act" data-a="upgrade" data-t="apt" data-confirm="apt update 후 시스템 패키지를 전부 업그레이드할까요? (관리자 비밀번호를 물어봅니다)">apt 전체 업그레이드</button>
   <button class="act" data-a="apply" data-confirm="기록(world.graft)에 있는데 빠진 것을 전부 설치할까요?">기록대로 맞추기</button>
   <button class="act" data-a="yolo-preview">정리 제안 보기</button>
   <button class="act danger" data-a="yolo" data-confirm="graft yolo --yes: 정리 제안을 묻지 않고 전부 적용합니다. 지울 것은 graft 휴지통으로 갑니다. 계속할까요?">제안 전부 적용</button>
@@ -92,7 +92,7 @@ input.filter { width: 220px; padding: 4px 9px; }
     <div class="card" data-tab="installed"><div class="n" id="c-tracked">–</div><div class="l">기록된 것</div></div>
     <div class="card" data-tab="untracked"><div class="n" id="c-untracked">–</div><div class="l">기록 안 된 것</div></div>
     <div class="card" data-tab="missing"><div class="n" id="c-missing">–</div><div class="l">기록엔 있는데 없는 것</div></div>
-    <div class="card" data-tab="installed"><div class="n" id="c-updates">–</div><div class="l">apt 업데이트 가능</div></div>
+    <div class="card" data-tab="installed"><div class="n" id="c-updates">–</div><div class="l" id="c-updates-l">apt 업데이트 가능</div></div>
   </div>
   <nav class="tabs">
     <button data-tab="installed" class="on">설치된 것</button>
@@ -118,7 +118,7 @@ input.filter { width: 220px; padding: 4px 9px; }
       <button id="b-search" class="primary">검색</button>
     </div>
     <p class="muted" style="margin-top:0">
-      <b>apt로 설치</b>: 시스템에 설치하고 기록합니다 (관리자 비밀번호 필요) ·
+      <b><span class="pm">apt</span>로 설치</b>: 시스템에 설치하고 기록합니다 (관리자 비밀번호 필요) ·
       <b>graft로 설치</b>: root 없이 <code>~/.graft/profile</code>에 설치하고 기록합니다
     </p>
     <div id="results"></div>
@@ -149,7 +149,16 @@ const el = (tag, attrs = {}, ...kids) => {
 
 let running = false;
 let lastJob = null; // { action, target, title } of the last task, for the terminal/copy buttons
-let status = null, updates = { apt: {} };
+let status = null, updates = { apt: {}, dnf: {} };
+
+// The host's system package manager (`apt` or `dnf`), as /api/updates reports it.
+const hostPm = () => updates.host || (status && status.world.dnf.length && !status.world.apt.length ? "dnf" : "apt");
+const PM = {
+  apt: { label: "apt", registry: "debian", purgeTitle: "설정까지 지움 (apt purge)",
+         upgradeAll: "apt update 후 시스템 패키지를 전부 업그레이드할까요? (관리자 비밀번호를 물어봅니다)" },
+  dnf: { label: "dnf", registry: "fedora", purgeTitle: "삭제 후 홈의 설정 파일도 휴지통으로",
+         upgradeAll: "dnf upgrade --refresh 로 시스템 패키지를 전부 업그레이드할까요? (관리자 비밀번호를 물어봅니다)" },
+};
 
 async function api(path, opts = {}) {
   const r = await fetch(path, { ...opts, headers: { "X-Graft-Token": TOKEN, "Content-Type": "application/json" } });
@@ -249,18 +258,20 @@ function renderInstalled() {
   const s = $("#installed");
   s.replaceChildren();
   const w = status.world, inst = status.installed;
-  const ups = updates.apt || {};
-  const upNames = w.apt.filter((p) => ups[p]);
-
-  s.append(group("apt (시스템 패키지)", w.apt, (p) => row(p,
-      ups[p] ? `${ups[p].old} → ${ups[p].new}` : null,
-      ups[p] ? el("span", { class: "chip up" }, "업데이트") : null,
-      [ups[p] ? btn("업데이트", "upgrade", `apt:${p}`) : null,
-       btn("삭제", "remove", `apt:${p}`, { danger: true, confirm: `apt:${p} 를 삭제할까요? (관리자 비밀번호 필요)` }),
-       btn("완전 삭제", "purge", `apt:${p}`, { danger: true, title: "설정까지 지움 (apt purge)", confirm: `apt:${p} 를 설정 파일까지 지울까요?` })]),
-    { filter: w.apt.length > 8,
-      actions: upNames.length ? [el("button", { class: "small act primary",
-        onclick: () => run("upgrade", "apt", `apt 업그레이드를 실행할까요? (${upNames.length}개 기록된 패키지 포함)`) }, `전부 업그레이드 (${upNames.length})`)] : [] }));
+  for (const pm of ["apt", "dnf"]) {
+    if (pm !== hostPm() && !w[pm].length) continue;
+    const ups = updates[pm] || {};
+    const upNames = w[pm].filter((p) => ups[p]);
+    s.append(group(`${pm} (시스템 패키지)`, w[pm], (p) => row(p,
+        ups[p] ? `${ups[p].old} → ${ups[p].new}` : null,
+        ups[p] ? el("span", { class: "chip up" }, "업데이트") : null,
+        [ups[p] ? btn("업데이트", "upgrade", `${pm}:${p}`) : null,
+         btn("삭제", "remove", `${pm}:${p}`, { danger: true, confirm: `${pm}:${p} 를 삭제할까요? (관리자 비밀번호 필요)` }),
+         btn("완전 삭제", "purge", `${pm}:${p}`, { danger: true, title: PM[pm].purgeTitle, confirm: `${pm}:${p} 를 설정 파일까지 지울까요?` })]),
+      { filter: w[pm].length > 8,
+        actions: upNames.length ? [el("button", { class: "small act primary",
+          onclick: () => run("upgrade", pm, `${pm} 업그레이드를 실행할까요? (${upNames.length}개 기록된 패키지 포함)`) }, `전부 업그레이드 (${upNames.length})`)] : [] }));
+  }
 
   const installs = w.install.map((o) => ({ origin: o, name: (inst.install_names || {})[o] }));
   const extra = inst.graft_profile || [];
@@ -308,20 +319,20 @@ function renderUntracked() {
     el("code", {}, "graft apply"), " 로 그대로 설치할 수 있습니다."));
   s.append(group("기록 안 된 것", items, (it) => {
     const h = hintAction(it.hint);
-    const rm = it.kind === "apt" ? `apt:${it.item}` : it.kind === "cargo" ? `cargo:${it.item}` : null;
+    const rm = ["apt", "dnf", "cargo"].includes(it.kind) ? `${it.kind}:${it.item}` : null;
     return row(it.item, null, el("span", { class: "chip" }, it.kind),
       [h ? btn(h[0] === "add" ? "graft로 옮기기" : "기록", h[0], h[1]) : null,
        rm ? btn("삭제", "remove", rm, { danger: true, confirm: `${rm} 를 삭제할까요?` }) : null]);
   }, { filter: items.length > 8, empty: "전부 기록되어 있습니다.",
        actions: items.length ? [el("button", { class: "small act primary",
-         onclick: () => run("adopt-all", "", "기록 안 된 apt 패키지·cargo 크레이트·도구를 전부 기록할까요? (설치는 그대로 둡니다)") }, "전부 기록")] : [] }));
+         onclick: () => run("adopt-all", "", "기록 안 된 시스템 패키지·cargo 크레이트·도구를 전부 기록할까요? (설치는 그대로 둡니다)") }, "전부 기록")] : [] }));
 }
 
 function renderMissing() {
   const s = $("#missing");
   s.replaceChildren();
   const items = status.missing;
-  const spec = (it) => ({ apt: `apt:${it.item}`, cargo: `cargo:${it.item}`, install: `install:${it.item}`,
+  const spec = (it) => ({ apt: `apt:${it.item}`, dnf: `dnf:${it.item}`, cargo: `cargo:${it.item}`, install: `install:${it.item}`,
     npm: `npm:${it.item}`, node: it.item, tool: it.item }[it.kind] || it.item);
   s.append(group("기록엔 있는데 설치 안 된 것", items, (it) => row(it.item, null,
       el("span", { class: "chip" }, it.kind),
@@ -333,9 +344,16 @@ function renderMissing() {
 
 function renderCards() {
   const w = status.world;
-  const tracked = w.apt.length + w.cargo.length + w.npm.length + w.install.length +
+  const tracked = w.apt.length + w.dnf.length + w.cargo.length + w.npm.length + w.install.length +
     Object.keys(w.vendor || {}).length + (w.node ? 1 : 0);
-  const nUp = w.apt.filter((p) => (updates.apt || {})[p]).length;
+  const pm = hostPm();
+  const nUp = w[pm].filter((p) => (updates[pm] || {})[p]).length;
+  $("#c-updates-l").textContent = `${PM[pm].label} 업데이트 가능`;
+  const up = $("#b-sysup");
+  up.dataset.t = pm;
+  up.dataset.confirm = PM[pm].upgradeAll;
+  up.textContent = `${PM[pm].label} 전체 업그레이드`;
+  for (const e of document.querySelectorAll(".pm")) e.textContent = PM[pm].label;
   const set = (id, n, cls) => { const e = $(id); e.textContent = n; e.parentElement.className = "card " + cls; };
   set("#c-tracked", tracked, "");
   set("#c-untracked", status.untracked.length, status.untracked.length ? "warn" : "ok");
@@ -359,8 +377,10 @@ function normalize(st) {
 
 async function refresh() {
   try {
-    const [st, up] = await Promise.all([api("/api/status"), api("/api/updates").catch(() => ({ apt: {} }))]);
+    const [st, up] = await Promise.all([api("/api/status"), api("/api/updates").catch(() => ({ apt: {}, dnf: {} }))]);
+    const first = !status;
     status = normalize(st); updates = up;
+    if (first) $("#reg").value = PM[hostPm()].registry;
     showErr("");
     renderCards(); renderInstalled(); renderUntracked(); renderMissing();
     setRunning(running);
@@ -379,12 +399,13 @@ async function search() {
   let res;
   try { res = await api(`/api/search?q=${encodeURIComponent(q)}&r=${encodeURIComponent(reg)}`); }
   catch (e) { out.replaceChildren(el("div", { class: "empty" }, e.message)); return; }
-  const isDebian = reg === "debian";
-  const have = new Set(status ? status.world.apt : []);
+  const pm = hostPm();
+  const native = reg === PM[pm].registry;
+  const have = new Set(status ? status.world[pm] : []);
   out.replaceChildren(group(`${res.domain} 에서 "${q}"`, res.results, (m) => row(m.name,
       m.description, el("span", { class: "chip" }, m.version),
-      [isDebian ? (have.has(m.name) ? el("span", { class: "chip" }, "apt로 설치됨")
-         : btn("apt로 설치", "add", `apt:${m.name}`, { confirm: `apt로 ${m.name} 를 설치하고 기록할까요? (관리자 비밀번호 필요)` })) : null,
+      [native ? (have.has(m.name) ? el("span", { class: "chip" }, `${pm}로 설치됨`)
+         : btn(`${pm}로 설치`, "add", `${pm}:${m.name}`, { confirm: `${pm}로 ${m.name} 를 설치하고 기록할까요? (관리자 비밀번호 필요)` })) : null,
        btn("graft로 설치", "install", `${reg}#${m.name}`, { title: "root 없이 ~/.graft/profile 에 설치" })]),
     { empty: "결과 없음" }));
   if (res.total_matches > res.results.length)

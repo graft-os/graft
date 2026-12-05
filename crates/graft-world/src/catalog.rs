@@ -1,15 +1,15 @@
 //! Built-in knowledge of who creates which dotfiles: desktop environments, shells, and common
 //! programs. Matched against an entry's file name (`kwinrc`, `.bashrc`, `mesa_shader_cache`).
 //!
-//! A group whose `apt` list is non-empty belongs to those Debian packages: when none of them is
-//! installed any more, its files are reported as orphans. An empty list means "part of every
+//! A group whose `pkgs` list is non-empty belongs to those system packages (Debian or Fedora
+//! names): when none of them is installed any more, its files are reported as orphans. An empty list means "part of every
 //! desktop session" and is never an orphan.
 
 use super::dotfiles::Kind;
 
 pub struct Group {
     pub label: &'static str,
-    pub apt: &'static [&'static str],
+    pub pkgs: &'static [&'static str],
     /// Overrides the kind derived from the entry's location (e.g. shader caches in `~/.cache`
     /// are caches, but so are the ones some drivers put in `~/.local/share`).
     pub kind: Option<Kind>,
@@ -19,7 +19,7 @@ pub struct Group {
 pub const GROUPS: &[Group] = &[
     Group {
         label: "KDE Plasma",
-        apt: &["plasma-workspace", "plasma-desktop"],
+        pkgs: &["plasma-workspace", "plasma-desktop"],
         kind: None,
         patterns: &[
             "k*rc",
@@ -78,7 +78,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         label: "GNOME",
-        apt: &["gnome-shell"],
+        pkgs: &["gnome-shell"],
         kind: None,
         patterns: &[
             "gnome-*",
@@ -91,7 +91,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         label: "desktop session",
-        apt: &[],
+        pkgs: &[],
         kind: None,
         patterns: &[
             "gtk-*",
@@ -136,7 +136,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         label: "graphics shader caches",
-        apt: &[],
+        pkgs: &[],
         kind: Some(Kind::Cache),
         patterns: &[
             "mesa_shader_cache*",
@@ -149,13 +149,13 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         label: "audio (PipeWire/PulseAudio)",
-        apt: &["pipewire", "pulseaudio", "wireplumber"],
+        pkgs: &["pipewire", "pulseaudio", "wireplumber"],
         kind: None,
         patterns: &["pulse", "wireplumber", "pipewire", ".pulse*", ".esd_auth"],
     },
     Group {
         label: "bash",
-        apt: &[],
+        pkgs: &[],
         kind: None,
         patterns: &[
             ".bashrc",
@@ -172,43 +172,51 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         label: "less",
-        apt: &["less"],
+        pkgs: &["less"],
         kind: Some(Kind::State),
         patterns: &[".lesshst", "lesshst"],
     },
     Group {
         label: "wget",
-        apt: &["wget"],
+        pkgs: &["wget"],
         kind: Some(Kind::State),
         patterns: &[".wget-hsts"],
     },
     Group {
         label: "vim",
-        apt: &["vim", "vim-tiny", "vim-gtk3", "vim-nox", "neovim"],
+        pkgs: &[
+            "vim",
+            "vim-tiny",
+            "vim-gtk3",
+            "vim-nox",
+            "neovim",
+            "vim-enhanced",
+            "vim-minimal",
+        ],
         kind: None,
         patterns: &[".viminfo", ".vimrc", ".vim", "vim", "nvim"],
     },
     Group {
         label: "OpenSSH",
-        apt: &["openssh-client"],
+        pkgs: &["openssh-client", "openssh-clients"],
         kind: None,
         patterns: &[".ssh"],
     },
     Group {
         label: "git",
-        apt: &["git"],
+        pkgs: &["git"],
         kind: None,
         patterns: &[".gitconfig", ".git-credentials", "git"],
     },
     Group {
         label: "GnuPG",
-        apt: &["gnupg", "gpg", "gpgv"],
+        pkgs: &["gnupg", "gpg", "gpgv", "gnupg2"],
         kind: None,
         patterns: &[".gnupg"],
     },
     Group {
         label: "NSS certificate store",
-        apt: &["libnss3"],
+        pkgs: &["libnss3", "nss"],
         kind: None,
         patterns: &[".pki"],
     },
@@ -217,7 +225,7 @@ pub const GROUPS: &[Group] = &[
         // plasma-browser-integration writes native-messaging hosts into `~/.var/app/<browser>`
         // and xdg-desktop-portal keeps its permission store in `~/.local/share/flatpak/db`,
         // both without Flatpak installed.
-        apt: &[
+        pkgs: &[
             "flatpak",
             "plasma-browser-integration",
             "xdg-desktop-portal",
@@ -227,43 +235,43 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         label: "Firefox",
-        apt: &["firefox-esr", "firefox"],
+        pkgs: &["firefox-esr", "firefox"],
         kind: None,
         patterns: &["mozilla", ".mozilla"],
     },
     Group {
         label: "Chromium",
-        apt: &["chromium"],
+        pkgs: &["chromium"],
         kind: None,
         patterns: &["chromium"],
     },
     Group {
         label: "fcitx5",
-        apt: &["fcitx5"],
+        pkgs: &["fcitx5"],
         kind: None,
         patterns: &["fcitx5", "fcitx"],
     },
     Group {
         label: "IBus",
-        apt: &["ibus", "libibus-1.0-5"],
+        pkgs: &["ibus", "libibus-1.0-5", "ibus-libs"],
         kind: None,
         patterns: &["ibus"],
     },
     Group {
         label: "fwupd",
-        apt: &["fwupd"],
+        pkgs: &["fwupd"],
         kind: None,
         patterns: &["fwupd"],
     },
     Group {
         label: "Bluetooth (BlueZ)",
-        apt: &["bluez", "bluez-obexd"],
+        pkgs: &["bluez", "bluez-obexd"],
         kind: None,
         patterns: &["obexd"],
     },
     Group {
         label: "npm",
-        apt: &[],
+        pkgs: &[],
         kind: None,
         patterns: &[
             ".npm",
@@ -276,7 +284,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         label: "Python",
-        apt: &["python3"],
+        pkgs: &["python3"],
         kind: None,
         patterns: &[
             ".python_history",
@@ -289,25 +297,25 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         label: "Go",
-        apt: &["golang-go"],
+        pkgs: &["golang-go", "golang"],
         kind: None,
         patterns: &["go-build", "go"],
     },
     Group {
         label: "Docker",
-        apt: &["docker-ce", "docker-ce-cli", "docker.io"],
+        pkgs: &["docker-ce", "docker-ce-cli", "docker.io", "moby-engine"],
         kind: None,
         patterns: &[".docker"],
     },
     Group {
         label: "VS Code",
-        apt: &["code"],
+        pkgs: &["code"],
         kind: None,
         patterns: &["Code", ".vscode"],
     },
     Group {
         label: "graft",
-        apt: &[],
+        pkgs: &[],
         kind: None,
         patterns: &[".graft", "graft"],
     },

@@ -190,7 +190,7 @@ fn world_lock() -> Result<StoreLock, String> {
 pub fn cmd_home_claim(path: &Path, owner: &str) -> Result<ExitCode, String> {
     let owner = owner.trim();
     if owner.is_empty() {
-        return Err("owner must not be empty (a tool such as `agy`, `apt:<pkg>`, or a label such as `keep`)".into());
+        return Err("owner must not be empty (a tool such as `agy`, `apt:<pkg>`, `dnf:<pkg>`, or a label such as `keep`)".into());
     }
     let abs = absolutize(path);
     if !abs.starts_with(home_dir()) || abs == home_dir() {
@@ -207,6 +207,8 @@ pub fn cmd_home_claim(path: &Path, owner: &str) -> Result<ExitCode, String> {
         "tool: an orphan once it is uninstalled; `graft remove <tool> --purge` takes it too"
     } else if owner.starts_with("apt:") {
         "Debian package: an orphan once it is uninstalled"
+    } else if owner.starts_with("dnf:") {
+        "Fedora package: an orphan once it is uninstalled"
     } else {
         "label: never reported as an orphan"
     };

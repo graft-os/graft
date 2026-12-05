@@ -1,5 +1,5 @@
 //! Read-only inventory of what is installed on the host, gathered from the records each tool
-//! already keeps (apt's history log, cargo's `.crates2.json`, rustup's toolchains, npm's global
+//! already keeps (apt's history log, dnf's transaction history, cargo's `.crates2.json`, rustup's toolchains, npm's global
 //! tree) plus the executables in the usual per-user bin directories. `graft status` compares it
 //! with the world record to show what is tracked, untracked, or missing.
 
@@ -19,6 +19,11 @@ pub struct Inventory {
     /// Every installed Debian package name (to tell which recorded ones are missing).
     #[serde(skip)]
     pub apt_installed: BTreeSet<String>,
+    /// Packages the user asked dnf for (from dnf's transaction history) that are still installed.
+    pub dnf_requested: Vec<String>,
+    /// Every installed RPM package name.
+    #[serde(skip)]
+    pub rpm_installed: BTreeSet<String>,
     /// `cargo install` crates: name -> (version, bins).
     pub cargo: BTreeMap<String, CargoCrate>,
     pub rustup_toolchains: Vec<String>,
@@ -84,9 +89,20 @@ impl Inventory {
             .into_iter()
             .filter(|p| apt_installed.contains(p) && manual.contains(p))
             .collect();
+        let rpm_installed = rpm_installed();
+        let dnf_requested = if rpm_installed.is_empty() {
+            Vec::new()
+        } else {
+            dnf_history_requested()
+                .into_iter()
+                .filter(|p| rpm_installed.contains(p))
+                .collect()
+        };
         Inventory {
             apt_requested,
             apt_installed,
+            dnf_requested,
+            rpm_installed,
             cargo: cargo_installs(&cargo_home()),
             rustup_toolchains: rustup_toolchains(),
             host_npm_global: host_npm_global(),
@@ -253,6 +269,123 @@ fn parse_pkg_list(list: &str) -> Vec<(String, bool)> {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------- dnf / rpm
+
+/// Every installed RPM package name (empty where there is no `rpm`).
+pub fn rpm_installed() -> BTreeSet<String> {
+    rpm_versions().into_keys().collect()
+}
+
+/// Installed RPM packages: name -> `[epoch:]version-release`, as dnf prints versions (empty
+/// where there is no `rpm`).
+pub fn rpm_versions() -> BTreeMap<String, String> {
+    if !Path::new("/var/lib/rpm").exists() && !Path::new("/usr/lib/sysimage/rpm").exists() {
+        return BTreeMap::new();
+    }
+    let Ok(out) = Command::new("rpm")
+        .args([
+            "-qa",
+            "--qf",
+            "%{NAME}\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\n",
+        ])
+        .output()
+    else {
+        return BTreeMap::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let (name, ver) = l.split_once('\t')?;
+            // `gpg-pubkey` entries are imported signing keys, not packages.
+            (name != "gpg-pubkey").then(|| (name.to_string(), ver.to_string()))
+        })
+        .collect()
+}
+
+/// Packages explicitly requested through dnf, minus those removed or demoted later.
+fn dnf_history_requested() -> BTreeSet<String> {
+    let Ok(out) = Command::new("dnf")
+        .args(["history", "info", "--json", "1..last"])
+        .env("LC_ALL", "C")
+        .output()
+    else {
+        return BTreeSet::new();
+    };
+    parse_dnf_history(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `fcitx5-0:5.1.23-1.fc45.x86_64` -> `fcitx5`.
+pub fn nevra_name(nevra: &str) -> &str {
+    let mut it = nevra.rsplitn(3, '-');
+    match (it.next(), it.next(), it.next()) {
+        (Some(_), Some(_), Some(name)) if !name.is_empty() => name,
+        _ => nevra,
+    }
+}
+
+/// Whether a dnf transaction built the system rather than being asked for by its user: an
+/// image build (`dnf5 --config /kiwi_dnf5.config ...`, `--installroot`) or the installer.
+fn dnf_from_installer(description: &str, first: bool, altered: usize) -> bool {
+    const MARKERS: &[&str] = &[
+        "--installroot",
+        "--config",
+        "kiwi",
+        "anaconda",
+        "/builddir/",
+    ];
+    MARKERS.iter().any(|m| description.contains(m))
+        // Anaconda leaves the base install as the first transaction, with no command line.
+        || (first && description.trim().is_empty() && altered > 200)
+}
+
+/// Replays dnf5's `history info --json` output (oldest transaction first): packages installed
+/// with reason `User` are requests; a removal, or a reason change away from `User`, drops one.
+/// Transactions that built the system image or ran in the installer are skipped.
+pub fn parse_dnf_history(json: &str) -> BTreeSet<String> {
+    let mut requested = BTreeSet::new();
+    let Ok(serde_json::Value::Array(mut txs)) = serde_json::from_str::<serde_json::Value>(json)
+    else {
+        return requested;
+    };
+    let id = |t: &serde_json::Value| t.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+    txs.sort_by_key(id);
+    let first_id = txs.first().map(id);
+    for tx in &txs {
+        let status = tx.get("status").and_then(|v| v.as_str()).unwrap_or("Ok");
+        if status != "Ok" {
+            continue;
+        }
+        let pkgs = tx
+            .get("packages")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let description = tx.get("description").and_then(|v| v.as_str()).unwrap_or("");
+        let installer = dnf_from_installer(description, Some(id(tx)) == first_id, pkgs.len());
+        for p in pkgs {
+            let field = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or("");
+            let name = nevra_name(field("nevra")).to_string();
+            let user = field("reason") == "User";
+            match field("action") {
+                "Install" if user && !installer => {
+                    requested.insert(name);
+                }
+                "Reason Change" if user && !installer => {
+                    requested.insert(name);
+                }
+                "Reason Change" if !user => {
+                    requested.remove(&name);
+                }
+                "Remove" | "Removed" | "Obsoleted" => {
+                    requested.remove(&name);
+                }
+                _ => {}
+            }
+        }
+    }
+    requested
 }
 
 // ---------------------------------------------------------------- cargo / rustup
@@ -563,6 +696,41 @@ End-Date: 2026-12-03  09:00:01
 ";
         let got: Vec<String> = parse_apt_history(log).into_iter().collect();
         assert_eq!(got, vec!["fcitx5", "fcitx5-hangul", "gh"]);
+    }
+
+    #[test]
+    fn dnf_history_keeps_user_requests_and_drops_image_builds_and_removals() {
+        let json = r#"[
+  {"id":6,"status":"Ok","description":"dnf remove htop","packages":[
+    {"nevra":"htop-0:3.4.1-1.fc45.x86_64","action":"Remove","reason":"User"}]},
+  {"id":5,"status":"Ok","description":"dnf install fcitx5 fcitx5-hangul htop","packages":[
+    {"nevra":"fcitx5-0:5.1.23-1.fc45.x86_64","action":"Install","reason":"User"},
+    {"nevra":"fcitx5-hangul-0:5.1.11-1.fc45.x86_64","action":"Install","reason":"User"},
+    {"nevra":"htop-0:3.4.1-1.fc45.x86_64","action":"Install","reason":"User"},
+    {"nevra":"fcitx5-data-0:5.1.23-1.fc45.noarch","action":"Install","reason":"Dependency"}]},
+  {"id":4,"status":"Ok","description":"","packages":[
+    {"nevra":"gcc-0:16.2.1-3.fc45.x86_64","action":"Install","reason":"User"},
+    {"nevra":"glibc-0:2.44-2.fc45.x86_64","action":"Upgrade","reason":"Group"}]},
+  {"id":3,"status":"Error","description":"dnf install broken","packages":[
+    {"nevra":"broken-0:1-1.fc45.x86_64","action":"Install","reason":"User"}]},
+  {"id":2,"status":"Ok","description":"dnf5 --config /kiwi_dnf5.config -y install kernel @kde-desktop-environment","packages":[
+    {"nevra":"kernel-0:7.2.11-300.fc45.x86_64","action":"Install","reason":"User"}]},
+  {"id":1,"status":"Ok","description":"dnf5 --installroot /mnt/sysimage install @core","packages":[
+    {"nevra":"bash-0:5.3-1.fc45.x86_64","action":"Install","reason":"User"}]}
+]"#;
+        let got: Vec<String> = parse_dnf_history(json).into_iter().collect();
+        assert_eq!(got, vec!["fcitx5", "fcitx5-hangul", "gcc"]);
+        assert!(parse_dnf_history("not json").is_empty());
+    }
+
+    #[test]
+    fn nevra_names() {
+        assert_eq!(
+            nevra_name("fcitx5-hangul-0:5.1.11-1.fc45.x86_64"),
+            "fcitx5-hangul"
+        );
+        assert_eq!(nevra_name("make-1:4.4.1-13.fc45.x86_64"), "make");
+        assert_eq!(nevra_name("plain"), "plain");
     }
 
     #[test]

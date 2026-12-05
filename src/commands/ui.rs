@@ -298,7 +298,7 @@ fn route(server: &Server, req: &Request) -> Response {
     }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/status") => graft_json(server, &["status", "--json"]),
-        ("GET", "/api/updates") => Response::json(200, &apt_upgradable()),
+        ("GET", "/api/updates") => Response::json(200, &upgradable()),
         ("GET", "/api/search") => {
             let q = req.query.get("q").map(String::as_str).unwrap_or("");
             let reg = req.query.get("r").map(String::as_str).unwrap_or("debian");
@@ -367,16 +367,42 @@ fn graft_json(server: &Server, args: &[&str]) -> Response {
     }
 }
 
-/// Packages apt could upgrade, from apt's cached lists (`apt list --upgradable`, no root).
-fn apt_upgradable() -> serde_json::Value {
+/// The host's system package manager: `apt` on Debian and Ubuntu, `dnf` on Fedora.
+fn host_package_manager() -> Option<&'static str> {
+    ["apt", "dnf"]
+        .into_iter()
+        .find(|pm| graft_core::runtime::find_host_binary(pm).is_absolute())
+}
+
+/// Packages the host's package manager could upgrade, from its cached metadata (no root):
+/// `{ "available", "host": "apt" | "dnf" | null, "apt": {name: {old, new}}, "dnf": {...} }`.
+fn upgradable() -> serde_json::Value {
+    let host = host_package_manager();
+    let map = match host {
+        Some("apt") => apt_upgradable(),
+        Some("dnf") => dnf_upgradable(),
+        _ => None,
+    };
+    let mut out = serde_json::json!({
+        "available": map.is_some(),
+        "host": host,
+        "apt": {},
+        "dnf": {},
+    });
+    if let (Some(pm), Some(map)) = (host, map) {
+        out[pm] = serde_json::Value::Object(map);
+    }
+    out
+}
+
+/// apt's view, from its cached lists (`apt list --upgradable`).
+fn apt_upgradable() -> Option<serde_json::Map<String, serde_json::Value>> {
     let out = Command::new("apt")
         .args(["list", "--upgradable"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output();
-    let Ok(out) = out else {
-        return serde_json::json!({ "available": false, "apt": {} });
-    };
+        .output()
+        .ok()?;
     // `htop/stable 3.4.1-5 amd64 [upgradable from: 3.4.1-4]`
     let mut map = serde_json::Map::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -395,7 +421,58 @@ fn apt_upgradable() -> serde_json::Value {
             serde_json::json!({ "new": new, "old": old }),
         );
     }
-    serde_json::json!({ "available": true, "apt": map })
+    Some(map)
+}
+
+/// dnf's view, from its metadata cache only (`dnf -C check-upgrade`: no network, no root),
+/// with the installed versions from rpm.
+fn dnf_upgradable() -> Option<serde_json::Map<String, serde_json::Value>> {
+    let out = Command::new("dnf")
+        .args(["-C", "-q", "check-upgrade"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    // Exit 100 means upgrades are available, 0 none; anything else is a failure.
+    if !matches!(out.status.code(), Some(0) | Some(100)) {
+        return None;
+    }
+    let installed = graft_world::inventory::rpm_versions();
+    Some(parse_dnf_check_upgrade(
+        &String::from_utf8_lossy(&out.stdout),
+        &installed,
+    ))
+}
+
+/// `htop.x86_64   3.4.1-2.fc45   updates` lines -> `{ "htop": { "new": "3.4.1-2.fc45", "old": ... } }`.
+/// Headings (`Upgrades`) and the `Obsoleting packages` section are skipped.
+fn parse_dnf_check_upgrade(
+    text: &str,
+    installed: &std::collections::BTreeMap<String, String>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    for line in text.lines() {
+        if line.starts_with("Obsoleting") {
+            break;
+        }
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let [na, new, _repo] = f[..] else {
+            continue;
+        };
+        let Some((name, _arch)) = na.rsplit_once('.') else {
+            continue;
+        };
+        if map.contains_key(name) {
+            continue;
+        }
+        let old = installed.get(name).cloned().unwrap_or_default();
+        map.insert(
+            name.to_string(),
+            serde_json::json!({ "new": new, "old": old }),
+        );
+    }
+    map
 }
 
 /// The graft command line for a dashboard button. Only these actions exist.
@@ -619,6 +696,7 @@ mod tests {
     #[test]
     fn shell_quoting() {
         assert_eq!(sh_quote("apt:htop"), "'apt:htop'");
+        assert_eq!(sh_quote("dnf:htop"), "'dnf:htop'");
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
     }
 
@@ -641,5 +719,27 @@ mod tests {
         assert!(job_args("remove", "").is_err());
         assert!(job_args("rm-rf", "x").is_err());
         assert_eq!(job_args("upgrade", "").unwrap(), vec!["upgrade"]);
+    }
+
+    #[test]
+    fn dnf_check_upgrade_parsing() {
+        let text = "\
+Upgrades
+htop.x86_64                 3.4.1-2.fc45        updates
+ImageMagick.x86_64          1:7.1.2.36-1.fc45   updates
+glibc.i686                  2.44-3.fc45         updates
+glibc.x86_64                2.44-3.fc45         updates
+Obsoleting packages
+foo.x86_64                  2-1.fc45            updates
+";
+        let installed = [("htop".to_string(), "3.4.1-1.fc45".to_string())]
+            .into_iter()
+            .collect();
+        let m = parse_dnf_check_upgrade(text, &installed);
+        assert_eq!(m.len(), 3);
+        assert_eq!(m["htop"]["new"], "3.4.1-2.fc45");
+        assert_eq!(m["htop"]["old"], "3.4.1-1.fc45");
+        assert_eq!(m["ImageMagick"]["new"], "1:7.1.2.36-1.fc45");
+        assert!(m.contains_key("glibc") && !m.contains_key("foo"));
     }
 }

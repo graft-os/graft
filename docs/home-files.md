@@ -39,7 +39,7 @@ Anything still unknown is yours to name: `graft yolo` asks for each one, and
 entry made an hour after an install is as likely a desktop program's as that tool's.
 
 An entry whose owner is no longer installed (a tool whose files are gone, a catalog program none of
-whose Debian packages is installed, a claim naming an uninstalled tool or `apt:<pkg>`) is an
+whose Debian or Fedora packages is installed, a claim naming an uninstalled tool, `apt:<pkg>` or `dnf:<pkg>`) is an
 **orphan**. graft errs on the side of not calling things orphans: an entry is only one when its
 owner is known.
 
@@ -51,6 +51,7 @@ them on demand.
 ```bash
 graft home claim ~/.gemini agy        # a tool: an orphan once agy is gone, and removed by `graft remove agy --purge`
 graft home claim ~/.config/foo apt:foo # a Debian package: an orphan once it is uninstalled
+graft home claim ~/.config/foo dnf:foo # the same for a Fedora package
 graft home claim ~/.xinputrc keep     # any other label: never an orphan
 graft home unclaim ~/.xinputrc
 ```
@@ -92,6 +93,7 @@ restore stays in the trash instead of overwriting it.
 - `graft remove claude --purge` also takes its settings (`data`) and every file claimed for it.
 - `graft remove apt:foo --purge` runs `apt purge`, then offers to move the home entries that only
   `foo` explained (`~/.config/foo`, or a catalog group none of whose packages is left).
+- `graft remove dnf:foo --purge` runs `dnf remove` (dnf has no purge), then offers the same.
 
 ## Keeping the settings you care about
 

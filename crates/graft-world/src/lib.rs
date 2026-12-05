@@ -37,6 +37,9 @@ pub struct WorldRecord {
     /// Debian packages installed with apt.
     #[serde(default)]
     pub apt: Vec<String>,
+    /// Fedora (RPM) packages installed with dnf.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dnf: Vec<String>,
     /// Packages and builds installed with `graft install`, by origin (`debian:trixie:x86_64#jq`,
     /// `/path/app.graft#default`), so `graft apply` can install them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -46,7 +49,7 @@ pub struct WorldRecord {
     #[serde(default)]
     pub vendor: BTreeMap<String, VendorEntry>,
     /// Owners of files in `$HOME` that graft cannot work out by itself (`graft home claim`):
-    /// path (`~/` allowed) -> owner label. A label naming a tool (`claude`) or `apt:<pkg>` makes
+    /// path (`~/` allowed) -> owner label. A label naming a tool (`claude`), `apt:<pkg>` or `dnf:<pkg>` makes
     /// the file an orphan once that is uninstalled; any other label (`keep`, `me`) never does.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, String>,
@@ -79,13 +82,15 @@ pub enum Spec {
     Npm(String),
     Cargo(String),
     Apt(String),
+    Dnf(String),
     /// A `graft install` origin.
     Install(String),
     Vendor(String),
 }
 
 impl Spec {
-    /// Parses `node[@ver]`, `npm:<pkg>`, `cargo:<crate>`, `apt:<pkg>`, or a bare vendor name.
+    /// Parses `node[@ver]`, `npm:<pkg>`, `cargo:<crate>`, `apt:<pkg>`, `dnf:<pkg>`, or a bare
+    /// vendor name.
     pub fn parse(raw: &str) -> Result<Spec, String> {
         let raw = raw.trim();
         if raw.is_empty() {
@@ -111,9 +116,10 @@ impl Spec {
                 "npm" => Ok(Spec::Npm(rest.into())),
                 "cargo" => Ok(Spec::Cargo(rest.into())),
                 "apt" | "debian" => Ok(Spec::Apt(rest.into())),
+                "dnf" | "fedora" | "rpm" => Ok(Spec::Dnf(rest.into())),
                 "install" => Ok(Spec::Install(rest.into())),
                 other => Err(format!(
-                    "unknown kind `{}:` in '{}' (expected npm:, cargo:, apt:, node@<ver>, or a tool name)",
+                    "unknown kind `{}:` in '{}' (expected npm:, cargo:, apt:, dnf:, node@<ver>, or a tool name)",
                     other, raw
                 )),
             };
@@ -133,6 +139,7 @@ impl Spec {
             Spec::Npm(p) => format!("npm:{}", p),
             Spec::Cargo(c) => format!("cargo:{}", c),
             Spec::Apt(p) => format!("apt:{}", p),
+            Spec::Dnf(p) => format!("dnf:{}", p),
             Spec::Install(o) => format!("install:{}", o),
             Spec::Vendor(n) => n.clone(),
         }
@@ -162,6 +169,7 @@ impl WorldRecord {
             Spec::Npm(s) => upsert(&mut self.npm, s, npm_name),
             Spec::Cargo(s) => upsert(&mut self.cargo, s, cargo_name),
             Spec::Apt(s) => upsert(&mut self.apt, s, |x| x),
+            Spec::Dnf(s) => upsert(&mut self.dnf, s, |x| x),
             Spec::Install(o) => upsert(&mut self.install, o, |x| x),
             Spec::Vendor(n) => {
                 self.vendor.entry(n.clone()).or_default();
@@ -177,6 +185,7 @@ impl WorldRecord {
             Spec::Npm(s) => remove_by(&mut self.npm, npm_name(s), npm_name),
             Spec::Cargo(s) => remove_by(&mut self.cargo, cargo_name(s), cargo_name),
             Spec::Apt(s) => remove_by(&mut self.apt, s, |x| x),
+            Spec::Dnf(s) => remove_by(&mut self.dnf, s, |x| x),
             Spec::Install(o) => remove_by(&mut self.install, o, |x| x),
             Spec::Vendor(n) => self.vendor.remove(n).is_some(),
         }
@@ -188,6 +197,7 @@ impl WorldRecord {
             Spec::Npm(s) => self.npm.iter().any(|e| npm_name(e) == npm_name(s)),
             Spec::Cargo(s) => self.cargo.iter().any(|e| cargo_name(e) == cargo_name(s)),
             Spec::Apt(s) => self.apt.iter().any(|e| e == s),
+            Spec::Dnf(s) => self.dnf.iter().any(|e| e == s),
             Spec::Install(o) => self.install.contains(o),
             Spec::Vendor(n) => self.vendor.contains_key(n),
         }
@@ -212,6 +222,9 @@ impl WorldRecord {
         render_list(&mut out, "npm", &self.npm, 1);
         render_list(&mut out, "cargo", &self.cargo, 1);
         render_list(&mut out, "apt", &self.apt, 1);
+        if !self.dnf.is_empty() {
+            render_list(&mut out, "dnf", &self.dnf, 1);
+        }
         if !self.install.is_empty() {
             render_list(&mut out, "install", &self.install, 1);
         }
@@ -259,7 +272,7 @@ impl WorldRecord {
             .map_err(|d| d.render(&file.display().to_string(), src))?;
         serde_json::from_value(json).map_err(|e| {
             format!(
-                "{}: `world` must be a record of node/npm/cargo/apt/vendor fields: {}",
+                "{}: `world` must be a record of node/npm/cargo/apt/dnf/vendor fields: {}",
                 file.display(),
                 e
             )
@@ -392,6 +405,8 @@ mod tests {
             Spec::Npm("@biomejs/biome@1.9".into())
         );
         assert_eq!(Spec::parse("apt:htop").unwrap(), Spec::Apt("htop".into()));
+        assert_eq!(Spec::parse("dnf:htop").unwrap(), Spec::Dnf("htop".into()));
+        assert_eq!(Spec::parse("fedora:gh").unwrap(), Spec::Dnf("gh".into()));
         assert_eq!(
             Spec::parse("install:debian:trixie:x86_64#jq").unwrap(),
             Spec::Install("debian:trixie:x86_64#jq".into())
@@ -435,12 +450,14 @@ mod tests {
             npm: vec!["@biomejs/biome".into(), "pnpm@9".into()],
             cargo: vec![],
             apt: vec!["gh".into(), "curl".into()],
+            dnf: vec!["fcitx5".into(), "fcitx5-hangul".into()],
             install: vec!["debian:trixie:x86_64#jq".into()],
             vendor: BTreeMap::new(),
             dotfiles: vec!["~/.config/nvim".into(), "~/.gitconfig".into()],
             files: [
                 ("~/.xinputrc".to_string(), "keep".to_string()),
                 ("~/.config/some dir".to_string(), "apt:foo".to_string()),
+                ("~/.config/bar".to_string(), "dnf:bar".to_string()),
             ]
             .into_iter()
             .collect(),

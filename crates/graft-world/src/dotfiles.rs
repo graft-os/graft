@@ -5,13 +5,13 @@
 //! 2. files written by `graft home switch`,
 //! 3. tools in the world record and known tools (their `owns` and `data` paths),
 //! 4. the built-in catalog (desktop environments, shells, common programs),
-//! 5. an installed Debian package or command of the same name (`~/.config/gh` -> `gh`).
+//! 5. an installed Debian or Fedora package, or command, of the same name (`~/.config/gh` -> `gh`).
 //!
 //! Anything else is *unknown*: its owner is named by the user (`graft yolo` asks,
 //! `graft home claim` records it). Guessing from creation times named the wrong program too
 //! often. An entry whose owner is no longer installed is an *orphan*.
 
-use super::inventory::dpkg_installed;
+use super::inventory::{dpkg_installed, rpm_installed};
 use super::{catalog, contract_home, expand_home, home_dir, presets, WorldRecord};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,6 +59,8 @@ pub enum Owner {
     Group(String),
     /// A Debian package of the same name.
     Apt(String),
+    /// A Fedora (RPM) package of the same name.
+    Dnf(String),
     /// A command of the same name on the system.
     Command(String),
     Unknown,
@@ -73,6 +75,7 @@ impl Owner {
             Owner::Tool(t) => format!("{} (tool)", t),
             Owner::Group(g) => g.clone(),
             Owner::Apt(p) => format!("{} (apt)", p),
+            Owner::Dnf(p) => format!("{} (dnf)", p),
             Owner::Command(c) => format!("{} (command)", c),
             Owner::Unknown => "unknown".into(),
         }
@@ -187,6 +190,7 @@ pub struct Context {
     pub world: WorldRecord,
     pub home_managed: BTreeSet<PathBuf>,
     pub apt_installed: BTreeSet<String>,
+    pub rpm_installed: BTreeSet<String>,
     /// Tool name -> (paths it owns or uses, installed?)
     pub tools: BTreeMap<String, (Vec<PathBuf>, bool)>,
 }
@@ -194,6 +198,7 @@ pub struct Context {
 impl Context {
     pub fn collect(world: WorldRecord, home_managed: BTreeSet<PathBuf>) -> Context {
         let apt_installed = dpkg_installed();
+        let rpm_installed = rpm_installed();
         let mut tools: BTreeMap<String, (Vec<PathBuf>, bool)> = BTreeMap::new();
         let mut add_tool = |name: &str, owns: &[String], data: &[String]| {
             let owns_p: Vec<PathBuf> = owns.iter().map(|o| expand_home(o)).collect();
@@ -217,8 +222,14 @@ impl Context {
             world,
             home_managed,
             apt_installed,
+            rpm_installed,
             tools,
         }
+    }
+
+    /// Whether a system package (Debian or Fedora) of this name is installed.
+    fn pkg_installed(&self, name: &str) -> bool {
+        self.apt_installed.contains(name) || self.rpm_installed.contains(name)
     }
 
     fn owner_installed(&self, owner: &Owner) -> Result<(), String> {
@@ -231,10 +242,10 @@ impl Context {
                 let group = catalog::GROUPS.iter().find(|x| x.label == g);
                 match group {
                     Some(gr)
-                        if !gr.apt.is_empty()
-                            && !gr.apt.iter().any(|p| self.apt_installed.contains(*p)) =>
+                        if !gr.pkgs.is_empty()
+                            && !gr.pkgs.iter().any(|p| self.pkg_installed(p)) =>
                     {
-                        Err(format!("{} is not installed ({})", g, gr.apt.join(" / ")))
+                        Err(format!("{} is not installed ({})", g, gr.pkgs.join(" / ")))
                     }
                     _ => Ok(()),
                 }
@@ -243,6 +254,10 @@ impl Context {
                 if let Some(pkg) = label.strip_prefix("apt:") {
                     if !self.apt_installed.contains(pkg) {
                         return Err(format!("apt package {} is not installed", pkg));
+                    }
+                } else if let Some(pkg) = label.strip_prefix("dnf:") {
+                    if !self.rpm_installed.contains(pkg) {
+                        return Err(format!("dnf package {} is not installed", pkg));
                     }
                 } else if self.tools.contains_key(label) {
                     return self.owner_installed(&Owner::Tool(label.clone()));
@@ -303,6 +318,9 @@ impl Context {
         if !stem.is_empty() {
             if self.apt_installed.contains(&stem) {
                 return (Owner::Apt(stem), None);
+            }
+            if self.rpm_installed.contains(&stem) {
+                return (Owner::Dnf(stem), None);
             }
             for dir in ["/usr/bin", "/usr/local/bin", "/usr/games"] {
                 if Path::new(dir).join(&stem).is_file() {
@@ -507,6 +525,7 @@ mod tests {
             apt_installed: ["gh".to_string(), "plasma-workspace".to_string()]
                 .into_iter()
                 .collect(),
+            rpm_installed: ["fcitx5".to_string()].into_iter().collect(),
             tools: [(
                 "claude".to_string(),
                 (vec![home_dir().join(".claude")], false),
@@ -528,6 +547,15 @@ mod tests {
         assert_eq!(o, Owner::Group("KDE Plasma".into()));
         let (o, _) = ctx.classify(&h.join(".config/gh"), Kind::Config);
         assert_eq!(o, Owner::Apt("gh".into()));
+        let (o, _) = ctx.classify(&h.join(".config/fcitx5"), Kind::Config);
+        assert_eq!(o, Owner::Group("fcitx5".into()));
+        assert!(
+            ctx.owner_installed(&o).is_ok(),
+            "fcitx5 is an installed rpm"
+        );
+        assert!(ctx
+            .owner_installed(&Owner::Claimed("dnf:htop".into()))
+            .is_err());
         let (o, _) = ctx.classify(&h.join(".claude"), Kind::Config);
         assert_eq!(o, Owner::Tool("claude".into()));
         assert!(ctx.owner_installed(&o).is_err(), "claude is not installed");
