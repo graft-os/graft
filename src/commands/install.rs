@@ -9,7 +9,7 @@ use graft::profile::{InstallRoots, ProfileManager};
 use graft::runtime;
 use graft::store::lockfile::Lockfile;
 use graft::store::Store;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -372,33 +372,18 @@ pub fn cmd_home(action: HomeAction) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-pub fn cmd_gc(dry_run: bool, keep_generations: Option<usize>) -> Result<ExitCode, String> {
-    let store = Store::open(Store::default_root())?;
-    let profile = ProfileManager::open(&store)?;
-    let hm = HomeManager::open(&store)?;
-
-    if let Some(keep) = keep_generations {
-        let pruned_prof = profile.prune_generations(keep, dry_run)?;
-        let pruned_home = hm.prune_generations(keep, dry_run)?;
-        if !pruned_prof.is_empty() {
-            println!(
-                "{} profile generation(s): {:?}",
-                if dry_run { "Would prune" } else { "Pruned" },
-                pruned_prof
-            );
-        }
-        if !pruned_home.is_empty() {
-            println!(
-                "{} home generation(s): {:?}",
-                if dry_run { "Would prune" } else { "Pruned" },
-                pruned_home
-            );
-        }
-    }
-
-    let mut live_pkgs = std::collections::BTreeSet::new();
-    let mut live_envs = std::collections::BTreeSet::new();
-    let mut live_builds = std::collections::BTreeSet::new();
+/// Sets of package, env and build hashes that `graft gc` must keep: profile and home
+/// generations, GraftOS generations, and project roots (whose stale roots are dropped unless
+/// `dry_run`).
+pub fn gc_roots(
+    store: &Store,
+    profile: &ProfileManager,
+    hm: &HomeManager,
+    dry_run: bool,
+) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>) {
+    let mut live_pkgs = BTreeSet::new();
+    let mut live_envs = BTreeSet::new();
+    let mut live_builds = BTreeSet::new();
 
     // Roots from user profile generations
     profile.collect_live_roots(&mut live_pkgs, &mut live_envs, &mut live_builds);
@@ -429,6 +414,43 @@ pub fn cmd_gc(dry_run: bool, keep_generations: Option<usize>) -> Result<ExitCode
     live_envs.extend(projects.envs);
     live_builds.extend(projects.builds);
 
+    (live_pkgs, live_envs, live_builds)
+}
+
+/// What `graft gc` would remove now, without removing anything.
+pub fn gc_preview() -> Result<graft::store::GcReport, String> {
+    let store = Store::open(Store::default_root())?;
+    let profile = ProfileManager::open(&store)?;
+    let hm = HomeManager::open(&store)?;
+    let (pkgs, envs, builds) = gc_roots(&store, &profile, &hm, true);
+    store.gc(&pkgs, &envs, &builds, true)
+}
+
+pub fn cmd_gc(dry_run: bool, keep_generations: Option<usize>) -> Result<ExitCode, String> {
+    let store = Store::open(Store::default_root())?;
+    let profile = ProfileManager::open(&store)?;
+    let hm = HomeManager::open(&store)?;
+
+    if let Some(keep) = keep_generations {
+        let pruned_prof = profile.prune_generations(keep, dry_run)?;
+        let pruned_home = hm.prune_generations(keep, dry_run)?;
+        if !pruned_prof.is_empty() {
+            println!(
+                "{} profile generation(s): {:?}",
+                if dry_run { "Would prune" } else { "Pruned" },
+                pruned_prof
+            );
+        }
+        if !pruned_home.is_empty() {
+            println!(
+                "{} home generation(s): {:?}",
+                if dry_run { "Would prune" } else { "Pruned" },
+                pruned_home
+            );
+        }
+    }
+
+    let (live_pkgs, live_envs, live_builds) = gc_roots(&store, &profile, &hm, dry_run);
     let rep = store.gc(&live_pkgs, &live_envs, &live_builds, dry_run)?;
     println!(
         "{} Graft CAS Garbage Collection:",
@@ -560,7 +582,7 @@ pub fn run_upgrade(
         list
     };
 
-    let mut refreshed_domains = std::collections::BTreeSet::new();
+    let mut refreshed_domains = BTreeSet::new();
     for (_, origin) in targets {
         let should_refresh = match parse_installable(Some(&origin), None) {
             Ok(InstallableRef::Registry { domain, .. }) => {

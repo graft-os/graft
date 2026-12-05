@@ -23,6 +23,7 @@ enum Action {
     Apply,
     Upgrade,
     EmptyOldTrash,
+    Gc,
 }
 
 struct Proposal {
@@ -221,6 +222,9 @@ fn run_actions(actions: Vec<Action>) -> Result<(), String> {
             Action::EmptyOldTrash => {
                 let _ = home_files::cmd_home_empty_trash(Some(30), true)?;
             }
+            Action::Gc => {
+                let _ = super::install::cmd_gc(false, None)?;
+            }
         }
     }
     if !adopt.is_empty() {
@@ -256,7 +260,7 @@ fn phase_record() -> Result<Vec<Proposal>, String> {
             "bin" => (
                 item.rsplit('/').next().unwrap_or(item).to_string(),
                 "an executable nobody claims: records it and the files it points into",
-                false,
+                true,
             ),
             _ => continue,
         };
@@ -326,10 +330,10 @@ fn phase_home() -> Result<(Vec<Proposal>, Vec<Unknown>), String> {
             action: Action::SyncDotfiles,
         });
     }
-    // Big caches only: small ones are not worth the churn.
+    // Caches big enough to matter; programs regenerate them and the trash can restore them.
     let caches: Vec<_> = entries
         .iter()
-        .filter(|e| e.kind == Kind::Cache && e.size >= 100 << 20)
+        .filter(|e| e.kind == Kind::Cache && e.size >= CACHE_MIN)
         .collect();
     for e in caches {
         out.push(Proposal {
@@ -339,11 +343,62 @@ fn phase_home() -> Result<(Vec<Proposal>, Vec<Unknown>), String> {
                 human_size(e.size)
             ),
             why: format!("{}; regenerated on demand", e.owner.label()),
-            default_yes: false,
+            default_yes: true,
             action: Action::Trash(e.path.clone()),
         });
     }
+    // Caches that tools keep inside their own directories, outside ~/.cache.
+    for (path, what) in tool_caches() {
+        let size = graft::world::dotfiles::disk_usage(&path);
+        if size < CACHE_MIN {
+            continue;
+        }
+        out.push(Proposal {
+            text: format!(
+                "move cache {} ({}) to the trash",
+                world::contract_home(&path),
+                human_size(size)
+            ),
+            why: format!("{}; downloaded again when needed", what),
+            default_yes: true,
+            action: Action::Trash(path),
+        });
+    }
     Ok((out, unknown))
+}
+
+/// Caches smaller than this are not worth asking about.
+const CACHE_MIN: u64 = 50 << 20;
+
+/// Download caches that tools keep under their own directories (`~/.cargo`, `~/.npm`, ...),
+/// which the `~/.cache` scan does not see. Only paths that exist.
+fn tool_caches() -> Vec<(PathBuf, &'static str)> {
+    let home = world::home_dir();
+    let env_or = |var: &str, default: &str| {
+        std::env::var_os(var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(default))
+    };
+    let cargo = graft::world::inventory::cargo_home();
+    let rustup = env_or("RUSTUP_HOME", ".rustup");
+    let gopath = env_or("GOPATH", "go");
+    [
+        (cargo.join("registry/cache"), "cargo's downloaded crates"),
+        (cargo.join("registry/src"), "cargo's unpacked crate sources"),
+        (
+            cargo.join("git/checkouts"),
+            "cargo's git dependency checkouts",
+        ),
+        (rustup.join("downloads"), "rustup's downloads"),
+        (rustup.join("tmp"), "rustup's temporary files"),
+        (home.join(".npm/_cacache"), "npm's package cache"),
+        (gopath.join("pkg/mod/cache"), "Go's module download cache"),
+        (home.join(".gradle/caches"), "Gradle's caches"),
+    ]
+    .into_iter()
+    .filter(|(p, _)| p.symlink_metadata().is_ok())
+    .collect()
 }
 
 fn phase_install() -> Result<Vec<Proposal>, String> {
@@ -391,6 +446,21 @@ fn phase_maintenance(online: bool) -> Vec<Proposal> {
             default_yes: false,
             action: Action::Upgrade,
         });
+    }
+    // graft's own store: what no profile, home generation or project uses any more.
+    if let Ok(rep) = super::install::gc_preview() {
+        let n = rep.removed_envs + rep.removed_builds + rep.removed_packages;
+        if n > 0 {
+            out.push(Proposal {
+                text: format!(
+                    "garbage-collect graft's store ({} envs, {} builds, {} packages unused)",
+                    rep.removed_envs, rep.removed_builds, rep.removed_packages
+                ),
+                why: "graft gc; projects keep what they use under their current graft.lock".into(),
+                default_yes: true,
+                action: Action::Gc,
+            });
+        }
     }
     let trash = Trash::open(&Store::default_root());
     let now = std::time::SystemTime::now()

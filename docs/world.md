@@ -39,12 +39,16 @@ $ graft yolo
   (2/2) ~/.freehand (29M)  owner? freehand
 4. Install what is missing
 5. Maintenance
-  (1/1) check for upgrades (graft install packages, Node.js, npm tools)  [y/N/a/q]
+  (1/2) check for upgrades (graft install packages, Node.js, npm tools)  [y/N/a/q]
+  (2/2) garbage-collect graft's store (3 envs, 2 builds, 150 packages unused)  [Y/n/a/q]
 ```
 
 graft gathers everything `graft status` and `graft home status` would point at, and asks about
-each item: Enter takes the capital letter, `a` says yes to the rest of the step, `q` stops. Steps
-that only edit the record default to yes; moving files, installing and upgrading default to no.
+each item: Enter takes the capital letter, `a` says yes to the rest of the step, `q` stops.
+Recording, caches of 50M or more (in `~/.cache` and inside tools' own directories: cargo's
+registry, rustup's downloads, npm's `_cacache`, Go's module cache, Gradle's caches), emptying
+month-old trash and `graft gc` default to yes: they only edit the record, move regenerable files
+to the trash, or drop what no project uses. Orphans, installing and upgrading default to no.
 Each step runs right after its questions, so a tool recorded in step 1 already explains its files
 in step 2. For files graft cannot place, step 3 asks you to type the owner (a tool, `apt:<pkg>`, or
 a label such as `keep`): Enter skips one, `.` skips the rest, `q` stops. Files only ever move to graft's trash. `--dry-run` lists the proposals; `--yes` accepts
