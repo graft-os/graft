@@ -305,8 +305,19 @@ pub enum Commands {
     /// Upgrade installed packages (re-fetches upstream indices / rebuilds from origin), the default
     /// Node.js (`node@24` -> newest 24.x) and global npm tools
     Upgrade {
-        /// A profile package, `node`, or `npm:<pkg>` (everything if omitted)
+        /// A profile package, `node`, `npm:<pkg>`, `apt:<pkg>`, or `apt` (apt update + upgrade);
+        /// everything graft manages if omitted
         name: Option<String>,
+    },
+    /// Open the graft dashboard in your browser: see what is installed, and upgrade, remove,
+    /// adopt or install with a click (a local web page served by graft itself)
+    Ui {
+        /// Port on 127.0.0.1 to serve on (0 picks a free one)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Print the address instead of opening a browser
+        #[arg(long)]
+        no_open: bool,
     },
     /// Remove a `graft install` package, or a world entry (`npm:pnpm`, `node`, `apt:htop`,
     /// `cargo:foo`, or a tool such as `claude`) and drop it from the world record

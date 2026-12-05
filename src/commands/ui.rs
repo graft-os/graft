@@ -1,0 +1,527 @@
+//! `graft ui`: a dashboard in the browser, served by graft itself on 127.0.0.1.
+//!
+//! No GUI toolkit and no web framework: a few hundred lines of HTTP over `std::net` and one
+//! embedded page (`ui.html`). The page never does anything itself: every button runs this same
+//! graft binary with a fixed subcommand (`graft remove apt:htop --yes`, `graft upgrade`, ...), so
+//! the dashboard and the CLI cannot drift apart, and everything it does lands in the world record.
+//!
+//! The server can install and remove software, so it only answers requests that
+//! - reach 127.0.0.1 with a `Host` of `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding), and
+//! - carry the random token of this run in an `X-Graft-Token` header. The token travels in the
+//!   URL's `#fragment`, which browsers never send to a server, and a custom header cannot be set
+//!   by another site's page without a CORS preflight, which this server never grants.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const PAGE: &str = include_str!("ui.html");
+const MAX_BODY: usize = 64 * 1024;
+const MAX_JOB_LINES: usize = 20_000;
+
+struct Job {
+    title: String,
+    lines: Vec<String>,
+    /// `None` while running; the exit code (or -1 if killed by a signal) once done.
+    code: Option<i32>,
+}
+
+struct Server {
+    token: String,
+    port: u16,
+    exe: std::path::PathBuf,
+    jobs: Arc<Mutex<BTreeMap<u64, Job>>>,
+}
+
+pub fn cmd_ui(port: u16, no_open: bool) -> Result<ExitCode, String> {
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .map_err(|e| format!("cannot listen on 127.0.0.1:{}: {}", port, e))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let token = random_token()?;
+    let exe = std::env::current_exe().map_err(|e| format!("locating graft itself: {}", e))?;
+    let server = Arc::new(Server {
+        token,
+        port,
+        exe,
+        jobs: Arc::new(Mutex::new(BTreeMap::new())),
+    });
+
+    let url = format!("http://127.0.0.1:{}/#{}", port, server.token);
+    println!("graft dashboard: {}", url);
+    println!("(only this address with its #token works; press Ctrl-C to stop)");
+    if !no_open {
+        let opened = Command::new("xdg-open")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+        if !opened {
+            println!("could not run xdg-open: open the address above in a browser");
+        }
+    }
+
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            if let Err(e) = handle(&server, stream) {
+                eprintln!("graft ui: {}", e);
+            }
+        });
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn random_token() -> Result<String, String> {
+    let mut buf = [0u8; 24];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map_err(|e| format!("reading /dev/urandom: {}", e))?;
+    Ok(hex::encode(buf))
+}
+
+// ---------------------------------------------------------------- HTTP
+
+struct Request {
+    method: String,
+    path: String,
+    query: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct Response {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn json(status: u16, v: &serde_json::Value) -> Response {
+        Response {
+            status,
+            content_type: "application/json",
+            body: v.to_string().into_bytes(),
+        }
+    }
+    fn raw_json(body: Vec<u8>) -> Response {
+        Response {
+            status: 200,
+            content_type: "application/json",
+            body,
+        }
+    }
+    fn error(status: u16, msg: &str) -> Response {
+        Response::json(status, &serde_json::json!({ "error": msg }))
+    }
+}
+
+fn read_request(stream: &TcpStream) -> Result<Request, String> {
+    let mut r = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut line = String::new();
+    r.read_line(&mut line).map_err(|e| e.to_string())?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+
+    let mut headers = BTreeMap::new();
+    let mut header_bytes = 0;
+    loop {
+        let mut h = String::new();
+        let n = r.read_line(&mut h).map_err(|e| e.to_string())?;
+        header_bytes += n;
+        if n == 0 || header_bytes > MAX_BODY {
+            return Err("bad request headers".into());
+        }
+        let h = h.trim_end();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if len > MAX_BODY {
+        return Err("request body too large".into());
+    }
+    let mut body = vec![0; len];
+    r.read_exact(&mut body).map_err(|e| e.to_string())?;
+
+    let (path, qs) = target.split_once('?').unwrap_or((&target, ""));
+    Ok(Request {
+        method,
+        path: path.to_string(),
+        query: parse_query(qs),
+        headers,
+        body,
+    })
+}
+
+fn parse_query(qs: &str) -> BTreeMap<String, String> {
+    qs.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .collect()
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(v) => {
+                        out.push(v);
+                        i += 3;
+                        continue;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn write_response(mut stream: &TcpStream, resp: Response) -> Result<(), String> {
+    let reason = match resp.status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        _ => "Internal Server Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; \
+         style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\n\
+         Referrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        resp.status,
+        reason,
+        resp.content_type,
+        resp.body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(&resp.body))
+        .map_err(|e| e.to_string())
+}
+
+fn handle(server: &Server, stream: TcpStream) -> Result<(), String> {
+    let req = read_request(&stream)?;
+    let resp = route(server, &req);
+    write_response(&stream, resp)
+}
+
+fn host_ok(server: &Server, req: &Request) -> bool {
+    let host = req.headers.get("host").map(String::as_str).unwrap_or("");
+    host == format!("127.0.0.1:{}", server.port) || host == format!("localhost:{}", server.port)
+}
+
+fn token_ok(server: &Server, req: &Request) -> bool {
+    let given = req
+        .headers
+        .get("x-graft-token")
+        .map(String::as_bytes)
+        .unwrap_or(b"");
+    let want = server.token.as_bytes();
+    // Constant-time comparison.
+    given.len() == want.len()
+        && given
+            .iter()
+            .zip(want)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+fn route(server: &Server, req: &Request) -> Response {
+    if !host_ok(server, req) {
+        return Response::error(403, "unexpected Host header");
+    }
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => {
+            return Response {
+                status: 200,
+                content_type: "text/html",
+                body: PAGE.as_bytes().to_vec(),
+            }
+        }
+        (_, p) if !p.starts_with("/api/") => return Response::error(404, "not found"),
+        _ => {}
+    }
+    if !token_ok(server, req) {
+        return Response::error(
+            403,
+            "missing or wrong token: open the address graft ui printed",
+        );
+    }
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/status") => graft_json(server, &["status", "--json"]),
+        ("GET", "/api/updates") => Response::json(200, &apt_upgradable()),
+        ("GET", "/api/search") => {
+            let q = req.query.get("q").map(String::as_str).unwrap_or("");
+            let reg = req.query.get("r").map(String::as_str).unwrap_or("debian");
+            if !arg_ok(q) || !arg_ok(reg) {
+                return Response::error(400, "invalid search query");
+            }
+            graft_json(server, &["search", q, "-r", reg, "-n", "40", "--json"])
+        }
+        ("POST", "/api/jobs") => start_job(server, &req.body),
+        ("GET", "/api/jobs") => {
+            let jobs = server.jobs.lock().unwrap();
+            let list: Vec<_> = jobs
+                .iter()
+                .rev()
+                .take(20)
+                .map(|(id, j)| serde_json::json!({ "id": id, "title": j.title, "code": j.code }))
+                .collect();
+            Response::json(200, &serde_json::json!(list))
+        }
+        ("GET", p) if p.starts_with("/api/jobs/") => {
+            let Ok(id) = p["/api/jobs/".len()..].parse::<u64>() else {
+                return Response::error(404, "no such job");
+            };
+            let from: usize = req
+                .query
+                .get("from")
+                .and_then(|f| f.parse().ok())
+                .unwrap_or(0);
+            let jobs = server.jobs.lock().unwrap();
+            match jobs.get(&id) {
+                Some(j) => Response::json(
+                    200,
+                    &serde_json::json!({
+                        "title": j.title,
+                        "lines": j.lines.get(from..).unwrap_or(&[]),
+                        "next": j.lines.len().max(from),
+                        "done": j.code.is_some(),
+                        "code": j.code,
+                    }),
+                ),
+                None => Response::error(404, "no such job"),
+            }
+        }
+        _ => Response::error(404, "not found"),
+    }
+}
+
+/// A user-supplied argument is passed to graft as one argv entry, never through a shell; it
+/// still must not look like a flag, so a package name cannot turn into `--purge`.
+fn arg_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 1024 && !s.starts_with('-') && !s.chars().any(char::is_control)
+}
+
+/// Runs a read-only graft subcommand and returns its JSON stdout.
+fn graft_json(server: &Server, args: &[&str]) -> Response {
+    let out = Command::new(&server.exe)
+        .args(args)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Response::raw_json(o.stdout),
+        Ok(o) => Response::error(500, String::from_utf8_lossy(&o.stderr).trim()),
+        Err(e) => Response::error(500, &format!("running graft: {}", e)),
+    }
+}
+
+/// Packages apt could upgrade, from apt's cached lists (`apt list --upgradable`, no root).
+fn apt_upgradable() -> serde_json::Value {
+    let out = Command::new("apt")
+        .args(["list", "--upgradable"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(out) = out else {
+        return serde_json::json!({ "available": false, "apt": {} });
+    };
+    // `htop/stable 3.4.1-5 amd64 [upgradable from: 3.4.1-4]`
+    let mut map = serde_json::Map::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some((name, rest)) = line.split_once('/') else {
+            continue;
+        };
+        let mut f = rest.split_whitespace();
+        let new = f.nth(1).unwrap_or("").to_string();
+        let old = rest
+            .split("upgradable from: ")
+            .nth(1)
+            .map(|s| s.trim_end_matches(']').to_string())
+            .unwrap_or_default();
+        map.insert(
+            name.to_string(),
+            serde_json::json!({ "new": new, "old": old }),
+        );
+    }
+    serde_json::json!({ "available": true, "apt": map })
+}
+
+/// The graft command line for a dashboard button. Only these actions exist.
+fn job_args(action: &str, target: &str) -> Result<Vec<String>, String> {
+    let t = || -> Result<String, String> {
+        if arg_ok(target) {
+            Ok(target.to_string())
+        } else {
+            Err(format!("invalid target '{}'", target))
+        }
+    };
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    Ok(match action {
+        "add" => vec!["add".into(), t()?],
+        "install" => vec!["install".into(), t()?],
+        "remove" => vec!["remove".into(), t()?, "--yes".into()],
+        "purge" => vec!["remove".into(), t()?, "--yes".into(), "--purge".into()],
+        "adopt" => vec!["adopt".into(), t()?],
+        "adopt-all" => v(&["adopt", "--all"]),
+        "forget" => vec!["forget".into(), t()?],
+        "upgrade" if target.is_empty() => v(&["upgrade"]),
+        "upgrade" => vec!["upgrade".into(), t()?],
+        "apply" => v(&["apply", "--yes"]),
+        "yolo-preview" => v(&["yolo", "--dry-run"]),
+        "yolo" => v(&["yolo", "--yes"]),
+        "doctor" => v(&["doctor"]),
+        "gc" => v(&["gc"]),
+        other => return Err(format!("unknown action '{}'", other)),
+    })
+}
+
+fn start_job(server: &Server, body: &[u8]) -> Response {
+    let Ok(req) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Response::error(400, "expected a JSON body");
+    };
+    let action = req["action"].as_str().unwrap_or("");
+    let target = req["target"].as_str().unwrap_or("");
+    let args = match job_args(action, target) {
+        Ok(a) => a,
+        Err(e) => return Response::error(400, &e),
+    };
+
+    let id = {
+        let mut jobs = server.jobs.lock().unwrap();
+        if jobs.values().any(|j| j.code.is_none()) {
+            return Response::error(409, "another task is still running");
+        }
+        let id = jobs.keys().next_back().map_or(1, |k| k + 1);
+        jobs.insert(
+            id,
+            Job {
+                title: format!("graft {}", args.join(" ")),
+                lines: Vec::new(),
+                code: None,
+            },
+        );
+        while jobs.len() > 50 {
+            let oldest = *jobs.keys().next().unwrap();
+            jobs.remove(&oldest);
+        }
+        id
+    };
+
+    let child = Command::new(&server.exe)
+        .args(&args)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            let mut jobs = server.jobs.lock().unwrap();
+            if let Some(j) = jobs.get_mut(&id) {
+                j.lines.push(format!("could not start graft: {}", e));
+                j.code = Some(-1);
+            }
+            return Response::json(200, &serde_json::json!({ "id": id }));
+        }
+    };
+
+    // Each line goes into the job as soon as graft prints it, stdout and stderr interleaved.
+    let readers: Vec<_> = [
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|pipe| {
+        let jobs = Arc::clone(&server.jobs);
+        std::thread::spawn(move || {
+            for line in BufReader::new(pipe).lines() {
+                let Ok(line) = line else { break };
+                let mut jobs = jobs.lock().unwrap();
+                if let Some(j) = jobs.get_mut(&id) {
+                    if j.lines.len() < MAX_JOB_LINES {
+                        j.lines.push(line);
+                    }
+                }
+            }
+        })
+    })
+    .collect();
+    let jobs = Arc::clone(&server.jobs);
+    std::thread::spawn(move || {
+        for r in readers {
+            let _ = r.join();
+        }
+        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        let mut jobs = jobs.lock().unwrap();
+        if let Some(j) = jobs.get_mut(&id) {
+            j.code = Some(code);
+        }
+    });
+    Response::json(200, &serde_json::json!({ "id": id }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decoding() {
+        assert_eq!(percent_decode("a%20b+c"), "a b c");
+        assert_eq!(percent_decode("%ED%95%9C"), "한");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn job_args_reject_flags_and_unknown_actions() {
+        assert_eq!(
+            job_args("remove", "apt:htop").unwrap(),
+            vec!["remove", "apt:htop", "--yes"]
+        );
+        assert!(job_args("remove", "--purge").is_err());
+        assert!(job_args("remove", "a\nb").is_err());
+        assert!(job_args("remove", "").is_err());
+        assert!(job_args("rm-rf", "x").is_err());
+        assert_eq!(job_args("upgrade", "").unwrap(), vec!["upgrade"]);
+    }
+}

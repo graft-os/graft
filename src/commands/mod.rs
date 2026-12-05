@@ -3,6 +3,7 @@ pub mod home_files;
 pub mod install;
 pub mod lang_tools;
 pub mod resolve;
+pub mod ui;
 pub mod world;
 pub mod yolo;
 

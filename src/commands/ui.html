@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>graft</title>
+<style>
+:root {
+  --bg: #f4f5f6; --panel: #ffffff; --text: #1d2125; --muted: #6a737d; --line: #dfe2e5;
+  --accent: #2f7de1; --accent-text: #fff; --ok: #2e8b57; --warn: #c27c0e; --bad: #c9372c;
+  --chip: #eef1f4; --log: #15181b; --log-text: #d6dbe0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1b1e21; --panel: #24282c; --text: #e6e9ec; --muted: #9aa3ad; --line: #353a40;
+    --accent: #4a90e2; --chip: #2e3338; --log: #111315;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 system-ui, "Noto Sans KR", "Noto Sans", sans-serif;
+  background: var(--bg); color: var(--text); }
+header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px;
+  padding: 10px 20px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+header h1 { font-size: 17px; margin: 0 8px 0 0; letter-spacing: .3px; }
+header .spacer { flex: 1; }
+main { max-width: 1100px; margin: 0 auto; padding: 18px 20px 260px; }
+button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--text);
+  border-radius: 6px; padding: 5px 11px; cursor: pointer; white-space: nowrap; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .45; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+button.danger { color: var(--bad); }
+button.small { padding: 2px 8px; font-size: 12.5px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 18px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px;
+  cursor: pointer; }
+.card .n { font-size: 26px; font-weight: 600; }
+.card .l { color: var(--muted); font-size: 13px; }
+.card.warn .n { color: var(--warn); } .card.bad .n { color: var(--bad); } .card.ok .n { color: var(--ok); }
+nav.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
+nav.tabs button { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none;
+  padding: 8px 12px; color: var(--muted); }
+nav.tabs button.on { color: var(--text); border-bottom-color: var(--accent); }
+section { display: none; } section.on { display: block; }
+.group { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 14px; }
+.group h2 { font-size: 13.5px; margin: 0; padding: 9px 14px; border-bottom: 1px solid var(--line);
+  display: flex; align-items: center; gap: 8px; }
+.group h2 .count { color: var(--muted); font-weight: normal; }
+.group h2 .acts { margin-left: auto; display: flex; gap: 6px; }
+.row { display: flex; align-items: center; gap: 10px; padding: 7px 14px; border-top: 1px solid var(--line); }
+.group h2 + .row { border-top: none; }
+.row .name { font-family: ui-monospace, "JetBrains Mono", monospace; font-size: 13px; word-break: break-all; }
+.row .sub { color: var(--muted); font-size: 12.5px; }
+.row .grow { flex: 1; min-width: 0; }
+.row .acts { display: flex; gap: 6px; }
+.chip { font-size: 11.5px; padding: 1px 7px; border-radius: 10px; background: var(--chip); color: var(--muted); }
+.chip.up { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+.empty { padding: 12px 14px; color: var(--muted); }
+.search { display: flex; gap: 8px; margin-bottom: 12px; }
+.search input, .search select, input.filter { font: inherit; padding: 6px 10px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+.search input { flex: 1; }
+input.filter { width: 220px; padding: 4px 9px; }
+#log { position: fixed; left: 0; right: 0; bottom: 0; height: 230px; background: var(--log); color: var(--log-text);
+  display: flex; flex-direction: column; border-top: 1px solid var(--line); z-index: 3; }
+#log.min { height: 34px; }
+#log .bar { display: flex; align-items: center; gap: 10px; padding: 6px 14px; font-size: 13px;
+  border-bottom: 1px solid #2a2e33; }
+#log .bar .t { flex: 1; font-family: ui-monospace, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#log .bar button { background: transparent; color: var(--log-text); border-color: #3a3f45; }
+#log pre { margin: 0; padding: 8px 14px; overflow: auto; flex: 1; font: 12.5px/1.4 ui-monospace, monospace; white-space: pre-wrap; }
+.st-run { color: #e0b341; } .st-ok { color: #5cc98a; } .st-bad { color: #ef6b5f; }
+#err { display: none; background: color-mix(in srgb, var(--bad) 15%, var(--panel)); border: 1px solid var(--bad);
+  padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; }
+.muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>graft</h1>
+  <button id="b-refresh" title="상태 다시 읽기">새로고침</button>
+  <span class="spacer"></span>
+  <button class="act" data-a="upgrade" data-confirm="graft가 관리하는 패키지(graft install, Node.js, npm 도구)를 전부 업데이트할까요?">graft 전체 업데이트</button>
+  <button class="act" data-a="upgrade" data-t="apt" data-confirm="apt update 후 시스템 패키지를 전부 업그레이드할까요? (관리자 비밀번호를 물어봅니다)">apt 전체 업그레이드</button>
+  <button class="act" data-a="apply" data-confirm="기록(world.graft)에 있는데 빠진 것을 전부 설치할까요?">기록대로 맞추기</button>
+  <button class="act" data-a="yolo-preview">정리 제안 보기</button>
+  <button class="act danger" data-a="yolo" data-confirm="graft yolo --yes: 정리 제안을 묻지 않고 전부 적용합니다. 지울 것은 graft 휴지통으로 갑니다. 계속할까요?">제안 전부 적용</button>
+</header>
+<main>
+  <div id="err"></div>
+  <div class="cards">
+    <div class="card" data-tab="installed"><div class="n" id="c-tracked">–</div><div class="l">기록된 것</div></div>
+    <div class="card" data-tab="untracked"><div class="n" id="c-untracked">–</div><div class="l">기록 안 된 것</div></div>
+    <div class="card" data-tab="missing"><div class="n" id="c-missing">–</div><div class="l">기록엔 있는데 없는 것</div></div>
+    <div class="card" data-tab="installed"><div class="n" id="c-updates">–</div><div class="l">apt 업데이트 가능</div></div>
+  </div>
+  <nav class="tabs">
+    <button data-tab="installed" class="on">설치된 것</button>
+    <button data-tab="untracked">기록 안 된 것</button>
+    <button data-tab="missing">없어진 것</button>
+    <button data-tab="search">검색 · 설치</button>
+  </nav>
+  <section id="installed" class="on"></section>
+  <section id="untracked"></section>
+  <section id="missing"></section>
+  <section id="search">
+    <div class="search">
+      <input id="q" placeholder="패키지 이름이나 설명 (예: htop)" autocomplete="off">
+      <select id="reg">
+        <option value="debian">debian</option>
+        <option value="debian:sid">debian:sid</option>
+        <option value="arch">arch</option>
+        <option value="fedora">fedora</option>
+        <option value="alpine">alpine</option>
+        <option value="opensuse">opensuse</option>
+        <option value="void">void</option>
+      </select>
+      <button id="b-search" class="primary">검색</button>
+    </div>
+    <p class="muted" style="margin-top:0">
+      <b>apt로 설치</b>: 시스템에 설치하고 기록합니다 (관리자 비밀번호 필요) ·
+      <b>graft로 설치</b>: root 없이 <code>~/.graft/profile</code>에 설치하고 기록합니다
+    </p>
+    <div id="results"></div>
+  </section>
+</main>
+<div id="log" class="min">
+  <div class="bar"><span id="log-st"></span><span class="t" id="log-t">작업 기록</span>
+    <button id="b-log">펼치기</button></div>
+  <pre id="log-out"></pre>
+</div>
+<script>
+"use strict";
+const TOKEN = location.hash.slice(1);
+const $ = (s) => document.querySelector(s);
+const el = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null) e.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) if (k !== null && k !== undefined && k !== false)
+    e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  return e;
+};
+
+let running = false;
+let status = null, updates = { apt: {} };
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { "X-Graft-Token": TOKEN, "Content-Type": "application/json" } });
+  const body = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+  if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
+  return body;
+}
+
+function showErr(msg) {
+  const e = $("#err");
+  e.textContent = msg || "";
+  e.style.display = msg ? "block" : "none";
+}
+
+// ------------------------------------------------------------ actions
+
+async function run(action, target = "", confirmText = "") {
+  if (running) return;
+  if (confirmText && !confirm(confirmText)) return;
+  let job;
+  try { job = await api("/api/jobs", { method: "POST", body: JSON.stringify({ action, target }) }); }
+  catch (e) { showErr(e.message); return; }
+  setRunning(true);
+  const out = $("#log-out");
+  out.textContent = "";
+  $("#log").classList.remove("min");
+  $("#b-log").textContent = "접기";
+  let from = 0;
+  for (;;) {
+    let j;
+    try { j = await api(`/api/jobs/${job.id}?from=${from}`); }
+    catch (e) { out.textContent += `\n[연결 끊김: ${e.message}]`; break; }
+    $("#log-t").textContent = j.title;
+    if (j.lines.length) {
+      const atEnd = out.scrollTop + out.clientHeight >= out.scrollHeight - 4;
+      out.textContent += j.lines.map(stripAnsi).join("\n") + "\n";
+      if (atEnd) out.scrollTop = out.scrollHeight;
+    }
+    from = j.next;
+    if (j.done) {
+      $("#log-st").className = j.code === 0 ? "st-ok" : "st-bad";
+      $("#log-st").textContent = j.code === 0 ? "완료" : `실패 (${j.code})`;
+      break;
+    }
+    $("#log-st").className = "st-run";
+    $("#log-st").textContent = "실행 중…";
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  setRunning(false);
+  refresh();
+}
+
+function stripAnsi(s) { return s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""); }
+
+function setRunning(on) {
+  running = on;
+  document.querySelectorAll("button.act, .row button, .group h2 button, #results button")
+    .forEach((b) => (b.disabled = on));
+}
+
+const btn = (label, action, target, opts = {}) =>
+  el("button", { class: "small act" + (opts.danger ? " danger" : ""), title: opts.title,
+    onclick: () => run(action, target, opts.confirm) }, label);
+
+// ------------------------------------------------------------ rendering
+
+function group(title, items, rowFn, opts = {}) {
+  const filter = opts.filter ? el("input", { class: "filter", placeholder: "필터", oninput: (e) => {
+    const q = e.target.value.toLowerCase();
+    for (const r of g.querySelectorAll(".row")) r.style.display = r.dataset.key.includes(q) ? "" : "none";
+  } }) : null;
+  const g = el("div", { class: "group" },
+    el("h2", {}, title, el("span", { class: "count" }, items.length),
+      el("span", { class: "acts" }, filter, opts.actions || [])));
+  if (!items.length) g.append(el("div", { class: "empty" }, opts.empty || "없음"));
+  for (const it of items) {
+    const r = rowFn(it);
+    r.dataset.key = (typeof it === "string" ? it : JSON.stringify(it)).toLowerCase();
+    g.append(r);
+  }
+  return g;
+}
+
+const row = (name, sub, chips, acts) =>
+  el("div", { class: "row" },
+    el("div", { class: "grow" }, el("span", { class: "name" }, name), " ", chips || [],
+      sub ? el("div", { class: "sub" }, sub) : null),
+    el("div", { class: "acts" }, acts || []));
+
+function renderInstalled() {
+  const s = $("#installed");
+  s.replaceChildren();
+  const w = status.world, inst = status.installed;
+  const ups = updates.apt || {};
+  const upNames = w.apt.filter((p) => ups[p]);
+
+  s.append(group("apt (시스템 패키지)", w.apt, (p) => row(p,
+      ups[p] ? `${ups[p].old} → ${ups[p].new}` : null,
+      ups[p] ? el("span", { class: "chip up" }, "업데이트") : null,
+      [ups[p] ? btn("업데이트", "upgrade", `apt:${p}`) : null,
+       btn("삭제", "remove", `apt:${p}`, { danger: true, confirm: `apt:${p} 를 삭제할까요? (관리자 비밀번호 필요)` }),
+       btn("완전 삭제", "purge", `apt:${p}`, { danger: true, title: "설정까지 지움 (apt purge)", confirm: `apt:${p} 를 설정 파일까지 지울까요?` })]),
+    { filter: w.apt.length > 8,
+      actions: upNames.length ? [el("button", { class: "small act primary",
+        onclick: () => run("upgrade", "apt", `apt 업그레이드를 실행할까요? (${upNames.length}개 기록된 패키지 포함)`) }, `전부 업그레이드 (${upNames.length})`)] : [] }));
+
+  const installs = w.install.map((o) => ({ origin: o, name: (inst.install_names || {})[o] }));
+  const extra = inst.graft_profile || [];
+  s.append(group("graft install (root 없이 설치)", [...installs, ...extra.map((n) => ({ name: n }))], (it) => row(
+      it.name || it.origin, it.origin && it.name ? it.origin : (it.origin ? "설치 안 됨" : "기록 없음 (graft install)"), null,
+      [it.name ? btn("업데이트", "upgrade", it.name) : null,
+       btn("삭제", "remove", it.origin ? `install:${it.origin}` : it.name, { danger: true, confirm: `${it.name || it.origin} 를 삭제할까요?` })])));
+
+  const vendor = Object.entries(w.vendor || {});
+  s.append(group("도구 (자체 설치기·업데이터)", vendor, ([name, v]) => row(name,
+      v.owns.join(", ") || v.installer, null,
+      [btn("삭제", "remove", name, { danger: true, confirm: `${name} 를 삭제할까요? (설정은 남깁니다)` }),
+       btn("완전 삭제", "purge", name, { danger: true, confirm: `${name} 를 설정·데이터까지 지울까요? (${(v.data || []).join(", ")})` })]),
+    { empty: "기록된 도구 없음. 이런 도구는 스스로 업데이트합니다." }));
+
+  const js = [];
+  if (w.node) js.push({ kind: "node", spec: `node@${w.node}`, now: inst.node && inst.node.version });
+  for (const n of w.npm) js.push({ kind: "npm", spec: `npm:${n}`, now: (inst.npm[n.replace(/(.)@.*$/, "$1")] || {}).version });
+  s.append(group("Node.js · npm", js, (it) => row(it.spec, it.now ? `설치됨 ${it.now}` : "설치 안 됨", null,
+      [btn("업데이트", "upgrade", it.kind === "node" ? "node" : it.spec),
+       btn("삭제", "remove", it.kind === "node" ? "node" : it.spec, { danger: true, confirm: `${it.spec} 를 삭제할까요?` })])));
+
+  s.append(group("cargo install", w.cargo, (c) => row(c, null, null,
+      [btn("다시 설치", "add", `cargo:${c}`, { title: "최신 버전으로 다시 설치" }),
+       btn("삭제", "remove", `cargo:${c}`, { danger: true, confirm: `cargo:${c} 를 삭제할까요?` })])));
+
+  if (inst.rustup_toolchains && inst.rustup_toolchains.length)
+    s.append(group("rustup 툴체인 (rustup이 관리)", inst.rustup_toolchains, (t) => row(t)));
+
+  s.append(el("p", { class: "muted" }, `기록 파일: ${status.world_file}`));
+}
+
+function hintAction(hint) {
+  // "graft adopt apt:htop" / "graft add npm:pnpm" -> ["adopt", "apt:htop"]
+  const m = /^graft (adopt|add) (.+)$/.exec(hint || "");
+  return m ? [m[1], m[2]] : null;
+}
+
+function renderUntracked() {
+  const s = $("#untracked");
+  s.replaceChildren();
+  const items = status.untracked;
+  s.append(el("p", { class: "muted" },
+    "graft 기록에 없는데 이 컴퓨터에 설치된 것입니다. ", el("b", {}, "기록"), "하면 다른 컴퓨터에서 ",
+    el("code", {}, "graft apply"), " 로 그대로 설치할 수 있습니다."));
+  s.append(group("기록 안 된 것", items, (it) => {
+    const h = hintAction(it.hint);
+    const rm = it.kind === "apt" ? `apt:${it.item}` : it.kind === "cargo" ? `cargo:${it.item}` : null;
+    return row(it.item, null, el("span", { class: "chip" }, it.kind),
+      [h ? btn(h[0] === "add" ? "graft로 옮기기" : "기록", h[0], h[1]) : null,
+       rm ? btn("삭제", "remove", rm, { danger: true, confirm: `${rm} 를 삭제할까요?` }) : null]);
+  }, { filter: items.length > 8, empty: "전부 기록되어 있습니다.",
+       actions: items.length ? [el("button", { class: "small act primary",
+         onclick: () => run("adopt-all", "", "기록 안 된 apt 패키지·cargo 크레이트·도구를 전부 기록할까요? (설치는 그대로 둡니다)") }, "전부 기록")] : [] }));
+}
+
+function renderMissing() {
+  const s = $("#missing");
+  s.replaceChildren();
+  const items = status.missing;
+  const spec = (it) => ({ apt: `apt:${it.item}`, cargo: `cargo:${it.item}`, install: `install:${it.item}`,
+    npm: `npm:${it.item}`, node: it.item, tool: it.item }[it.kind] || it.item);
+  s.append(group("기록엔 있는데 설치 안 된 것", items, (it) => row(it.item, null,
+      el("span", { class: "chip" }, it.kind),
+      [btn("기록에서 빼기", "forget", spec(it), { confirm: `${spec(it)} 를 기록에서 뺄까요? (아무것도 지우지 않습니다)` })]),
+    { empty: "빠진 것 없음.",
+      actions: items.length ? [el("button", { class: "small act primary",
+        onclick: () => run("apply", "", "빠진 것을 전부 설치할까요?") }, "전부 설치")] : [] }));
+}
+
+function renderCards() {
+  const w = status.world;
+  const tracked = w.apt.length + w.cargo.length + w.npm.length + w.install.length +
+    Object.keys(w.vendor || {}).length + (w.node ? 1 : 0);
+  const nUp = w.apt.filter((p) => (updates.apt || {})[p]).length;
+  const set = (id, n, cls) => { const e = $(id); e.textContent = n; e.parentElement.className = "card " + cls; };
+  set("#c-tracked", tracked, "");
+  set("#c-untracked", status.untracked.length, status.untracked.length ? "warn" : "ok");
+  set("#c-missing", status.missing.length, status.missing.length ? "bad" : "ok");
+  set("#c-updates", updates.available === false ? "–" : nUp, nUp ? "warn" : "ok");
+}
+
+// The world record leaves empty fields out of its JSON (`install`, `dnf`, ...): fill them in
+// once here so the rendering code can rely on every list and map being present.
+function normalize(st) {
+  st.world = st.world || {};
+  st.installed = st.installed || {};
+  for (const k of ["apt", "dnf", "cargo", "npm", "install"]) st.world[k] = st.world[k] || [];
+  st.world.vendor = st.world.vendor || {};
+  for (const k of ["graft_profile", "rustup_toolchains"]) st.installed[k] = st.installed[k] || [];
+  for (const k of ["npm", "install_names"]) st.installed[k] = st.installed[k] || {};
+  st.untracked = st.untracked || [];
+  st.missing = st.missing || [];
+  return st;
+}
+
+async function refresh() {
+  try {
+    const [st, up] = await Promise.all([api("/api/status"), api("/api/updates").catch(() => ({ apt: {} }))]);
+    status = normalize(st); updates = up;
+    showErr("");
+    renderCards(); renderInstalled(); renderUntracked(); renderMissing();
+    setRunning(running);
+  } catch (e) {
+    showErr(TOKEN ? `상태를 읽지 못했습니다: ${e.message}` : "주소에 #토큰이 없습니다. graft ui 가 출력한 주소로 여세요.");
+  }
+}
+
+// ------------------------------------------------------------ search
+
+async function search() {
+  const q = $("#q").value.trim(), reg = $("#reg").value;
+  const out = $("#results");
+  if (!q) return;
+  out.replaceChildren(el("div", { class: "empty" }, "검색 중… (처음엔 저장소 목록을 받느라 시간이 걸립니다)"));
+  let res;
+  try { res = await api(`/api/search?q=${encodeURIComponent(q)}&r=${encodeURIComponent(reg)}`); }
+  catch (e) { out.replaceChildren(el("div", { class: "empty" }, e.message)); return; }
+  const isDebian = reg === "debian";
+  const have = new Set(status ? status.world.apt : []);
+  out.replaceChildren(group(`${res.domain} 에서 "${q}"`, res.results, (m) => row(m.name,
+      m.description, el("span", { class: "chip" }, m.version),
+      [isDebian ? (have.has(m.name) ? el("span", { class: "chip" }, "apt로 설치됨")
+         : btn("apt로 설치", "add", `apt:${m.name}`, { confirm: `apt로 ${m.name} 를 설치하고 기록할까요? (관리자 비밀번호 필요)` })) : null,
+       btn("graft로 설치", "install", `${reg}#${m.name}`, { title: "root 없이 ~/.graft/profile 에 설치" })]),
+    { empty: "결과 없음" }));
+  if (res.total_matches > res.results.length)
+    out.append(el("p", { class: "muted" }, `${res.total_matches}개 중 ${res.results.length}개 표시. 더 구체적으로 검색해 보세요.`));
+  setRunning(running);
+}
+
+// ------------------------------------------------------------ wiring
+
+function showTab(name) {
+  for (const b of document.querySelectorAll("nav.tabs button")) b.classList.toggle("on", b.dataset.tab === name);
+  for (const s of document.querySelectorAll("main section")) s.classList.toggle("on", s.id === name);
+}
+document.querySelectorAll("[data-tab]").forEach((e) => e.addEventListener("click", () => showTab(e.dataset.tab)));
+document.querySelectorAll("header button.act").forEach((b) =>
+  b.addEventListener("click", () => run(b.dataset.a, b.dataset.t || "", b.dataset.confirm || "")));
+$("#b-refresh").addEventListener("click", refresh);
+$("#b-search").addEventListener("click", search);
+$("#q").addEventListener("keydown", (e) => { if (e.key === "Enter") search(); });
+$("#b-log").addEventListener("click", () => {
+  const min = $("#log").classList.toggle("min");
+  $("#b-log").textContent = min ? "펼치기" : "접기";
+});
+refresh();
+</script>
+</body>
+</html>

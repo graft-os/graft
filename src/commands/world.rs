@@ -186,15 +186,61 @@ fn run(cmd: &mut Command, what: &str) -> Result<(), String> {
 }
 
 fn apt(action: &str, pkgs: &[String]) -> Result<(), String> {
+    let mut args = vec![action.to_string()];
+    args.extend(pkgs.iter().cloned());
+    apt_run(&args)
+}
+
+/// Runs apt as root. At a terminal this is `sudo apt ...`, which can prompt there. Without one
+/// (`graft ui` runs graft with no terminal) it is `apt-get -y ...` through `pkexec`, so the
+/// desktop's polkit agent asks for the password, or through `sudo -n` when there is no pkexec.
+fn apt_run(args: &[String]) -> Result<(), String> {
+    let what = format!("apt {}", args.join(" "));
+    if std::io::stdin().is_terminal() {
+        let mut cmd = if is_root() {
+            Command::new("apt")
+        } else {
+            let mut c = Command::new("sudo");
+            c.arg("apt");
+            c
+        };
+        cmd.args(args);
+        return run(&mut cmd, &what);
+    }
+    let pkexec = graft::runtime::find_host_binary("pkexec");
     let mut cmd = if is_root() {
-        Command::new("apt")
+        Command::new("env")
+    } else if pkexec.is_absolute() {
+        Command::new(pkexec)
     } else {
         let mut c = Command::new("sudo");
-        c.arg("apt");
+        c.arg("-n");
         c
     };
-    cmd.arg(action).args(pkgs);
-    run(&mut cmd, &format!("apt {} {}", action, pkgs.join(" ")))
+    if !is_root() {
+        cmd.arg("env");
+    }
+    cmd.args(["DEBIAN_FRONTEND=noninteractive", "apt-get", "-y"])
+        .args(args);
+    println!("  $ {} (as root)", what);
+    run(&mut cmd, &what)
+}
+
+/// `graft upgrade apt` (apt update, then upgrade every package) or `graft upgrade apt:<pkg>`
+/// (upgrade one package, installing nothing new).
+pub fn cmd_upgrade_apt(only: Option<&str>) -> Result<(), String> {
+    match only {
+        Some(pkg) => {
+            if pkg.is_empty() || pkg.starts_with('-') {
+                return Err(format!("invalid package name '{}'", pkg));
+            }
+            apt_run(&["install".into(), "--only-upgrade".into(), pkg.into()])
+        }
+        None => {
+            apt_run(&["update".into()])?;
+            apt_run(&["upgrade".into()])
+        }
+    }
 }
 
 fn sh(script: &str, what: &str) -> Result<(), String> {
@@ -397,6 +443,7 @@ pub fn cmd_status(json: bool) -> Result<ExitCode, String> {
                 "npm": ctx.state.npm,
                 "rustup_toolchains": inv.rustup_toolchains,
                 "graft_profile": profile_extra,
+                "install_names": profile_origins(&ctx.profile),
             },
             "untracked": report.untracked.iter().map(|(k, w, h)| serde_json::json!({"kind": k, "item": w, "hint": h})).collect::<Vec<_>>(),
             "missing": report.missing.iter().map(|(k, w)| serde_json::json!({"kind": k, "item": w})).collect::<Vec<_>>(),

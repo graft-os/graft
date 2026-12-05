@@ -219,6 +219,8 @@ cargo run -- self-install
 # 9a. Keep track of what you install outside devshells (docs/world.md)
 cargo run -- status                      # tracked / untracked / missing (apt, cargo, npm -g, ~/.local/bin, ...)
 cargo run -- yolo                        # graft proposes everything it would tidy up; you answer y/n
+cargo run -- ui                          # the same in a browser dashboard: upgrade/remove/adopt/install with a click
+cargo run -- upgrade apt                 # apt update + upgrade (`upgrade apt:htop` for one package)
 cargo run -- adopt --all                 # record what is already installed in ~/.config/graft/world.graft
 cargo run -- add node@24 npm:pnpm        # nodejs.org build + isolated global npm tool, both recorded
 npm install -g typescript                # the graft-managed npm records this as `graft add npm:typescript`

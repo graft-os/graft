@@ -182,6 +182,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             world::record_profile_install(&before);
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Upgrade { name } if name.as_deref() == Some("apt") => {
+            world::cmd_upgrade_apt(None)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Upgrade { name } if name.as_deref().is_some_and(|n| n.starts_with("apt:")) => {
+            world::cmd_upgrade_apt(name.as_deref().and_then(|n| n.strip_prefix("apt:")))?;
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Upgrade { name } => {
             let world_only = name
                 .as_deref()
@@ -216,6 +224,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Status { json } => world::cmd_status(json),
+        Commands::Ui { port, no_open } => commands::ui::cmd_ui(port, no_open),
         Commands::Add { specs } => world::cmd_add(&specs),
         Commands::Adopt {
             specs,
