@@ -73,6 +73,11 @@ input.filter { width: 220px; padding: 4px 9px; }
 #err { display: none; background: color-mix(in srgb, var(--bad) 15%, var(--panel)); border: 1px solid var(--bad);
   padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; }
 .muted { color: var(--muted); }
+#ask { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text);
+  padding: 18px 20px 14px; max-width: 460px; width: calc(100% - 40px); }
+#ask::backdrop { background: rgb(0 0 0 / .45); }
+#ask p { margin: 0 0 16px; white-space: pre-wrap; word-break: keep-all; overflow-wrap: anywhere; }
+#ask .acts { display: flex; justify-content: flex-end; gap: 8px; }
 </style>
 </head>
 <body>
@@ -124,6 +129,12 @@ input.filter { width: 220px; padding: 4px 9px; }
     <div id="results"></div>
   </section>
 </main>
+<dialog id="ask">
+  <form method="dialog">
+    <p id="ask-t"></p>
+    <div class="acts"><button value="no">취소</button><button value="yes" class="primary">확인</button></div>
+  </form>
+</dialog>
 <div id="log" class="min">
   <div class="bar"><span id="log-st"></span><span class="t" id="log-t">작업 기록</span>
     <button id="b-term" hidden title="터미널 창에서 실행합니다. sudo가 거기서 비밀번호를 묻습니다">터미널에서 실행</button>
@@ -175,9 +186,22 @@ function showErr(msg) {
 
 // ------------------------------------------------------------ actions
 
+// The browser's own confirm() draws with the system UI font, which on some
+// desktops cannot compose Hangul and shows bare jamo; ask in the page instead.
+function ask(text) {
+  const d = $("#ask");
+  $("#ask-t").textContent = text;
+  d.returnValue = "";
+  return new Promise((resolve) => {
+    d.addEventListener("close", () => resolve(d.returnValue === "yes"), { once: true });
+    d.showModal();
+    d.querySelector("button.primary").focus();
+  });
+}
+
 async function run(action, target = "", confirmText = "") {
   if (running) return;
-  if (confirmText && !confirm(confirmText)) return;
+  if (confirmText && !(await ask(confirmText))) return;
   let job;
   try { job = await api("/api/jobs", { method: "POST", body: JSON.stringify({ action, target }) }); }
   catch (e) { showErr(e.message); return; }
