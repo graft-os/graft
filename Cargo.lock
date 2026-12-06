@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "graft"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "clap",
  "flate2",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "graft-core"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -390,11 +390,11 @@ dependencies = [
 
 [[package]]
 name = "graft-exec"
-version = "0.3.3"
+version = "0.4.0"
 
 [[package]]
 name = "graft-world"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "graft-core",
