@@ -387,6 +387,12 @@ pub enum Commands {
         /// Only list the proposals
         #[arg(long)]
         dry_run: bool,
+        /// List the proposals as JSON (for `graft ui`); changes nothing
+        #[arg(long, conflicts_with_all = ["yes", "only"])]
+        json: bool,
+        /// Accept only the proposal with this key (as `--json` lists it); repeatable
+        #[arg(long, value_name = "KEY")]
+        only: Vec<String>,
     },
     /// Internal entrypoint of the graft-managed `npm` shim for `npm install -g` and friends
     #[command(name = "__npm-global", hide = true)]

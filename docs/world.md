@@ -55,7 +55,8 @@ to the trash, or drop what no project uses. Orphans, installing and upgrading de
 Each step runs right after its questions, so a tool recorded in step 1 already explains its files
 in step 2. For files graft cannot place, step 3 asks you to type the owner (a tool, `apt:<pkg>`, or
 a label such as `keep`): Enter skips one, `.` skips the rest, `q` stops. Files only ever move to graft's trash. `--dry-run` lists the proposals; `--yes` accepts
-them all.
+them all. `--json` lists them with a key each, and `--only <key>` (repeatable) accepts just those:
+the "정리 제안" tab of `graft ui` shows the proposals as a checklist and applies the ticked ones this way.
 
 ## The file
 

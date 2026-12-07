@@ -9,6 +9,7 @@ use graft_core::store::Store;
 use graft_world::dotfiles::{human_size, Kind, Owner};
 use graft_world::trash::Trash;
 use graft_world::{self as world, track};
+use std::collections::BTreeSet;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -24,6 +25,23 @@ enum Action {
     Upgrade,
     EmptyOldTrash,
     Gc,
+}
+
+impl Action {
+    /// A stable name for the proposal, so `--only` can pick it out of a later scan.
+    fn key(&self) -> String {
+        match self {
+            Action::Adopt(s) => format!("record:{}", s),
+            Action::AddNpm(p) => format!("npm:{}", p),
+            Action::Claim(p, o) => format!("claim:{}={}", p.display(), o),
+            Action::Trash(p) => format!("trash:{}", p.display()),
+            Action::SyncDotfiles => "relink".into(),
+            Action::Apply => "apply".into(),
+            Action::Upgrade => "upgrade".into(),
+            Action::EmptyOldTrash => "empty-trash".into(),
+            Action::Gc => "gc".into(),
+        }
+    }
 }
 
 struct Proposal {
@@ -49,6 +67,8 @@ enum Answer {
 
 struct Asker<'a> {
     mode: Mode,
+    /// With `--only`: the keys to accept; every other proposal is skipped.
+    only: Option<BTreeSet<String>>,
     input: Box<dyn BufRead + 'a>,
 }
 
@@ -69,6 +89,12 @@ impl Asker<'_> {
                 return Answer::No;
             }
             Mode::Yes => {
+                if let Some(only) = &self.only {
+                    if !only.contains(&p.action.key()) {
+                        println!("  skip");
+                        return Answer::No;
+                    }
+                }
                 println!("  yes");
                 return Answer::Yes;
             }
@@ -342,9 +368,10 @@ fn phase_home() -> Result<(Vec<Proposal>, Vec<Unknown>), String> {
         });
     }
     // Caches big enough to matter; programs regenerate them and the trash can restore them.
+    // Orphans are already proposed above: asking twice about one path is confusing.
     let caches: Vec<_> = entries
         .iter()
-        .filter(|e| e.kind == Kind::Cache && e.size >= CACHE_MIN)
+        .filter(|e| e.kind == Kind::Cache && e.size >= CACHE_MIN && !e.orphan)
         .collect();
     for e in caches {
         out.push(Proposal {
@@ -499,10 +526,56 @@ fn phase_maintenance(online: bool) -> Vec<Proposal> {
     out
 }
 
-pub fn cmd_yolo(yes: bool, dry_run: bool) -> Result<ExitCode, String> {
+/// `graft yolo --json`: every proposal, without asking or changing anything.
+fn print_json() -> Result<ExitCode, String> {
+    let record = phase_record()?;
+    let (home, unknown) = phase_home()?;
+    let install = phase_install()?;
+    let maint = phase_maintenance(!graft_core::registry::is_offline());
+    let list = |ps: &[Proposal]| -> Vec<serde_json::Value> {
+        ps.iter()
+            .map(|p| {
+                serde_json::json!({
+                    "key": p.action.key(),
+                    "text": p.text,
+                    "why": p.why,
+                    "default_yes": p.default_yes,
+                })
+            })
+            .collect()
+    };
+    let v = serde_json::json!({
+        "phases": [
+            { "title": "Record what is installed", "proposals": list(&record) },
+            { "title": "Tidy up $HOME", "proposals": list(&home) },
+            { "title": "Install what is missing", "proposals": list(&install) },
+            { "title": "Maintenance", "proposals": list(&maint) },
+        ],
+        "unknown": unknown
+            .iter()
+            .map(|(p, d)| serde_json::json!({ "path": p, "display": d }))
+            .collect::<Vec<_>>(),
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn cmd_yolo(
+    yes: bool,
+    dry_run: bool,
+    json: bool,
+    only: Vec<String>,
+) -> Result<ExitCode, String> {
+    if json {
+        return print_json();
+    }
+    let only = (!only.is_empty()).then(|| only.into_iter().collect::<BTreeSet<_>>());
     let mode = if dry_run {
         Mode::DryRun
-    } else if yes {
+    } else if yes || only.is_some() {
         Mode::Yes
     } else if std::io::stdin().is_terminal() {
         Mode::Ask
@@ -514,6 +587,7 @@ pub fn cmd_yolo(yes: bool, dry_run: bool) -> Result<ExitCode, String> {
     let stdin = std::io::stdin();
     let mut asker = Asker {
         mode,
+        only,
         input: Box::new(stdin.lock()),
     };
     println!("graft yolo: I looked over this machine. Here is what I would tidy up.");
@@ -594,6 +668,7 @@ mod tests {
         // a name, Enter, help then a name, skip the rest
         let mut asker = Asker {
             mode: Mode::Ask,
+            only: None,
             input: Box::new(&b"freehand\n\n?\napt:konqueror\n.\n"[..]),
         };
         let (claims, left) = name_owners(&mut asker, "t", &unknown).unwrap();
@@ -615,6 +690,7 @@ mod tests {
 
         let mut asker = Asker {
             mode: Mode::Ask,
+            only: None,
             input: Box::new(&b"q\n"[..]),
         };
         assert!(name_owners(&mut asker, "t", &unknown).is_none(), "q stops");
@@ -622,6 +698,7 @@ mod tests {
         // --yes and --dry-run cannot ask: everything is left for `graft home claim`.
         let mut asker = Asker {
             mode: Mode::Yes,
+            only: None,
             input: Box::new(&b""[..]),
         };
         let (claims, left) = name_owners(&mut asker, "t", &unknown).unwrap();
@@ -641,6 +718,7 @@ mod tests {
         let input = b"\n\nwhat\nn\na\n";
         let mut asker = Asker {
             mode: Mode::Ask,
+            only: None,
             input: Box::new(&input[..]),
         };
         let got = ask_phase(&mut asker, "t", &props).unwrap();
@@ -648,14 +726,42 @@ mod tests {
 
         let mut asker = Asker {
             mode: Mode::Ask,
+            only: None,
             input: Box::new(&b"y\nq\n"[..]),
         };
         assert!(ask_phase(&mut asker, "t", &props).is_none(), "q stops");
 
         let mut asker = Asker {
             mode: Mode::DryRun,
+            only: None,
             input: Box::new(&b""[..]),
         };
         assert!(ask_phase(&mut asker, "t", &props).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_accepts_the_named_keys() {
+        let p = |a: Action| Proposal {
+            text: "x".into(),
+            why: String::new(),
+            default_yes: true,
+            action: a,
+        };
+        let props = vec![
+            p(Action::Trash(PathBuf::from("/h/.cache/a"))),
+            p(Action::Gc),
+            p(Action::Adopt("dnf:htop".into())),
+        ];
+        let mut asker = Asker {
+            mode: Mode::Yes,
+            only: Some(["gc".to_string(), "record:dnf:htop".to_string()].into()),
+            input: Box::new(&b""[..]),
+        };
+        let got: Vec<_> = ask_phase(&mut asker, "t", &props)
+            .unwrap()
+            .iter()
+            .map(Action::key)
+            .collect();
+        assert_eq!(got, ["gc", "record:dnf:htop"]);
     }
 }

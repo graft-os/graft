@@ -73,6 +73,12 @@ input.filter { width: 220px; padding: 4px 9px; }
 #err { display: none; background: color-mix(in srgb, var(--bad) 15%, var(--panel)); border: 1px solid var(--bad);
   padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; }
 .muted { color: var(--muted); }
+.row label.check { display: flex; align-items: flex-start; gap: 10px; flex: 1; min-width: 0; cursor: pointer; }
+.row label.check input { margin-top: 3px; flex: none; }
+.row.off .name { color: var(--muted); }
+.tidy-bar { position: sticky; bottom: 46px; display: flex; align-items: center; gap: 8px; padding: 10px 14px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 2px 10px rgb(0 0 0 / .12); }
+.tidy-bar .spacer { flex: 1; }
 #ask { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text);
   padding: 18px 20px 14px; max-width: 460px; width: calc(100% - 40px); }
 #ask::backdrop { background: rgb(0 0 0 / .45); }
@@ -88,8 +94,7 @@ input.filter { width: 220px; padding: 4px 9px; }
   <button class="act" data-a="upgrade" data-confirm="graft가 관리하는 패키지(graft install, Node.js, npm 도구)를 전부 업데이트할까요?">graft 전체 업데이트</button>
   <button id="b-sysup" class="act" data-a="upgrade" data-t="apt" data-confirm="apt update 후 시스템 패키지를 전부 업그레이드할까요? (관리자 비밀번호를 물어봅니다)">apt 전체 업그레이드</button>
   <button class="act" data-a="apply" data-confirm="기록(world.graft)에 있는데 빠진 것을 전부 설치할까요?">기록대로 맞추기</button>
-  <button class="act" data-a="yolo-preview">정리 제안 보기</button>
-  <button class="act danger" data-a="yolo" data-confirm="graft yolo --yes: 정리 제안을 묻지 않고 전부 적용합니다. 지울 것은 graft 휴지통으로 갑니다. 계속할까요?">제안 전부 적용</button>
+  <button id="b-tidy" data-tab="tidy">정리 제안 보기</button>
 </header>
 <main>
   <div id="err"></div>
@@ -104,10 +109,22 @@ input.filter { width: 220px; padding: 4px 9px; }
     <button data-tab="untracked">기록 안 된 것</button>
     <button data-tab="missing">없어진 것</button>
     <button data-tab="search">검색 · 설치</button>
+    <button data-tab="tidy">정리 제안</button>
   </nav>
   <section id="installed" class="on"></section>
   <section id="untracked"></section>
   <section id="missing"></section>
+  <section id="tidy">
+    <p class="muted" style="margin-top:0">graft가 이 컴퓨터를 둘러보고 정리할 만한 것을 골랐습니다. 체크한 것만 적용합니다.
+      지우는 것은 graft 휴지통으로 가니 <code>graft home restore</code>로 되돌릴 수 있습니다.</p>
+    <div id="tidy-list"><div class="empty">불러오는 중…</div></div>
+    <div class="tidy-bar">
+      <span id="tidy-n" class="muted"></span>
+      <span class="spacer"></span>
+      <button id="b-tidy-reload">다시 살펴보기</button>
+      <button id="b-tidy-apply" class="primary act" disabled>선택한 것 적용</button>
+    </div>
+  </section>
   <section id="search">
     <div class="search">
       <input id="q" placeholder="패키지 이름이나 설명 (예: htop)" autocomplete="off">
@@ -203,7 +220,7 @@ async function run(action, target = "", confirmText = "") {
   if (running) return;
   if (confirmText && !(await ask(confirmText))) return;
   let job;
-  try { job = await api("/api/jobs", { method: "POST", body: JSON.stringify({ action, target }) }); }
+  try { job = await api("/api/jobs", { method: "POST", body: JSON.stringify(jobBody(action, target)) }); }
   catch (e) { showErr(e.message); return; }
   setRunning(true);
   lastJob = { action, target, title: "" };
@@ -239,7 +256,11 @@ async function run(action, target = "", confirmText = "") {
   }
   setRunning(false);
   refresh();
+  if (action === "yolo-apply" || tidyLoaded) loadTidy();
 }
+
+// A list target is the keys of the tidy-up proposals to apply.
+const jobBody = (action, target) => Array.isArray(target) ? { action, keys: target } : { action, target };
 
 function stripAnsi(s) { return s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""); }
 
@@ -247,6 +268,7 @@ function setRunning(on) {
   running = on;
   document.querySelectorAll("button.act, .row button, .group h2 button, #results button")
     .forEach((b) => (b.disabled = on));
+  tidyCount();
 }
 
 const btn = (label, action, target, opts = {}) =>
@@ -424,6 +446,72 @@ async function refresh() {
   }
 }
 
+// ------------------------------------------------------------ tidy-up proposals (graft yolo)
+
+const PHASES = ["설치된 것 기록하기", "홈 디렉터리 정리", "빠진 것 설치", "유지보수"];
+let tidyLoaded = false, tidyLoading = false;
+const tidyPicked = new Map(); // key -> checked, kept across reloads
+
+async function loadTidy() {
+  if (tidyLoading) return;
+  tidyLoading = true;
+  const out = $("#tidy-list");
+  if (!tidyLoaded) out.replaceChildren(el("div", { class: "empty" }, "살펴보는 중… (홈 디렉터리 크기를 재느라 몇 초 걸립니다)"));
+  let res;
+  try { res = await api("/api/yolo"); }
+  catch (e) { out.replaceChildren(el("div", { class: "empty" }, `정리 제안을 읽지 못했습니다: ${e.message}`)); tidyLoading = false; return; }
+  tidyLoaded = true; tidyLoading = false;
+  renderTidy(res);
+}
+
+function renderTidy(res) {
+  const out = $("#tidy-list");
+  const groups = [];
+  res.phases.forEach((ph, i) => {
+    if (!ph.proposals.length) return;
+    const boxes = [];
+    const all = el("button", { class: "small", onclick: () => {
+      const on = !boxes.every((b) => b.checked);
+      for (const b of boxes) { b.checked = on; b.dispatchEvent(new Event("change")); }
+    } }, "전체 선택/해제");
+    groups.push(group(PHASES[i] || ph.title, ph.proposals, (p) => {
+      if (!tidyPicked.has(p.key)) tidyPicked.set(p.key, p.default_yes);
+      const box = el("input", { type: "checkbox", onchange: (e) => {
+        tidyPicked.set(p.key, e.target.checked);
+        e.target.closest(".row").classList.toggle("off", !e.target.checked);
+        tidyCount();
+      } });
+      box.checked = tidyPicked.get(p.key);
+      box.dataset.key = p.key;
+      boxes.push(box);
+      const r = el("div", { class: "row" + (box.checked ? "" : " off") },
+        el("label", { class: "check" }, box,
+          el("div", { class: "grow" }, el("div", { class: "name" }, p.text), p.why ? el("div", { class: "sub" }, p.why) : null)),
+        p.default_yes ? el("span", { class: "chip" }, "추천") : null);
+      return r;
+    }, { actions: [all] }));
+  });
+  if (res.unknown.length) {
+    groups.push(group("주인을 모르는 것", res.unknown, (u) =>
+      el("div", { class: "row" }, el("div", { class: "grow" }, el("div", { class: "name" }, u.display),
+        el("div", { class: "sub" }, `터미널에서 graft home claim ${u.path} <주인> 으로 기록하거나 graft yolo 에서 답하세요`)))));
+  }
+  if (!groups.length) groups.push(el("div", { class: "group" }, el("div", { class: "empty" }, "정리할 것이 없습니다. 깔끔합니다.")));
+  out.replaceChildren(...groups);
+  tidyCount();
+  setRunning(running);
+}
+
+function tidyKeys() {
+  return [...document.querySelectorAll("#tidy-list input[type=checkbox]")].filter((b) => b.checked).map((b) => b.dataset.key);
+}
+
+function tidyCount() {
+  const n = tidyKeys().length;
+  $("#tidy-n").textContent = tidyLoaded ? `${n}개 선택됨` : "";
+  $("#b-tidy-apply").disabled = running || n === 0;
+}
+
 // ------------------------------------------------------------ search
 
 async function search() {
@@ -451,6 +539,7 @@ async function search() {
 // ------------------------------------------------------------ wiring
 
 function showTab(name) {
+  if (name === "tidy" && !tidyLoaded) loadTidy();
   for (const b of document.querySelectorAll("nav.tabs button")) b.classList.toggle("on", b.dataset.tab === name);
   for (const s of document.querySelectorAll("main section")) s.classList.toggle("on", s.id === name);
 }
@@ -458,10 +547,15 @@ document.querySelectorAll("[data-tab]").forEach((e) => e.addEventListener("click
 document.querySelectorAll("header button.act").forEach((b) =>
   b.addEventListener("click", () => run(b.dataset.a, b.dataset.t || "", b.dataset.confirm || "")));
 $("#b-refresh").addEventListener("click", refresh);
+$("#b-tidy-reload").addEventListener("click", loadTidy);
+$("#b-tidy-apply").addEventListener("click", () => {
+  const keys = tidyKeys();
+  if (keys.length) run("yolo-apply", keys, `선택한 ${keys.length}개를 적용할까요? 지울 것은 graft 휴지통으로 갑니다.`);
+});
 $("#b-term").addEventListener("click", async () => {
   if (!lastJob) return;
   try {
-    await api("/api/terminal", { method: "POST", body: JSON.stringify({ action: lastJob.action, target: lastJob.target }) });
+    await api("/api/terminal", { method: "POST", body: JSON.stringify(jobBody(lastJob.action, lastJob.target)) });
     $("#log-out").textContent += "\n[터미널 창에서 실행했습니다. 끝나고 이 창으로 돌아오면 상태를 다시 읽습니다]\n";
   } catch (e) { showErr(e.message); }
 });

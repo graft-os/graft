@@ -299,6 +299,7 @@ fn route(server: &Server, req: &Request) -> Response {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/status") => graft_json(server, &["status", "--json"]),
         ("GET", "/api/updates") => Response::json(200, &upgradable()),
+        ("GET", "/api/yolo") => graft_json(server, &["yolo", "--json"]),
         ("GET", "/api/search") => {
             let q = req.query.get("q").map(String::as_str).unwrap_or("");
             let reg = req.query.get("r").map(String::as_str).unwrap_or("debian");
@@ -508,10 +509,30 @@ fn job_args(action: &str, target: &str) -> Result<Vec<String>, String> {
 fn button(body: &[u8]) -> Result<Vec<String>, String> {
     let req: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| "expected a JSON body".to_string())?;
-    job_args(
-        req["action"].as_str().unwrap_or(""),
-        req["target"].as_str().unwrap_or(""),
-    )
+    let action = req["action"].as_str().unwrap_or("");
+    if action == "yolo-apply" {
+        let keys: Vec<&str> = req["keys"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|k| k.as_str()).collect())
+            .unwrap_or_default();
+        return yolo_apply_args(&keys);
+    }
+    job_args(action, req["target"].as_str().unwrap_or(""))
+}
+
+/// `graft yolo --only=<key>...`: the proposals ticked in the dashboard.
+fn yolo_apply_args(keys: &[&str]) -> Result<Vec<String>, String> {
+    if keys.is_empty() {
+        return Err("no proposal selected".into());
+    }
+    let mut args = vec!["yolo".to_string()];
+    for k in keys {
+        if !arg_ok(k) {
+            return Err(format!("invalid key '{}'", k));
+        }
+        args.push(format!("--only={}", k));
+    }
+    Ok(args)
 }
 
 /// Quotes one word for `sh`.
@@ -706,6 +727,14 @@ mod tests {
         assert_eq!(percent_decode("%ED%95%9C"), "한");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn yolo_apply_takes_only_selected_keys() {
+        let args = button(br#"{"action":"yolo-apply","keys":["gc","trash:/h/.cache/x"]}"#).unwrap();
+        assert_eq!(args, ["yolo", "--only=gc", "--only=trash:/h/.cache/x"]);
+        assert!(button(br#"{"action":"yolo-apply","keys":[]}"#).is_err());
+        assert!(button(br#"{"action":"yolo-apply","keys":["--yes"]}"#).is_err());
     }
 
     #[test]
